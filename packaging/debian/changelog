@@ -1,0 +1,9 @@
+lightterm (1.1.0-1) unstable; urgency=medium
+
+  * Initial public release.
+  * Tabs, split panes, search, themes, shell integration, link hints and
+    window toggle.
+  * Catppuccin Mocha default theme and GNOME-like header bar.
+  * Fix memory leaks on exit and in shell word splitting.
+
+ -- felixarvid2 <felixarvid2@users.noreply.github.com>  Mon, 28 Dec 2026 15:20:00 +0000

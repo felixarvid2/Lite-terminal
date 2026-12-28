@@ -1,0 +1,13 @@
+Package: lightterm
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: felixarvid2 <felixarvid2@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: libc6, libx11-6, libxft2, zlib1g
+Section: x11
+Priority: optional
+Homepage: https://github.com/felixarvid2/Lite-terminal
+Description: lightweight X11 terminal with tabs and panes
+ LightTerm is a small, memory-efficient terminal for Linux with tabs, split
+ panes, regex search, themes, shell integration, link hints and a GNOME-like
+ header bar. It uses Xlib and Xft and runs as a single process.

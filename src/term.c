@@ -1,0 +1,3113 @@
+/* LightTerm – terminalkärna: VT-tolk, skärmbuffert, scrollback, markering,
+ * tangentbords- och muskodning samt PTY. Ingen grafik och inga extra
+ * bibliotek; allt bygger på standardbiblioteket och POSIX.
+ * SPDX-License-Identifier: MIT
+ */
+#include "lightterm.h"
+
+#include <X11/keysym.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <termios.h>
+#include <unistd.h>
+#include <zlib.h>
+
+/* ------------------------------------------------------------------------- */
+/* UTF-8 och teckenbredd                                                     */
+/* ------------------------------------------------------------------------- */
+
+int
+lt_utf8_encode(uint32_t cp, char *out)
+{
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    if (cp <= 0x10FFFF) {
+        out[0] = (char)(0xF0 | (cp >> 18));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+        return 4;
+    }
+    out[0] = '?';
+    return 1;
+}
+
+void
+lt_utf8_decode(const char *s, uint32_t *cp, int *bytes)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    if (p[0] < 0x80) {
+        *cp = p[0];
+        *bytes = 1;
+    } else if ((p[0] & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+        *cp = ((uint32_t)(p[0] & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
+        *bytes = 2;
+    } else if ((p[0] & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+        *cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) |
+              (uint32_t)(p[2] & 0x3F);
+        *bytes = 3;
+    } else if ((p[0] & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 &&
+               (p[3] & 0xC0) == 0x80) {
+        *cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+              ((uint32_t)(p[2] & 0x3F) << 6) | (uint32_t)(p[3] & 0x3F);
+        *bytes = 4;
+    } else {
+        *cp = 0xFFFD;
+        *bytes = 1;
+    }
+}
+
+/* Teckenbredd i terminalceller: 0 för kombinerande, 2 för breda tecken. */
+int
+lt_char_width(uint32_t cp)
+{
+    if (cp < 0x300)
+        return 1;
+    /* Kombinerande tecken och nollbreda tecken */
+    if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x0483 && cp <= 0x0489) ||
+        (cp >= 0x0591 && cp <= 0x05BD) || (cp >= 0x0610 && cp <= 0x061A) ||
+        (cp >= 0x064B && cp <= 0x065F) || (cp >= 0x0E31 && cp <= 0x0E3A) ||
+        (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+        (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x2028 && cp <= 0x202E) ||
+        (cp >= 0x2060 && cp <= 0x2064) || (cp >= 0x20D0 && cp <= 0x20FF) ||
+        (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xFE20 && cp <= 0xFE2F) ||
+        cp == 0xFEFF || (cp >= 0xE0100 && cp <= 0xE01EF))
+        return 0;
+    /* Breda tecken (östasiatiska och de vanligaste emoji) */
+    if ((cp >= 0x1100 && cp <= 0x115F) || cp == 0x2329 || cp == 0x232A ||
+        (cp >= 0x2E80 && cp <= 0x303E && cp != 0x303F) ||
+        (cp >= 0x3041 && cp <= 0x33FF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+        (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xA000 && cp <= 0xA4CF) ||
+        (cp >= 0xA960 && cp <= 0xA97F) || (cp >= 0xAC00 && cp <= 0xD7A3) ||
+        (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE10 && cp <= 0xFE19) ||
+        (cp >= 0xFE30 && cp <= 0xFE6F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
+        (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1F64F) ||
+        (cp >= 0x1F680 && cp <= 0x1F6FF) || (cp >= 0x1F900 && cp <= 0x1F9FF) ||
+        (cp >= 0x1FA70 && cp <= 0x1FAFF) || (cp >= 0x20000 && cp <= 0x3FFFD))
+        return 2;
+    return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Cellrader och ringbuffertar                                               */
+/* ------------------------------------------------------------------------- */
+
+static Cell
+blank_cell(const Term *t)
+{
+    Cell c;
+    c.ch = 0;
+    c.fg = t->fg;
+    c.bg = t->bg;
+    c.flags = 0;
+    c.link = 0;
+    return c;
+}
+
+static Cell
+default_cell(void)
+{
+    Cell c;
+    c.ch = 0;
+    c.fg = COLOR_DEF_FG;
+    c.bg = COLOR_DEF_BG;
+    c.flags = 0;
+    c.link = 0;
+    return c;
+}
+
+/* Varje rad har ett litet huvud före cellerna. Historikrader kan vara
+ * trimmade (bara celler fram till sista synliga tecknet) eller komprimerade
+ * med zlib; skärmrader är alltid hela och okomprimerade. */
+typedef struct Slab {
+    struct Slab *next;
+    int live;     /* rader i blocket som lever */
+    size_t used;  /* byte upptagna */
+} Slab;
+
+#define SLAB_SIZE (64 * 1024)
+static Slab *slabs;
+static Slab *slab_cur;
+
+/* Korta (trimmade eller komprimerade) historikrader läggs i block som helt
+ * lämnas tillbaka till systemet när alla rader i dem är borta. Då blir
+ * minnet som de gamla hela raderna tog verkligen ledigt igen, i stället för
+ * att bli kvar som hål i malloc-högen. */
+static void *
+slab_alloc(size_t need)
+{
+    void *p;
+
+    need = (need + 7) & ~(size_t)7;
+    if (slab_cur == NULL || slab_cur->used + need > SLAB_SIZE) {
+        Slab *s = mmap(NULL, SLAB_SIZE, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (s == MAP_FAILED)
+            abort();
+        s->next = slabs;
+        s->live = 0;
+        s->used = (sizeof(Slab) + 7) & ~(size_t)7;
+        slabs = s;
+        slab_cur = s;
+    }
+    p = (char *)slab_cur + slab_cur->used;
+    slab_cur->used += need;
+    slab_cur->live++;
+    return p;
+}
+
+static void
+slab_release(Slab *s)
+{
+    Slab **pp;
+    for (pp = &slabs; *pp != NULL; pp = &(*pp)->next) {
+        if (*pp == s) {
+            *pp = s->next;
+            break;
+        }
+    }
+    if (slab_cur == s)
+        slab_cur = NULL;
+    munmap(s, SLAB_SIZE);
+}
+
+/* Radflaggor: skalintegrationens markeringar sparas på raden. */
+enum {
+    ROW_MARK_PROMPT = 1,   /* OSC 133;A: kommandopromptens första rad */
+    ROW_MARK_CMD = 2,      /* OSC 133;C: kommandots utdata börjar */
+    ROW_MARK_CMD_END = 4,  /* OSC 133;D: kommandot är klart */
+};
+
+typedef struct {
+    int len;   /* antal celler i raden (payload) */
+    int clen;  /* > 0: payload är zlib-komprimerad, annars len Cell */
+    Slab *slab; /* NULL: mallocerad hel rad */
+    uint8_t flags; /* ROW_MARK_* */
+} RowHdr;
+
+#define ROWHDR(l) (((RowHdr *)(l)) - 1)
+
+static Cell *
+row_alloc_raw(int len)
+{
+    RowHdr *h = malloc(sizeof(RowHdr) + sizeof(Cell) * (size_t)len);
+    Cell *l;
+    if (h == NULL)
+        abort();
+    h->len = len;
+    h->clen = 0;
+    h->slab = NULL;
+    h->flags = 0;
+    l = (Cell *)(h + 1);
+    return l;
+}
+
+/* Liten rad i ett slabblock (payload=bytes). */
+static Cell *
+row_alloc_small(int len, int clen, size_t payload)
+{
+    RowHdr *h = slab_alloc(sizeof(RowHdr) + payload);
+    h->len = len;
+    h->clen = clen;
+    h->slab = slab_cur;
+    h->flags = 0;
+    return (Cell *)(h + 1);
+}
+
+static void
+row_free(Cell *l)
+{
+    RowHdr *h;
+    if (l == NULL)
+        return;
+    h = ROWHDR(l);
+    if (h->slab != NULL) {
+        if (--h->slab->live == 0)
+            slab_release(h->slab);
+    } else {
+        free(h);
+    }
+}
+
+static Cell *
+line_alloc(int cols, Cell fill)
+{
+    Cell *l = row_alloc_raw(cols);
+    for (int i = 0; i < cols; i++)
+        l[i] = fill;
+    return l;
+}
+
+/* Antal celler som behövs för raden: slutliga standard-blankceller tas bort. */
+static int
+row_used(const Cell *l, int cols)
+{
+    int x = cols;
+    while (x > 0) {
+        const Cell *c = &l[x - 1];
+        if (c->flags != 0 || c->fg != COLOR_DEF_FG || c->bg != COLOR_DEF_BG)
+            break;
+        if (c->ch != 0 && c->ch != ' ')
+            break;
+        x--;
+    }
+    return x;
+}
+
+/* Trimmar en okomprimerad rad till len celler. */
+static Cell *
+row_trim(Cell *l, int len)
+{
+    RowHdr *h = ROWHDR(l);
+    if (h->clen != 0 || h->len <= len)
+        return l;
+    uint8_t flags = h->flags;
+    Cell *nl = row_alloc_small(len, 0, sizeof(Cell) * (size_t)len);
+    ROWHDR(nl)->flags = flags;
+    memcpy(nl, l, sizeof(Cell) * (size_t)len);
+    free(h);
+    return nl;
+}
+
+/* Gör en hel rad av en trimmad eller komprimerad rad i dst och returnerar
+ * antingen l (om den redan är hel) eller dst. */
+static Cell *
+row_expand(Cell *l, Cell *dst, int cols)
+{
+    RowHdr *h = ROWHDR(l);
+    if (h->clen == 0 && h->len >= cols)
+        return l;
+    if (h->clen > 0) {
+        uLongf dl = (uLongf)h->len * sizeof(Cell);
+        if (uncompress((Bytef *)dst, &dl, (const Bytef *)(h + 1), (uLong)h->clen) != Z_OK ||
+            dl != (uLongf)h->len * sizeof(Cell)) {
+            for (int x = 0; x < cols; x++)
+                dst[x] = default_cell();
+            return dst;
+        }
+        for (int x = h->len; x < cols; x++)
+            dst[x] = default_cell();
+    } else {
+        memcpy(dst, l, sizeof(Cell) * (size_t)h->len);
+        for (int x = h->len; x < cols; x++)
+            dst[x] = default_cell();
+    }
+    return dst;
+}
+
+/* Gör en hel (mallocerad) rad av en trimmad eller komprimerad rad. */
+static Cell *
+row_make_full(Cell *l, int cols)
+{
+    RowHdr *h = ROWHDR(l);
+    Cell *nl;
+    if (h->clen == 0 && h->len >= cols)
+        return l;
+    uint8_t flags = h->flags;
+    nl = line_alloc(cols, default_cell());
+    row_expand(l, nl, cols);
+    ROWHDR(nl)->flags = flags;
+    row_free(l);
+    return nl;
+}
+
+/* Komprimerar en historikrad om det lönar sig; returnerar den nya raden
+ * eller NULL om raden lämnades som den var. */
+static Cell *
+row_compress(Cell *l)
+{
+    RowHdr *h = ROWHDR(l);
+    uLong src, dst;
+    unsigned char *tmp;
+
+    if (h->clen != 0 || h->len < 16)
+        return NULL;
+    src = (uLong)h->len * sizeof(Cell);
+    dst = compressBound(src);
+    tmp = malloc((size_t)dst);
+    if (tmp == NULL)
+        return NULL;
+    if (compress2(tmp, &dst, (const Bytef *)l, src, 1) != Z_OK || dst + 16 >= src) {
+        free(tmp);
+        return NULL;
+    }
+    Cell *nl = row_alloc_small(h->len, (int)dst, (size_t)dst);
+    ROWHDR(nl)->flags = h->flags;
+    memcpy(nl, tmp, (size_t)dst);
+    free(tmp);
+    row_free(l);
+    return nl;
+}
+
+/* Tillfällig hel rad för läsning av trimmade/komprimerade rader. */
+static Cell *
+term_scratch(Term *t)
+{
+    if (t->scratch_cols < t->cols || t->scratch == NULL) {
+        Cell *n = realloc(t->scratch, sizeof(Cell) * (size_t)t->cols);
+        if (n == NULL)
+            abort();
+        t->scratch = n;
+        t->scratch_cols = t->cols;
+    }
+    return t->scratch;
+}
+
+static void
+line_fill(Cell *l, int cols, Cell fill)
+{
+    for (int i = 0; i < cols; i++)
+        l[i] = fill;
+}
+
+static Cell **
+lptr(Buf *b, int logical)
+{
+    return &b->ring[(b->start + logical) % b->cap];
+}
+
+static void
+buf_init(Buf *b, int cols, int rows, int cap, Cell fill)
+{
+    if (cap < rows)
+        cap = rows;
+    if (cap < 1)
+        cap = 1;
+    b->cols = cols;
+    b->rows = rows;
+    b->cap = cap;
+    b->start = 0;
+    b->count = rows;
+    b->ring = calloc((size_t)cap, sizeof(Cell *));
+    if (b->ring == NULL)
+        abort();
+    for (int i = 0; i < rows; i++)
+        b->ring[i] = line_alloc(cols, fill);
+}
+
+static void
+buf_free(Buf *b)
+{
+    if (b->ring == NULL)
+        return;
+    for (int i = 0; i < b->cap; i++) {
+        if (b->ring[i] != NULL)
+            row_free(b->ring[i]);
+    }
+    free(b->ring);
+    b->ring = NULL;
+    b->cap = b->count = b->start = 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Färger                                                                    */
+/* ------------------------------------------------------------------------- */
+
+void
+term_set_theme(Term *t, const Theme *th)
+{
+    for (int i = 0; i < 16; i++)
+        t->colors[i] = color_parse_hex(th->palette[i], 0xCCCCCC);
+    t->colors[COLOR_DEF_FG] = color_parse_hex(th->fg, 0xFFFFFF);
+    t->colors[COLOR_DEF_BG] = color_parse_hex(th->bg, 0x000000);
+    if (t->ncolors < COLOR_CUSTOM)
+        t->ncolors = COLOR_CUSTOM;
+    t->dirty = 1;
+}
+
+static uint8_t
+color_add(Term *t, uint32_t rgb)
+{
+    for (int i = COLOR_CUSTOM; i < t->ncolors; i++) {
+        if (t->colors[i] == rgb)
+            return (uint8_t)i;
+    }
+    if (t->ncolors < COLOR_TABLE) {
+        t->colors[t->ncolors] = rgb;
+        return (uint8_t)t->ncolors++;
+    }
+    /* Tabellen är full: använd närmaste palettfärg. */
+    int best = 0;
+    long bestd = LONG_MAX;
+    int r = (int)((rgb >> 16) & 0xFF), g = (int)((rgb >> 8) & 0xFF), b = (int)(rgb & 0xFF);
+    for (int i = 0; i < 16; i++) {
+        int pr = (int)((t->colors[i] >> 16) & 0xFF);
+        int pg = (int)((t->colors[i] >> 8) & 0xFF);
+        int pb = (int)(t->colors[i] & 0xFF);
+        long d = (long)(r - pr) * (r - pr) + (long)(g - pg) * (g - pg) + (long)(b - pb) * (b - pb);
+        if (d < bestd) {
+            bestd = d;
+            best = i;
+        }
+    }
+    return (uint8_t)best;
+}
+
+static uint32_t
+color_256(const Term *t, int idx)
+{
+    if (idx < 0)
+        idx = 0;
+    if (idx > 255)
+        idx = 255;
+    if (idx < 16)
+        return t->colors[idx];
+    static const uint8_t lv[6] = {0, 95, 135, 175, 215, 255};
+    if (idx < 232) {
+        int n = idx - 16;
+        return ((uint32_t)lv[n / 36] << 16) | ((uint32_t)lv[(n / 6) % 6] << 8) |
+               (uint32_t)lv[n % 6];
+    }
+    int g = 8 + 10 * (idx - 232);
+    return ((uint32_t)g << 16) | ((uint32_t)g << 8) | (uint32_t)g;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Livscykel                                                                 */
+/* ------------------------------------------------------------------------- */
+
+void
+term_init(Term *t, int cols, int rows, int scrollback)
+{
+    memset(t, 0, sizeof(*t));
+    if (cols < 1)
+        cols = 1;
+    if (rows < 1)
+        rows = 1;
+    if (scrollback < 0)
+        scrollback = 0;
+    t->cols = cols;
+    t->rows = rows;
+    t->scrollback = scrollback;
+    t->fd = -1;
+    t->hl_line = -1;
+    t->compact_cursor = 0;
+    t->top = 0;
+    t->bottom = rows - 1;
+    t->fg = COLOR_DEF_FG;
+    t->bg = COLOR_DEF_BG;
+    t->flags = 0;
+    t->autowrap = 1;
+    t->cursor_visible = 1;
+    t->ncolors = 0;
+    term_set_theme(t, theme_get(NULL));
+    Cell d = default_cell();
+    /* Huvudringens platser växer fram när historiken fylls. */
+    buf_init(&t->main_buf, cols, rows, rows, d);
+    buf_init(&t->alt_buf, cols, rows, rows, d);
+    t->buf = &t->main_buf;
+}
+
+static void
+term_clear_hyperlinks(Term *t)
+{
+    for (int i = 1; i < 256; i++) {
+        free(t->uris[i]);
+        t->uris[i] = NULL;
+    }
+    t->cur_link = 0;
+}
+
+void
+term_free(Term *t)
+{
+    term_close_pty(t);
+    buf_free(&t->main_buf);
+    buf_free(&t->alt_buf);
+    free(t->out);
+    t->out = NULL;
+    t->out_len = t->out_cap = 0;
+    free(t->scratch);
+    t->scratch = NULL;
+    t->scratch_cols = 0;
+    term_clear_hyperlinks(t);
+}
+
+void
+term_close_pty(Term *t)
+{
+    if (t->fd >= 0) {
+        close(t->fd);
+        t->fd = -1;
+    }
+    if (t->pid > 0) {
+        kill(t->pid, SIGHUP);
+        t->pid = 0;
+    }
+}
+
+void
+term_reset(Term *t)
+{
+    int rows = t->rows;
+    int cols = t->cols;
+    buf_free(&t->main_buf);
+    buf_free(&t->alt_buf);
+    Cell d = default_cell();
+    buf_init(&t->main_buf, cols, rows, t->scrollback + rows, d);
+    buf_init(&t->alt_buf, cols, rows, rows, d);
+    t->buf = &t->main_buf;
+    t->in_alt = 0;
+    t->cx = t->cy = 0;
+    t->wrap_pending = 0;
+    t->top = 0;
+    t->bottom = rows - 1;
+    t->fg = COLOR_DEF_FG;
+    t->bg = COLOR_DEF_BG;
+    t->flags = 0;
+    t->autowrap = 1;
+    t->origin = 0;
+    t->insert_mode = 0;
+    t->lnm = 0;
+    t->cursor_visible = 1;
+    t->app_cursor = 0;
+    t->app_keypad = 0;
+    t->mouse_mode = 0;
+    t->mouse_sgr = 0;
+    t->bracketed_paste = 0;
+    t->s_valid = 0;
+    t->pstate = 0;
+    t->view_off = 0;
+    t->sel_active = 0;
+    t->hl_line = -1;
+    t->dirty = 1;
+    term_clear_hyperlinks(t);
+    t->osc_cwd[0] = '\0';
+    t->progress = 0;
+    t->progress_state = 0;
+    t->compact_cursor = 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Utdata till skalet                                                        */
+/* ------------------------------------------------------------------------- */
+
+void
+term_queue(Term *t, const char *data, size_t len)
+{
+    if (len == 0)
+        return;
+    if (t->out_len + (int)len + 1 > t->out_cap) {
+        int nc = (t->out_len + (int)len) * 2 + 256;
+        char *n = realloc(t->out, (size_t)nc);
+        if (n == NULL)
+            return;
+        t->out = n;
+        t->out_cap = nc;
+    }
+    memcpy(t->out + t->out_len, data, len);
+    t->out_len += (int)len;
+}
+
+void
+term_write_str(Term *t, const char *s)
+{
+    term_queue(t, s, strlen(s));
+}
+
+int
+term_flush(Term *t)
+{
+    while (t->out_len > 0 && t->fd >= 0) {
+        ssize_t n = write(t->fd, t->out, (size_t)t->out_len);
+        if (n > 0) {
+            t->out_len -= (int)n;
+            if (t->out_len > 0)
+                memmove(t->out, t->out + n, (size_t)t->out_len);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    return t->out_len;
+}
+
+int
+term_has_output(const Term *t)
+{
+    return t->out_len > 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Rad- och markörhjälp                                                      */
+/* ------------------------------------------------------------------------- */
+
+/* En logisk rad i den aktiva bufferten. Trimmade och komprimerade rader
+ * expanderas till t->scratch (giltig till nästa term_line-anrop). */
+Cell *
+term_line(Term *t, long logical)
+{
+    Buf *b = t->buf;
+    if (logical < 0 || logical >= b->count)
+        return NULL;
+    Cell *l = *lptr(b, (int)logical);
+    RowHdr *h = ROWHDR(l);
+    if (h->clen == 0 && h->len >= t->cols)
+        return l;
+    return row_expand(l, term_scratch(t), t->cols);
+}
+
+/* Komprimerar upp till max_rows historikrader från compact_cursor.
+ * Returnerar antalet rader som faktiskt komprimerades. */
+int
+term_compact(Term *t, int max_rows)
+{
+    Buf *b = &t->main_buf;
+    int hist = b->count - b->rows;
+    int done = 0;
+
+    if (b->ring == NULL || hist <= 0) {
+        t->compact_cursor = -1;
+        return 0;
+    }
+    if (t->compact_cursor < 0 || t->compact_cursor >= hist)
+        t->compact_cursor = 0;
+    for (int n = 0; n < max_rows && t->compact_cursor < hist; n++) {
+        int i = t->compact_cursor++;
+        int slot = (b->start + i) % b->cap;
+        Cell *nl = row_compress(b->ring[slot]);
+        if (nl != NULL) {
+            b->ring[slot] = nl;
+            done++;
+        }
+    }
+    if (t->compact_cursor >= hist)
+        t->compact_cursor = -1;
+    return done;
+}
+
+int
+term_compact_wants(const Term *t)
+{
+    return t->compact_cursor >= 0 && t->main_buf.count > t->main_buf.rows;
+}
+
+long
+term_line_count(const Term *t)
+{
+    return t->buf->count;
+}
+
+long
+term_top_line(const Term *t)
+{
+    return (long)t->buf->count - t->rows - t->view_off;
+}
+
+int
+term_hist_lines(const Term *t)
+{
+    return t->buf->count - t->rows;
+}
+
+/* Skärmrad y (0 .. rows-1) i den aktiva bufferten. */
+static Cell *
+srow(Term *t, int y)
+{
+    return *lptr(t->buf, t->buf->count - t->rows + y);
+}
+
+static void
+clamp_view(Term *t)
+{
+    int hist = t->buf->count - t->rows;
+    if (t->view_off > hist)
+        t->view_off = hist;
+    if (t->view_off < 0)
+        t->view_off = 0;
+}
+
+void
+term_scroll_view(Term *t, int delta)
+{
+    t->view_off += delta;
+    clamp_view(t);
+    t->dirty = 1;
+}
+
+void
+term_scroll_to(Term *t, int view_off)
+{
+    t->view_off = view_off;
+    clamp_view(t);
+    t->dirty = 1;
+}
+
+void
+term_ensure_visible(Term *t, long line)
+{
+    int hist = t->buf->count - t->rows;
+    long top = hist - t->view_off;
+    if (line < top)
+        t->view_off = hist - (int)line;
+    else if (line > top + t->rows - 1)
+        t->view_off = hist - (int)(line - t->rows + 1);
+    clamp_view(t);
+    t->dirty = 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Markering                                                                 */
+/* ------------------------------------------------------------------------- */
+
+static int
+is_word_cell(const Cell *c)
+{
+    return c->ch != 0 && c->ch != ' ' && !(c->flags & F_CONT);
+}
+
+long
+term_word_start(Cell *cells, int cols, int col)
+{
+    if (cells == NULL || cols <= 0)
+        return 0;
+    if (col >= cols)
+        col = cols - 1;
+    if (col < 0)
+        col = 0;
+    if (!is_word_cell(&cells[col]))
+        return col;
+    int x = col;
+    while (x > 0 && is_word_cell(&cells[x - 1]))
+        x--;
+    return x;
+}
+
+long
+term_word_end(Cell *cells, int cols, int col)
+{
+    if (cells == NULL || cols <= 0)
+        return 0;
+    if (col >= cols)
+        col = cols - 1;
+    if (col < 0)
+        col = 0;
+    if (!is_word_cell(&cells[col]))
+        return col + 1;
+    int x = col;
+    while (x < cols && is_word_cell(&cells[x]))
+        x++;
+    return x;
+}
+
+void
+term_sel_clear(Term *t)
+{
+    t->sel_active = 0;
+    t->dirty = 1;
+}
+
+static long
+clamp_sel_line(Term *t, long line)
+{
+    long n = t->buf->count;
+    if (line < 0)
+        return 0;
+    if (line >= n)
+        return n - 1;
+    return line;
+}
+
+static int
+clamp_col(Term *t, int col)
+{
+    if (col < 0)
+        return 0;
+    if (col >= t->cols)
+        return t->cols - 1;
+    return col;
+}
+
+void
+term_sel_start(Term *t, long line, int col, int mode)
+{
+    line = clamp_sel_line(t, line);
+    col = clamp_col(t, col);
+    t->sel_mode = mode;
+    t->sel_aline = line;
+    t->sel_acol = col;
+    t->sel_active = 1;
+    if (mode == 1) {
+        Cell *l = term_line(t, line);
+        long w0 = term_word_start(l, t->cols, col);
+        long w1 = term_word_end(l, t->cols, col);
+        t->sel_anchor_w0 = w0;
+        t->sel_anchor_w1 = w1;
+        t->sel_line0 = line;
+        t->sel_col0 = (int)w0;
+        t->sel_line1 = line;
+        t->sel_col1 = (int)w1;
+    } else if (mode == 2) {
+        t->sel_line0 = line;
+        t->sel_col0 = 0;
+        t->sel_line1 = line + 1;
+        t->sel_col1 = 0;
+    } else {
+        t->sel_line0 = line;
+        t->sel_col0 = col;
+        t->sel_line1 = line;
+        t->sel_col1 = col + 1;
+    }
+    t->dirty = 1;
+}
+
+void
+term_sel_update(Term *t, long line, int col)
+{
+    if (!t->sel_active)
+        return;
+    line = clamp_sel_line(t, line);
+    col = clamp_col(t, col);
+    if (t->sel_mode == 2) {
+        if (line < t->sel_aline) {
+            t->sel_line0 = line;
+            t->sel_col0 = 0;
+            t->sel_line1 = t->sel_aline + 1;
+            t->sel_col1 = 0;
+        } else {
+            t->sel_line0 = t->sel_aline;
+            t->sel_col0 = 0;
+            t->sel_line1 = line + 1;
+            t->sel_col1 = 0;
+        }
+    } else if (t->sel_mode == 1) {
+        Cell *l = term_line(t, line);
+        long w0 = term_word_start(l, t->cols, col);
+        long w1 = term_word_end(l, t->cols, col);
+        if (line < t->sel_aline || (line == t->sel_aline && w0 < t->sel_anchor_w0)) {
+            t->sel_line0 = line;
+            t->sel_col0 = (int)w0;
+            t->sel_line1 = t->sel_aline;
+            t->sel_col1 = (int)t->sel_anchor_w1;
+        } else {
+            t->sel_line0 = t->sel_aline;
+            t->sel_col0 = (int)t->sel_anchor_w0;
+            t->sel_line1 = line;
+            t->sel_col1 = (int)w1;
+        }
+    } else {
+        if (line < t->sel_aline || (line == t->sel_aline && col < t->sel_acol)) {
+            t->sel_line0 = line;
+            t->sel_col0 = col;
+            t->sel_line1 = t->sel_aline;
+            t->sel_col1 = t->sel_acol + 1;
+        } else {
+            t->sel_line0 = t->sel_aline;
+            t->sel_col0 = t->sel_acol;
+            t->sel_line1 = line;
+            t->sel_col1 = col + 1;
+        }
+    }
+    t->dirty = 1;
+}
+
+void
+term_sel_all(Term *t)
+{
+    long n = t->buf->count;
+    /* Hoppa över tomma rader i slutet så att kopierad text inte får extra radbrytningar. */
+    long last = n - 1;
+    while (last > 0) {
+        Cell *l = term_line(t, last);
+        int used = 0;
+        if (l != NULL) {
+            for (int x = 0; x < t->cols; x++) {
+                if (l[x].ch != 0 && l[x].ch != ' ') {
+                    used = 1;
+                    break;
+                }
+            }
+        }
+        if (used)
+            break;
+        last--;
+    }
+    t->sel_mode = 0;
+    t->sel_active = 1;
+    t->sel_line0 = 0;
+    t->sel_col0 = 0;
+    t->sel_line1 = last;
+    t->sel_col1 = t->cols;
+    t->sel_aline = 0;
+    t->sel_acol = 0;
+    t->dirty = 1;
+}
+
+/* Lägger till texten i markeringen i en dynamisk sträng. */
+int
+term_sel_text(Term *t, char **out)
+{
+    *out = NULL;
+    if (!t->sel_active)
+        return 0;
+    long last = (t->sel_col1 == 0) ? t->sel_line1 - 1 : t->sel_line1;
+    if (last < t->sel_line0)
+        return 0;
+    size_t cap = 256;
+    size_t len = 0;
+    char *buf = malloc(cap);
+    if (buf == NULL)
+        return 0;
+
+    for (long L = t->sel_line0; L <= last; L++) {
+        Cell *l = term_line(t, L);
+        if (l == NULL)
+            continue;
+        int x0 = (L == t->sel_line0) ? t->sel_col0 : 0;
+        int x1 = (L == last) ? (t->sel_col1 == 0 ? 0 : t->sel_col1) : t->cols;
+        if (x1 > t->cols)
+            x1 = t->cols;
+        if (x0 < 0)
+            x0 = 0;
+        int endx = x0;
+        for (int x = x0; x < x1; x++) {
+            if (l[x].flags & F_CONT)
+                continue;
+            if (l[x].ch != 0 && l[x].ch != ' ')
+                endx = x + 1;
+        }
+        for (int x = x0; x < endx; x++) {
+            if (l[x].flags & F_CONT)
+                continue;
+            char tmp[4];
+            int k = lt_utf8_encode(l[x].ch != 0 ? l[x].ch : ' ', tmp);
+            if (len + (size_t)k + 2 > cap) {
+                cap = cap * 2 + (size_t)k;
+                char *n = realloc(buf, cap);
+                if (n == NULL) {
+                    free(buf);
+                    return 0;
+                }
+                buf = n;
+            }
+            memcpy(buf + len, tmp, (size_t)k);
+            len += (size_t)k;
+        }
+        if (L < last) {
+            if (len + 2 > cap) {
+                cap = cap * 2 + 2;
+                char *n = realloc(buf, cap);
+                if (n == NULL) {
+                    free(buf);
+                    return 0;
+                }
+                buf = n;
+            }
+            buf[len++] = '\n';
+        }
+    }
+    buf[len] = '\0';
+    *out = buf;
+    return (int)len;
+}
+
+/* Förskjuter markering och sökträff när äldsta raden släpps (delta = -1). */
+static void
+sel_shift(Term *t, long delta)
+{
+    if (t->hl_line >= 0) {
+        t->hl_line += delta;
+        if (t->hl_line < 0)
+            t->hl_line = -1;
+    }
+    if (!t->sel_active)
+        return;
+    t->sel_line0 += delta;
+    t->sel_line1 += delta;
+    t->sel_aline += delta;
+    long last = (t->sel_col1 == 0) ? t->sel_line1 - 1 : t->sel_line1;
+    if (last < 0) {
+        t->sel_active = 0;
+        return;
+    }
+    if (t->sel_line0 < 0) {
+        t->sel_line0 = 0;
+        t->sel_col0 = 0;
+    }
+    if (t->sel_aline < 0)
+        t->sel_aline = 0;
+}
+
+void
+term_hl_clear(Term *t)
+{
+    if (t->hl_line >= 0) {
+        t->hl_line = -1;
+        t->dirty = 1;
+    }
+}
+
+void
+term_hl_set(Term *t, long line, int col0, int col1)
+{
+    t->hl_line = line;
+    t->hl_col0 = col0;
+    t->hl_col1 = col1;
+    t->dirty = 1;
+}
+
+/* Text av en rad, med trimning av avslutande blanksteg. colmap[b] ger
+ * cellkolumnen för byte b (och slutkolumnen för längden). */
+int
+term_line_text(Term *t, long line, char *out, int outsz, int *colmap, int mapsz)
+{
+    if (outsz < 1)
+        return 0;
+    Cell *l = term_line(t, line);
+    if (l == NULL) {
+        out[0] = '\0';
+        if (colmap != NULL && mapsz > 0)
+            colmap[0] = 0;
+        return 0;
+    }
+    int last = -1;
+    for (int x = 0; x < t->cols; x++) {
+        if (l[x].flags & F_CONT)
+            continue;
+        if (l[x].ch != 0 && l[x].ch != ' ')
+            last = x;
+    }
+    int n = 0;
+    int endcol = 0;
+    for (int x = 0; x <= last; x++) {
+        if (l[x].flags & F_CONT)
+            continue;
+        char tmp[4];
+        int k = lt_utf8_encode(l[x].ch != 0 ? l[x].ch : ' ', tmp);
+        if (n + k >= outsz)
+            break;
+        for (int j = 0; j < k; j++) {
+            out[n] = tmp[j];
+            if (colmap != NULL && n < mapsz)
+                colmap[n] = x;
+            n++;
+        }
+        endcol = x + ((l[x].flags & F_WIDE) ? 2 : 1);
+    }
+    out[n] = '\0';
+    if (colmap != NULL && n < mapsz)
+        colmap[n] = last >= 0 ? endcol : 0;
+    return n;
+}
+
+/* Rad i en given buffert (även huvudbufferten när alternativ skärm är aktiv). */
+static Cell *
+buf_line(Term *t, Buf *b, long logical)
+{
+    if (logical < 0 || logical >= b->count)
+        return NULL;
+    Cell *l = *lptr(b, (int)logical);
+    RowHdr *h = ROWHDR(l);
+    if (h->clen == 0 && h->len >= t->cols)
+        return l;
+    return row_expand(l, term_scratch(t), t->cols);
+}
+
+/* Sätter ihop raderna l0..l1 till text utan avslutande blanksteg och tomma rader. */
+static int
+lines_join(Term *t, Buf *b, long l0, long l1, char **out)
+{
+    *out = NULL;
+    if (l0 < 0)
+        l0 = 0;
+    if (l1 >= b->count)
+        l1 = b->count - 1;
+    if (l0 > l1)
+        return 0;
+    size_t cap = 256, len = 0;
+    char *buf = malloc(cap);
+    if (buf == NULL)
+        return 0;
+    for (long L = l0; L <= l1; L++) {
+        Cell *l = buf_line(t, b, L);
+        if (l == NULL)
+            continue;
+        int endx = 0;
+        for (int x = 0; x < t->cols; x++) {
+            if (l[x].flags & F_CONT)
+                continue;
+            if (l[x].ch != 0 && l[x].ch != ' ')
+                endx = x + 1;
+        }
+        for (int x = 0; x < endx; x++) {
+            if (l[x].flags & F_CONT)
+                continue;
+            char tmp[4];
+            int k = lt_utf8_encode(l[x].ch != 0 ? l[x].ch : ' ', tmp);
+            if (len + (size_t)k + 2 > cap) {
+                cap = cap * 2 + (size_t)k + 2;
+                char *nb = realloc(buf, cap);
+                if (nb == NULL) {
+                    free(buf);
+                    return 0;
+                }
+                buf = nb;
+            }
+            memcpy(buf + len, tmp, (size_t)k);
+            len += (size_t)k;
+        }
+        if (L < l1) {
+            if (len + 2 > cap) {
+                cap = cap * 2 + 2;
+                char *nb = realloc(buf, cap);
+                if (nb == NULL) {
+                    free(buf);
+                    return 0;
+                }
+                buf = nb;
+            }
+            buf[len++] = '\n';
+        }
+    }
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == ' '))
+        len--;
+    buf[len] = '\0';
+    *out = buf;
+    return (int)len;
+}
+
+/* Hoppar till föregående (dir < 0) eller nästa (dir > 0) kommandoprompt.
+ * current_top är den översta synliga raden. Returnerar radnumret eller -1. */
+long
+term_prompt_jump(Term *t, long current_top, int dir)
+{
+    Buf *b = t->buf;
+    if (b->ring == NULL)
+        return -1;
+    long target = -1;
+    if (dir < 0) {
+        for (long L = current_top - 1; L >= 0; L--) {
+            Cell *l = *lptr(b, (int)L);
+            if (ROWHDR(l)->flags & ROW_MARK_PROMPT) {
+                target = L;
+                break;
+            }
+        }
+    } else {
+        long start = current_top + 1;
+        if (start < 0)
+            start = 0;
+        for (long L = start; L < b->count; L++) {
+            Cell *l = *lptr(b, (int)L);
+            if (ROWHDR(l)->flags & ROW_MARK_PROMPT) {
+                target = L;
+                break;
+            }
+        }
+    }
+    if (target < 0)
+        return -1;
+    int hist = b->count - t->rows;
+    int want = (int)(hist - target);
+    if (want < 0)
+        want = 0;
+    if (want > hist)
+        want = hist;
+    t->view_off = want;
+    t->dirty = 1;
+    return target;
+}
+
+/* Text från det senaste avslutade kommandots utdata (OSC 133 C..D). */
+int
+term_cmd_output(Term *t, char **out)
+{
+    *out = NULL;
+    Buf *b = &t->main_buf;
+    if (b->ring == NULL || b->count <= 0)
+        return 0;
+    long D = -1, C = -1;
+    for (long L = b->count - 1; L >= 0; L--) {
+        Cell *l = *lptr(b, (int)L);
+        if (ROWHDR(l)->flags & ROW_MARK_CMD_END) {
+            D = L;
+            break;
+        }
+    }
+    if (D < 0)
+        return 0;
+    for (long L = D; L >= 0; L--) {
+        Cell *l = *lptr(b, (int)L);
+        if (ROWHDR(l)->flags & ROW_MARK_CMD) {
+            C = L;
+            break;
+        }
+    }
+    if (C < 0 || C > D)
+        return 0;
+    return lines_join(t, b, C, D, out);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Rullning                                                                  */
+/* ------------------------------------------------------------------------- */
+
+static int main_ring_set_cap(Term *t, int new_cap);
+static void
+scroll_full_up(Term *t)
+{
+    Buf *b = t->buf;
+    Cell fill = blank_cell(t);
+    int evicted = 0;
+    if (b == &t->main_buf && b->count >= b->cap && t->scrollback > 0) {
+        int maxcap = t->scrollback + t->rows;
+        if (b->cap < maxcap) {
+            int ncap = b->cap * 2;
+            if (ncap > maxcap)
+                ncap = maxcap;
+            main_ring_set_cap(t, ncap);
+        }
+    }
+    if (b->count < b->cap) {
+        Cell *nl = line_alloc(t->cols, fill);
+        b->ring[(b->start + b->count) % b->cap] = nl;
+        b->count++;
+        if (t->view_off > 0)
+            t->view_off++;
+    } else {
+        Cell *old = b->ring[b->start];
+        RowHdr *oh = ROWHDR(old);
+        b->start = (b->start + 1) % b->cap;
+        if (oh->clen != 0 || oh->len < t->cols) {
+            /* historikraden som släpps var trimmad eller komprimerad */
+            row_free(old);
+            old = line_alloc(t->cols, fill);
+        } else {
+            line_fill(old, t->cols, fill);
+            ROWHDR(old)->flags = 0;
+        }
+        b->ring[(b->start + b->count - 1) % b->cap] = old;
+        evicted = 1;
+        if (!t->in_alt)
+            sel_shift(t, -1);
+    }
+    if (b == &t->main_buf && b->count > t->rows) {
+        /* raden som nu blev historik: trimma den till det som syns */
+        int slot = (b->start + b->count - t->rows - 1 + b->cap) % b->cap;
+        Cell *l = b->ring[slot];
+        int used = row_used(l, t->cols);
+        b->ring[slot] = row_trim(l, used);
+        if (evicted && t->compact_cursor > 0)
+            t->compact_cursor--;
+        if (t->compact_cursor < 0)
+            t->compact_cursor = 0;
+    }
+}
+
+/* Rullar raderna top..bottom uppåt utan att röra historiken. */
+static void
+region_up_raw(Term *t, int top, int bottom, int n)
+{
+    Buf *b = t->buf;
+    int base = b->count - t->rows;
+    Cell fill = blank_cell(t);
+    int height = bottom - top + 1;
+    if (n > height)
+        n = height;
+    for (int k = 0; k < n; k++) {
+        Cell *p = *lptr(b, base + top);
+        for (int y = top; y < bottom; y++)
+            *lptr(b, base + y) = *lptr(b, base + y + 1);
+        line_fill(p, t->cols, fill);
+        ROWHDR(p)->flags = 0;
+        *lptr(b, base + bottom) = p;
+    }
+}
+
+static void
+scroll_up_region(Term *t, int top, int bottom, int n)
+{
+    if (top == 0 && bottom == t->rows - 1) {
+        for (int k = 0; k < n; k++)
+            scroll_full_up(t);
+    } else {
+        region_up_raw(t, top, bottom, n);
+    }
+}
+
+/* Rullar raderna top..bottom nedåt. */
+static void
+region_down_raw(Term *t, int top, int bottom, int n)
+{
+    Buf *b = t->buf;
+    int base = b->count - t->rows;
+    Cell fill = blank_cell(t);
+    int height = bottom - top + 1;
+    if (n > height)
+        n = height;
+    for (int k = 0; k < n; k++) {
+        Cell *p = *lptr(b, base + bottom);
+        for (int y = bottom; y > top; y--)
+            *lptr(b, base + y) = *lptr(b, base + y - 1);
+        line_fill(p, t->cols, fill);
+        ROWHDR(p)->flags = 0;
+        *lptr(b, base + top) = p;
+    }
+}
+
+static void
+do_lf(Term *t)
+{
+    t->wrap_pending = 0;
+    if (t->cy == t->bottom)
+        scroll_up_region(t, t->top, t->bottom, 1);
+    else if (t->cy < t->rows - 1)
+        t->cy++;
+}
+
+static void
+do_ri(Term *t)
+{
+    t->wrap_pending = 0;
+    if (t->cy == t->top)
+        region_down_raw(t, t->top, t->bottom, 1);
+    else if (t->cy > 0)
+        t->cy--;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Radering, infogning och borttagning                                       */
+/* ------------------------------------------------------------------------- */
+
+static void
+erase_cells(Term *t, int y, int x0, int x1)
+{
+    if (y < 0 || y >= t->rows)
+        return;
+    if (x0 < 0)
+        x0 = 0;
+    if (x1 >= t->cols)
+        x1 = t->cols - 1;
+    if (x0 > x1)
+        return;
+    Cell *l = srow(t, y);
+    Cell fill = blank_cell(t);
+    for (int x = x0; x <= x1; x++)
+        l[x] = fill;
+    /* Rensa trasiga breda tecken vid kanterna. */
+    if (x0 > 0 && (l[x0 - 1].flags & F_WIDE)) {
+        l[x0 - 1].flags &= (uint8_t)~F_WIDE;
+    }
+    if (x1 + 1 < t->cols && (l[x1 + 1].flags & F_CONT)) {
+        l[x1 + 1].flags &= (uint8_t)~F_CONT;
+        if (l[x1].flags & F_WIDE)
+            l[x1].flags &= (uint8_t)~F_WIDE;
+    }
+}
+
+static void
+erase_display(Term *t, int mode)
+{
+    if (mode == 0) {
+        erase_cells(t, t->cy, t->cx, t->cols - 1);
+        for (int y = t->cy + 1; y < t->rows; y++)
+            erase_cells(t, y, 0, t->cols - 1);
+    } else if (mode == 1) {
+        for (int y = 0; y < t->cy; y++)
+            erase_cells(t, y, 0, t->cols - 1);
+        erase_cells(t, t->cy, 0, t->cx);
+    } else if (mode == 2) {
+        for (int y = 0; y < t->rows; y++)
+            erase_cells(t, y, 0, t->cols - 1);
+    }
+}
+
+static void
+erase_line(Term *t, int mode)
+{
+    if (mode == 0)
+        erase_cells(t, t->cy, t->cx, t->cols - 1);
+    else if (mode == 1)
+        erase_cells(t, t->cy, 0, t->cx);
+    else if (mode == 2)
+        erase_cells(t, t->cy, 0, t->cols - 1);
+}
+
+static void
+insert_chars(Term *t, int n)
+{
+    if (n < 1)
+        n = 1;
+    Cell *l = srow(t, t->cy);
+    if (t->cx >= t->cols)
+        return;
+    if (n > t->cols - t->cx)
+        n = t->cols - t->cx;
+    memmove(&l[t->cx + n], &l[t->cx], sizeof(Cell) * (size_t)(t->cols - t->cx - n));
+    Cell fill = blank_cell(t);
+    for (int i = 0; i < n; i++)
+        l[t->cx + i] = fill;
+}
+
+static void
+delete_chars(Term *t, int n)
+{
+    if (n < 1)
+        n = 1;
+    Cell *l = srow(t, t->cy);
+    if (t->cx >= t->cols)
+        return;
+    if (n > t->cols - t->cx)
+        n = t->cols - t->cx;
+    memmove(&l[t->cx], &l[t->cx + n], sizeof(Cell) * (size_t)(t->cols - t->cx - n));
+    Cell fill = blank_cell(t);
+    for (int i = t->cols - n; i < t->cols; i++)
+        l[i] = fill;
+}
+
+static void
+insert_lines(Term *t, int n)
+{
+    if (t->cy < t->top || t->cy > t->bottom)
+        return;
+    region_down_raw(t, t->cy, t->bottom, n);
+}
+
+static void
+delete_lines(Term *t, int n)
+{
+    if (t->cy < t->top || t->cy > t->bottom)
+        return;
+    region_up_raw(t, t->cy, t->bottom, n);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Markör och teckeninsättning                                               */
+/* ------------------------------------------------------------------------- */
+
+static void
+cup(Term *t, int row, int col)
+{
+    row--;
+    col--;
+    if (t->origin) {
+        if (row < 0)
+            row = 0;
+        row += t->top;
+        if (row > t->bottom)
+            row = t->bottom;
+    } else {
+        if (row < 0)
+            row = 0;
+        if (row >= t->rows)
+            row = t->rows - 1;
+    }
+    if (col < 0)
+        col = 0;
+    if (col >= t->cols)
+        col = t->cols - 1;
+    t->cy = row;
+    t->cx = col;
+    t->wrap_pending = 0;
+}
+
+static void
+cursor_up(Term *t, int n)
+{
+    int lim = (t->cy >= t->top && t->cy <= t->bottom) ? t->top : 0;
+    t->cy -= n;
+    if (t->cy < lim)
+        t->cy = lim;
+    t->wrap_pending = 0;
+}
+
+static void
+cursor_down(Term *t, int n)
+{
+    int lim = (t->cy >= t->top && t->cy <= t->bottom) ? t->bottom : t->rows - 1;
+    t->cy += n;
+    if (t->cy > lim)
+        t->cy = lim;
+    t->wrap_pending = 0;
+}
+
+static void
+cursor_left(Term *t, int n)
+{
+    t->cx -= n;
+    if (t->cx < 0)
+        t->cx = 0;
+    t->wrap_pending = 0;
+}
+
+static void
+cursor_right(Term *t, int n)
+{
+    t->cx += n;
+    if (t->cx >= t->cols)
+        t->cx = t->cols - 1;
+    t->wrap_pending = 0;
+}
+
+static void
+term_putc(Term *t, uint32_t cp)
+{
+    int w = lt_char_width(cp);
+    if (w == 0)
+        return;
+    if (w > t->cols)
+        w = 1;
+    if (t->wrap_pending) {
+        t->wrap_pending = 0;
+        if (t->autowrap) {
+            t->cx = 0;
+            do_lf(t);
+        }
+    }
+    if (w == 2 && t->cx == t->cols - 1) {
+        if (t->autowrap) {
+            erase_cells(t, t->cy, t->cx, t->cx);
+            t->cx = 0;
+            do_lf(t);
+        } else {
+            w = 1;
+        }
+    }
+    Cell *l = srow(t, t->cy);
+    if (t->insert_mode) {
+        if (t->cx + w < t->cols)
+            memmove(&l[t->cx + w], &l[t->cx], sizeof(Cell) * (size_t)(t->cols - t->cx - w));
+        Cell fill = blank_cell(t);
+        for (int k = 0; k < w && t->cx + k < t->cols; k++)
+            l[t->cx + k] = fill;
+    }
+    /* Städa halva breda tecken som skrivs över. */
+    if (t->cx > 0 && (l[t->cx - 1].flags & F_WIDE))
+        l[t->cx - 1].flags &= (uint8_t)~F_WIDE;
+    if ((l[t->cx].flags & F_WIDE) && t->cx + 1 < t->cols)
+        l[t->cx + 1].flags &= (uint8_t)~F_CONT;
+    if (w == 1 && t->cx + 1 < t->cols && (l[t->cx + 1].flags & F_CONT))
+        l[t->cx + 1].flags &= (uint8_t)~F_CONT;
+
+    l[t->cx].ch = cp;
+    l[t->cx].fg = t->fg;
+    l[t->cx].bg = t->bg;
+    l[t->cx].flags = (uint8_t)(t->flags | (w == 2 ? F_WIDE : 0));
+    l[t->cx].link = (uint8_t)t->cur_link;
+    if (w == 2 && t->cx + 1 < t->cols) {
+        l[t->cx + 1].ch = 0;
+        l[t->cx + 1].fg = t->fg;
+        l[t->cx + 1].bg = t->bg;
+        l[t->cx + 1].flags = F_CONT;
+        l[t->cx + 1].link = (uint8_t)t->cur_link;
+    }
+    t->cx += w;
+    if (t->cx >= t->cols) {
+        if (t->autowrap) {
+            t->cx = t->cols - 1;
+            t->wrap_pending = 1;
+        } else {
+            t->cx = t->cols - 1;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Scrollback och alternativ skärm                                           */
+/* ------------------------------------------------------------------------- */
+
+void
+term_clear_scrollback(Term *t)
+{
+    Buf *b = &t->main_buf;
+    int hist = b->count - t->rows;
+    for (int i = 0; i < hist; i++) {
+        row_free(b->ring[b->start]);
+        b->ring[b->start] = NULL;
+        b->start = (b->start + 1) % b->cap;
+        b->count--;
+    }
+    if (!t->in_alt) {
+        t->sel_active = 0;
+        t->hl_line = -1;
+        t->view_off = 0;
+    }
+    t->compact_cursor = 0;
+    if (b->cap > t->rows)
+        main_ring_set_cap(t, t->rows);
+    t->dirty = 1;
+}
+
+static void
+save_cursor(Term *t)
+{
+    t->s_cx = t->cx;
+    t->s_cy = t->cy;
+    t->s_fg = t->fg;
+    t->s_bg = t->bg;
+    t->s_flags = t->flags;
+    t->s_origin = t->origin;
+    t->s_autowrap = t->autowrap;
+    t->s_valid = 1;
+}
+
+static void
+restore_cursor(Term *t)
+{
+    if (!t->s_valid)
+        return;
+    t->cx = t->s_cx < t->cols ? t->s_cx : t->cols - 1;
+    t->cy = t->s_cy < t->rows ? t->s_cy : t->rows - 1;
+    t->fg = t->s_fg;
+    t->bg = t->s_bg;
+    t->flags = t->s_flags;
+    t->origin = t->s_origin;
+    t->autowrap = t->s_autowrap;
+    t->wrap_pending = 0;
+}
+
+static void
+alt_enter(Term *t, int clear, int save)
+{
+    if (save)
+        save_cursor(t);
+    if (clear) {
+        Buf *b = &t->alt_buf;
+        Cell fill = default_cell();
+        for (int i = 0; i < b->count; i++) {
+            line_fill(*lptr(b, i), t->cols, fill);
+            ROWHDR(*lptr(b, i))->flags = 0;
+        }
+        b->start = 0;
+    }
+    t->in_alt = 1;
+    t->buf = &t->alt_buf;
+    t->top = 0;
+    t->bottom = t->rows - 1;
+    t->view_off = 0;
+    t->sel_active = 0;
+    t->hl_line = -1;
+}
+
+static void
+alt_leave(Term *t, int restore)
+{
+    t->in_alt = 0;
+    t->buf = &t->main_buf;
+    t->top = 0;
+    t->bottom = t->rows - 1;
+    t->view_off = 0;
+    t->sel_active = 0;
+    t->hl_line = -1;
+    if (restore)
+        restore_cursor(t);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Ändra storlek                                                             */
+/* ------------------------------------------------------------------------- */
+
+static void
+buf_resize_cols(Term *t, Buf *b, int newcols)
+{
+    if (newcols == b->cols)
+        return;
+    int oldcols = b->cols;
+    Cell fill = default_cell();
+    int hist = b->count - b->rows;
+    for (int i = 0; i < b->count; i++) {
+        Cell *l = *lptr(b, i);
+        uint8_t marks = ROWHDR(l)->flags;
+        Cell *src = row_expand(l, term_scratch(t), oldcols);
+        Cell *nl = line_alloc(newcols, fill);
+        int keep = oldcols < newcols ? oldcols : newcols;
+        memcpy(nl, src, sizeof(Cell) * (size_t)keep);
+        /* Rensa eventuellt halvt brett tecken vid snittet. */
+        if (newcols < oldcols && keep > 0 && (nl[keep - 1].flags & F_WIDE) && keep == newcols)
+            nl[keep - 1].flags &= (uint8_t)~F_WIDE;
+        row_free(l);
+        if (b == &t->main_buf && i < hist)
+            nl = row_trim(nl, row_used(nl, newcols));
+        ROWHDR(nl)->flags = marks;
+        *lptr(b, i) = nl;
+    }
+    b->cols = newcols;
+    if (b == &t->main_buf)
+        t->compact_cursor = 0;
+}
+
+/* Sätter ny kapacitet på huvudbuffertens ring och behåller radordningen. */
+static int
+main_ring_set_cap(Term *t, int new_cap)
+{
+    Buf *b = &t->main_buf;
+    if (new_cap < t->rows)
+        new_cap = t->rows;
+    if (new_cap == b->cap)
+        return 0;
+    Cell **nr = calloc((size_t)new_cap, sizeof(Cell *));
+    if (nr == NULL)
+        abort();
+    int keep = b->count < new_cap ? b->count : new_cap;
+    int dropped = b->count - keep;
+    for (int i = 0; i < dropped; i++)
+        row_free(*lptr(b, i));
+    for (int i = 0; i < keep; i++)
+        nr[i] = *lptr(b, dropped + i);
+    free(b->ring);
+    b->ring = nr;
+    b->start = 0;
+    b->cap = new_cap;
+    b->count = keep;
+    if (dropped > 0 && t->compact_cursor > 0) {
+        t->compact_cursor -= dropped;
+        if (t->compact_cursor < 0)
+            t->compact_cursor = 0;
+    }
+    return dropped;
+}
+
+void
+term_set_scrollback(Term *t, int lines)
+{
+    if (lines < 0)
+        lines = 0;
+    if (lines > 200000)
+        lines = 200000;
+    t->scrollback = lines;
+    int maxcap = lines + t->rows;
+    int want = t->main_buf.cap > maxcap ? maxcap : t->main_buf.cap;
+    int drop = main_ring_set_cap(t, want);
+    if (drop > 0)
+        sel_shift(t, -drop);
+    clamp_view(t);
+    t->dirty = 1;
+}
+
+void
+term_set_size(Term *t, int cols, int rows)
+{
+    if (cols < 1)
+        cols = 1;
+    if (rows < 1)
+        rows = 1;
+    if (cols == t->cols && rows == t->rows)
+        return;
+
+    int old_cols = t->cols;
+    int old_rows = t->rows;
+    Buf *mb = &t->main_buf;
+    Buf *ab = &t->alt_buf;
+
+    /* Markörens logiska rad i huvudbufferten respektive altbufferten. */
+    long main_L = (long)mb->count - old_rows + t->cy;
+    int alt_cy = t->cy;
+
+    if (cols != old_cols) {
+        buf_resize_cols(t, mb, cols);
+        buf_resize_cols(t, ab, cols);
+        t->cols = cols;
+        if (t->cx >= cols)
+            t->cx = cols - 1;
+        t->wrap_pending = 0;
+    }
+
+    /* Huvudbufferten: rader */
+    if (rows > old_rows) {
+        int add = rows - old_rows;
+        int maxcap = t->scrollback + rows;
+        int want = mb->cap < maxcap ? mb->cap : maxcap;
+        int need = mb->count + add;
+        if (want < need)
+            want = need < maxcap ? need : maxcap;
+        int drop = main_ring_set_cap(t, want);
+        main_L -= drop;
+        long hist = mb->count > old_rows ? mb->count - old_rows : 0;
+        int from_hist = add < hist ? add : (int)hist;
+        int blanks = add - from_hist;
+        Cell fill = default_cell();
+        /* Historikrader som blir skärmrader måste vara hela och skrivbara. */
+        for (int i = 0; i < from_hist; i++) {
+            int idx = mb->count - old_rows - from_hist + i;
+            int slot = (mb->start + idx) % mb->cap;
+            mb->ring[slot] = row_make_full(mb->ring[slot], cols);
+        }
+        for (int i = 0; i < blanks; i++) {
+            if (mb->count < mb->cap) {
+                mb->ring[(mb->start + mb->count) % mb->cap] = line_alloc(cols, fill);
+                mb->count++;
+            }
+        }
+    } else if (rows < old_rows) {
+        int maxcap = t->scrollback + rows;
+        int want = mb->cap < maxcap ? mb->cap : maxcap;
+        int drop = main_ring_set_cap(t, want);
+        main_L -= drop;
+    }
+
+    /* Altbufferten: rader */
+    if (rows != old_rows) {
+        Cell **nr = calloc((size_t)rows, sizeof(Cell *));
+        if (nr == NULL)
+            abort();
+        Cell fill = default_cell();
+        if (rows > old_rows) {
+            for (int i = 0; i < old_rows; i++)
+                nr[i] = *lptr(ab, i);
+            for (int i = old_rows; i < rows; i++)
+                nr[i] = line_alloc(cols, fill);
+        } else {
+            int cut = old_rows - rows;
+            for (int i = 0; i < cut; i++)
+                row_free(*lptr(ab, i));
+            for (int i = 0; i < rows; i++)
+                nr[i] = *lptr(ab, cut + i);
+            alt_cy -= cut;
+            if (alt_cy < 0)
+                alt_cy = 0;
+        }
+        free(ab->ring);
+        ab->ring = nr;
+        ab->start = 0;
+        ab->count = rows;
+        ab->cap = rows;
+    }
+
+    mb->rows = rows;
+    ab->rows = rows;
+    t->rows = rows;
+    t->top = 0;
+    t->bottom = rows - 1;
+    t->wrap_pending = 0;
+
+    if (t->in_alt) {
+        if (alt_cy >= rows)
+            alt_cy = rows - 1;
+        t->cy = alt_cy;
+    } else {
+        long ncy = main_L - ((long)mb->count - rows);
+        if (ncy < 0)
+            ncy = 0;
+        if (ncy >= rows)
+            ncy = rows - 1;
+        t->cy = (int)ncy;
+    }
+    clamp_view(t);
+
+    if (t->fd >= 0) {
+        struct winsize ws;
+        memset(&ws, 0, sizeof(ws));
+        ws.ws_row = (unsigned short)rows;
+        ws.ws_col = (unsigned short)cols;
+        ioctl(t->fd, TIOCSWINSZ, &ws);
+    }
+    t->dirty = 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Tolkare: hjälpfunktioner                                                  */
+/* ------------------------------------------------------------------------- */
+
+enum {
+    PS_GROUND = 0,
+    PS_ESC,
+    PS_ESC_INT,
+    PS_CSI_ENTRY,
+    PS_CSI_PARAM,
+    PS_CSI_INT,
+    PS_OSC,
+    PS_OSC_ESC,
+    PS_STR,
+    PS_STR_ESC,
+    PS_UTF8,
+};
+
+static int
+getp(Term *t, int i, int def)
+{
+    if (i < t->nparams) {
+        int v = t->params[i];
+        if (v >= 0)
+            return v;
+    }
+    return def;
+}
+
+static void
+push_param(Term *t)
+{
+    if (t->nparams < 24)
+        t->params[t->nparams++] = t->cur_digits ? t->cur_val : -1;
+    t->cur_val = 0;
+    t->cur_digits = 0;
+}
+
+static void
+csi_reset(Term *t)
+{
+    t->p_private = 0;
+    t->p_inter = 0;
+    t->nparams = 0;
+    t->cur_val = 0;
+    t->cur_digits = 0;
+}
+
+static void
+sgr(Term *t)
+{
+    if (t->nparams == 0) {
+        t->fg = COLOR_DEF_FG;
+        t->bg = COLOR_DEF_BG;
+        t->flags = 0;
+        return;
+    }
+    for (int i = 0; i < t->nparams; i++) {
+        int p = t->params[i];
+        if (p < 0)
+            p = 0;
+        switch (p) {
+        case 0:
+            t->fg = COLOR_DEF_FG;
+            t->bg = COLOR_DEF_BG;
+            t->flags = 0;
+            break;
+        case 1: t->flags |= F_BOLD; break;
+        case 2: t->flags |= F_DIM; break;
+        case 3: t->flags |= F_ITALIC; break;
+        case 4: t->flags |= F_UNDER; break;
+        case 7: t->flags |= F_REVERSE; break;
+        case 8: break;
+        case 9: t->flags |= F_STRIKE; break;
+        case 21: case 22: t->flags &= (uint8_t)~(F_BOLD | F_DIM); break;
+        case 23: t->flags &= (uint8_t)~F_ITALIC; break;
+        case 24: t->flags &= (uint8_t)~F_UNDER; break;
+        case 27: t->flags &= (uint8_t)~F_REVERSE; break;
+        case 29: t->flags &= (uint8_t)~F_STRIKE; break;
+        case 30: case 31: case 32: case 33: case 34: case 35: case 36: case 37:
+            t->fg = (uint8_t)(p - 30);
+            break;
+        case 39:
+            t->fg = COLOR_DEF_FG;
+            break;
+        case 40: case 41: case 42: case 43: case 44: case 45: case 46: case 47:
+            t->bg = (uint8_t)(p - 40);
+            break;
+        case 49:
+            t->bg = COLOR_DEF_BG;
+            break;
+        case 90: case 91: case 92: case 93: case 94: case 95: case 96: case 97:
+            t->fg = (uint8_t)(p - 90 + 8);
+            break;
+        case 100: case 101: case 102: case 103: case 104: case 105: case 106: case 107:
+            t->bg = (uint8_t)(p - 100 + 8);
+            break;
+        case 38:
+        case 48: {
+            int j = i + 1;
+            while (j < t->nparams && t->params[j] < 0)
+                j++;
+            if (j >= t->nparams)
+                break;
+            int mode = t->params[j];
+            if (mode == 5) {
+                int k = j + 1;
+                while (k < t->nparams && t->params[k] < 0)
+                    k++;
+                if (k < t->nparams) {
+                    int idx = t->params[k];
+                    uint8_t ci;
+                    if (idx >= 0 && idx < 16)
+                        ci = (uint8_t)idx;
+                    else
+                        ci = color_add(t, color_256(t, idx));
+                    if (p == 38)
+                        t->fg = ci;
+                    else
+                        t->bg = ci;
+                    i = k;
+                } else {
+                    i = j;
+                }
+            } else if (mode == 2) {
+                int vals[3];
+                int got = 0;
+                int k = j + 1;
+                while (k < t->nparams && got < 3) {
+                    if (t->params[k] >= 0)
+                        vals[got++] = t->params[k];
+                    k++;
+                }
+                if (got == 3) {
+                    uint32_t rgb = ((uint32_t)(vals[0] & 255) << 16) |
+                                   ((uint32_t)(vals[1] & 255) << 8) |
+                                   (uint32_t)(vals[2] & 255);
+                    uint8_t ci = color_add(t, rgb);
+                    if (p == 38)
+                        t->fg = ci;
+                    else
+                        t->bg = ci;
+                    i = k - 1;
+                } else {
+                    i = t->nparams;
+                }
+            } else {
+                i = j;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+static void
+do_dsr(Term *t)
+{
+    char buf[64];
+    int p = getp(t, 0, 0);
+    if (t->p_private == '?') {
+        if (p == 6) {
+            int row = t->origin ? t->cy - t->top + 1 : t->cy + 1;
+            snprintf(buf, sizeof(buf), "\x1b[?%d;%dR", row, t->cx + 1);
+            term_write_str(t, buf);
+        } else if (p == 5) {
+            term_write_str(t, "\x1b[?0n");
+        }
+        return;
+    }
+    if (p == 5) {
+        term_write_str(t, "\x1b[0n");
+    } else if (p == 6) {
+        int row = t->origin ? t->cy - t->top + 1 : t->cy + 1;
+        snprintf(buf, sizeof(buf), "\x1b[%d;%dR", row, t->cx + 1);
+        term_write_str(t, buf);
+    }
+}
+
+static void
+set_scroll_region(Term *t)
+{
+    int top = getp(t, 0, 1) - 1;
+    int bottom = getp(t, 1, t->rows) - 1;
+    if (top < 0)
+        top = 0;
+    if (bottom >= t->rows)
+        bottom = t->rows - 1;
+    if (top >= bottom) {
+        top = 0;
+        bottom = t->rows - 1;
+    }
+    t->top = top;
+    t->bottom = bottom;
+    t->cx = 0;
+    t->cy = t->origin ? t->top : 0;
+    t->wrap_pending = 0;
+    t->view_off = 0;
+    t->dirty = 1;
+}
+
+static void
+dec_modes(Term *t, int on)
+{
+    for (int i = 0; i < t->nparams; i++) {
+        int p = t->params[i];
+        if (p < 0)
+            continue;
+        switch (p) {
+        case 1: t->app_cursor = on; break;
+        case 6:
+            t->origin = on;
+            t->cx = 0;
+            t->cy = on ? t->top : 0;
+            t->wrap_pending = 0;
+            break;
+        case 7: t->autowrap = on; break;
+        case 25: t->cursor_visible = on; break;
+        case 47:
+            if (on)
+                alt_enter(t, 0, 0);
+            else
+                alt_leave(t, 0);
+            break;
+        case 1047:
+            if (on)
+                alt_enter(t, 1, 0);
+            else
+                alt_leave(t, 0);
+            break;
+        case 1048:
+            if (on)
+                save_cursor(t);
+            else
+                restore_cursor(t);
+            break;
+        case 1049:
+            if (on)
+                alt_enter(t, 1, 1);
+            else
+                alt_leave(t, 1);
+            break;
+        case 1000:
+        case 1002:
+        case 1003:
+            if (on)
+                t->mouse_mode = p;
+            else if (t->mouse_mode == p)
+                t->mouse_mode = 0;
+            break;
+        case 1006: t->mouse_sgr = on; break;
+        case 2004: t->bracketed_paste = on; break;
+        default:
+            break;
+        }
+    }
+    t->dirty = 1;
+}
+
+static void
+ansi_modes(Term *t, int on)
+{
+    for (int i = 0; i < t->nparams; i++) {
+        int p = t->params[i];
+        if (p == 4)
+            t->insert_mode = on;
+        else if (p == 20)
+            t->lnm = on;
+    }
+}
+
+static void
+decaln(Term *t)
+{
+    Cell c;
+    c.ch = 'E';
+    c.fg = COLOR_DEF_FG;
+    c.bg = COLOR_DEF_BG;
+    c.flags = 0;
+    c.link = 0;
+    for (int y = 0; y < t->rows; y++) {
+        Cell *l = srow(t, y);
+        for (int x = 0; x < t->cols; x++)
+            l[x] = c;
+    }
+    t->cx = 0;
+    t->cy = 0;
+    t->wrap_pending = 0;
+}
+
+static void
+csi_dispatch(Term *t, unsigned char final)
+{
+    if (t->p_private == '?') {
+        switch (final) {
+        case 'h': dec_modes(t, 1); break;
+        case 'l': dec_modes(t, 0); break;
+        case 'J':
+            if (getp(t, 0, 0) == 3)
+                term_clear_scrollback(t);
+            break;
+        case 'K':
+            erase_line(t, getp(t, 0, 0));
+            break;
+        case 'n': do_dsr(t); break;
+        default: break;
+        }
+        return;
+    }
+    if (t->p_private == '>') {
+        if (final == 'c')
+            term_write_str(t, "\x1b[>0;10;1c");
+        return;
+    }
+    if (t->p_private != 0 || t->p_inter != 0)
+        return;
+
+    switch (final) {
+    case '@': insert_chars(t, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)); break;
+    case 'A': cursor_up(t, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)); break;
+    case 'B': case 'e': cursor_down(t, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)); break;
+    case 'C': case 'a': cursor_right(t, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)); break;
+    case 'D': cursor_left(t, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)); break;
+    case 'E': cursor_down(t, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)); t->cx = 0; break;
+    case 'F': cursor_up(t, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)); t->cx = 0; break;
+    case 'G': case '`': {
+        int c = getp(t, 0, 1) - 1;
+        if (c < 0) c = 0;
+        if (c >= t->cols) c = t->cols - 1;
+        t->cx = c;
+        t->wrap_pending = 0;
+        break;
+    }
+    case 'H': case 'f': cup(t, getp(t, 0, 1), getp(t, 1, 1)); break;
+    case 'I': {
+        int n = getp(t, 0, 1);
+        for (int i = 0; i < n && t->cx < t->cols - 1; i++) {
+            int nx = (t->cx / 8 + 1) * 8;
+            t->cx = nx < t->cols ? nx : t->cols - 1;
+        }
+        t->wrap_pending = 0;
+        break;
+    }
+    case 'Z': {
+        int n = getp(t, 0, 1);
+        for (int i = 0; i < n && t->cx > 0; i++) {
+            int nx = ((t->cx - 1) / 8) * 8;
+            t->cx = nx;
+        }
+        t->wrap_pending = 0;
+        break;
+    }
+    case 'J': erase_display(t, getp(t, 0, 0)); break;
+    case 'K': erase_line(t, getp(t, 0, 0)); break;
+    case 'L': insert_lines(t, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)); break;
+    case 'M': delete_lines(t, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)); break;
+    case 'P': delete_chars(t, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)); break;
+    case 'S': scroll_up_region(t, t->top, t->bottom, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)); break;
+    case 'T':
+        if (t->nparams <= 1)
+            region_down_raw(t, t->top, t->bottom, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1));
+        break;
+    case 'X': erase_cells(t, t->cy, t->cx, t->cx + (getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)) - 1); break;
+    case 'd': cup(t, getp(t, 0, 1), t->cx + 1); break;
+    case 'c':
+        if (t->nparams == 0)
+            term_write_str(t, "\x1b[?62;22c");
+        break;
+    case 'g': break;
+    case 'm': sgr(t); break;
+    case 'n': do_dsr(t); break;
+    case 'r': set_scroll_region(t); break;
+    case 's': save_cursor(t); break;
+    case 'u': restore_cursor(t); break;
+    case 'h': ansi_modes(t, 1); break;
+    case 'l': ansi_modes(t, 0); break;
+    default: break;
+    }
+}
+
+static void
+csi_finish(Term *t, unsigned char final)
+{
+    if (t->cur_digits || t->nparams > 0)
+        push_param(t);
+    t->pstate = PS_GROUND;
+    csi_dispatch(t, final);
+    csi_reset(t);
+}
+
+static void
+row_mark(Term *t, uint8_t flag)
+{
+    if (t->in_alt)
+        return;
+    Buf *b = &t->main_buf;
+    long line = (long)b->count - t->rows + t->cy;
+    if (line < 0 || line >= b->count)
+        return;
+    Cell *l = *lptr(b, (int)line);
+    ROWHDR(l)->flags |= flag;
+    t->dirty = 1;
+}
+
+/* Slutet på ett kommando. Om utdata slutade med radbrytning står markören på
+ * en tom rad (där nästa prompt hamnar), så märk raden ovanför i stället. */
+static void
+row_mark_cmd_end(Term *t)
+{
+    if (t->in_alt)
+        return;
+    Buf *b = &t->main_buf;
+    long line = (long)b->count - t->rows + t->cy;
+    if (line < 0 || line >= b->count)
+        return;
+    Cell *l = *lptr(b, (int)line);
+    if (!(ROWHDR(l)->flags & ROW_MARK_CMD) && t->cx == 0 && line > 0) {
+        Cell *row = buf_line(t, b, line);
+        int blank = 1;
+        for (int x = 0; row != NULL && x < t->cols; x++) {
+            if (row[x].ch != 0 && row[x].ch != ' ') {
+                blank = 0;
+                break;
+            }
+        }
+        if (blank)
+            l = *lptr(b, (int)(line - 1));
+    }
+    ROWHDR(l)->flags |= ROW_MARK_CMD_END;
+    t->dirty = 1;
+}
+
+static int
+hex_val(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static void
+osc_set_link(Term *t, const char *uri)
+{
+    if (uri == NULL || uri[0] == '\0') {
+        t->cur_link = 0;
+        return;
+    }
+    int free_slot = -1;
+    for (int i = 1; i < 256; i++) {
+        if (t->uris[i] == NULL) {
+            if (free_slot < 0)
+                free_slot = i;
+            continue;
+        }
+        if (strcmp(t->uris[i], uri) == 0) {
+            t->cur_link = i;
+            return;
+        }
+    }
+    if (free_slot < 0) {
+        t->cur_link = 0;
+        return;
+    }
+    char *copy = strdup(uri);
+    if (copy == NULL) {
+        t->cur_link = 0;
+        return;
+    }
+    t->uris[free_slot] = copy;
+    t->cur_link = free_slot;
+}
+
+static void
+osc_set_progress(Term *t, const char *spec)
+{
+    /* 9;4;state;progress */
+    if (strncmp(spec, "4;", 2) != 0)
+        return;
+    int state = atoi(spec + 2);
+    const char *semi = strchr(spec + 2, ';');
+    int val = semi != NULL ? atoi(semi + 1) : 0;
+    if (state == 0) {
+        t->progress = 0;
+        t->progress_state = 0;
+    } else if (state == 1 || state == 2 || state == 3) {
+        if (val < 0)
+            val = 0;
+        if (val > 100)
+            val = 100;
+        t->progress = val;
+        t->progress_state = state;
+    } else {
+        return;
+    }
+    t->title_dirty = 1;
+}
+
+static void
+osc_set_cwd(Term *t, const char *rest)
+{
+    if (strncmp(rest, "file://", 7) != 0)
+        return;
+    const char *p = rest + 7;
+    const char *slash = strchr(p, '/');
+    if (slash == NULL)
+        return;
+    char clean[512];
+    int n = 0;
+    for (const char *q = slash; *q != '\0' && n < (int)sizeof(clean) - 1; q++) {
+        if (*q == '%' && hex_val(q[1]) >= 0 && hex_val(q[2]) >= 0) {
+            clean[n++] = (char)(hex_val(q[1]) * 16 + hex_val(q[2]));
+            q += 2;
+        } else if ((unsigned char)*q >= 0x20) {
+            clean[n++] = *q;
+        }
+    }
+    clean[n] = '\0';
+    if (n > 0 && clean[0] == '/' && strcmp(clean, t->osc_cwd) != 0) {
+        snprintf(t->osc_cwd, sizeof(t->osc_cwd), "%s", clean);
+        t->title_dirty = 1;
+    }
+}
+
+static void
+osc_dispatch(Term *t)
+{
+    t->osc[t->osc_len] = '\0';
+    char *semi = memchr(t->osc, ';', (size_t)t->osc_len);
+    int code = 0;
+    const char *rest = "";
+    if (semi != NULL) {
+        char num[8];
+        size_t n = (size_t)(semi - t->osc);
+        if (n >= sizeof(num))
+            n = sizeof(num) - 1;
+        memcpy(num, t->osc, n);
+        num[n] = '\0';
+        code = atoi(num);
+        rest = semi + 1;
+    } else if (t->osc_len > 0) {
+        code = atoi(t->osc);
+    }
+    if (code == 0 || code == 2) {
+        char clean[256];
+        int n = 0;
+        for (const char *p = rest; *p != '\0' && n < (int)sizeof(clean) - 1; p++) {
+            unsigned char c = (unsigned char)*p;
+            if (c < 0x20 || c == 0x7F)
+                continue;
+            clean[n++] = (char)c;
+        }
+        clean[n] = '\0';
+        /* Trimma */
+        while (n > 0 && (clean[n - 1] == ' ' || clean[n - 1] == '\t'))
+            clean[--n] = '\0';
+        char *p = clean;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (p[0] != '\0' && strcmp(p, t->title) != 0) {
+            snprintf(t->title, sizeof(t->title), "%s", p);
+            t->title_dirty = 1;
+        }
+    } else if (code == 7) {
+        osc_set_cwd(t, rest);
+    } else if (code == 8) {
+        /* 8;params;URI */
+        const char *sp = strchr(rest, ';');
+        osc_set_link(t, sp != NULL ? sp + 1 : "");
+    } else if (code == 9) {
+        osc_set_progress(t, rest);
+    } else if (code == 133) {
+        if (rest[0] == 'A')
+            row_mark(t, ROW_MARK_PROMPT);
+        else if (rest[0] == 'C')
+            row_mark(t, ROW_MARK_CMD);
+        else if (rest[0] == 'D')
+            row_mark_cmd_end(t);
+    }
+}
+
+static void
+control(Term *t, unsigned char b)
+{
+    switch (b) {
+    case 0x07: t->bell = 1; break;
+    case 0x08:
+        if (t->wrap_pending)
+            t->wrap_pending = 0;
+        else if (t->cx > 0)
+            t->cx--;
+        break;
+    case 0x09: {
+        int nx = (t->cx / 8 + 1) * 8;
+        t->cx = nx < t->cols ? nx : t->cols - 1;
+        t->wrap_pending = 0;
+        break;
+    }
+    case 0x0A:
+        do_lf(t);
+        if (t->lnm)
+            t->cx = 0;
+        break;
+    case 0x0B: case 0x0C: do_lf(t); break;
+    case 0x0D: t->cx = 0; t->wrap_pending = 0; break;
+    default: break;
+    }
+}
+
+static void
+feed_byte(Term *t, unsigned char b)
+{
+    switch (t->pstate) {
+    case PS_GROUND:
+        if (b == 0x1B) {
+            t->pstate = PS_ESC;
+        } else if (b < 0x20) {
+            control(t, b);
+        } else if (b == 0x7F) {
+            /* ignorera */
+        } else if (b < 0x80) {
+            term_putc(t, b);
+        } else if ((b & 0xE0) == 0xC0) {
+            t->utf8_cp = b & 0x1FU;
+            t->utf8_need = 1;
+            t->pstate = PS_UTF8;
+        } else if ((b & 0xF0) == 0xE0) {
+            t->utf8_cp = b & 0x0FU;
+            t->utf8_need = 2;
+            t->pstate = PS_UTF8;
+        } else if ((b & 0xF8) == 0xF0) {
+            t->utf8_cp = b & 0x07U;
+            t->utf8_need = 3;
+            t->pstate = PS_UTF8;
+        } else {
+            term_putc(t, 0xFFFD);
+        }
+        break;
+    case PS_UTF8:
+        if ((b & 0xC0) == 0x80) {
+            t->utf8_cp = (t->utf8_cp << 6) | (uint32_t)(b & 0x3F);
+            if (--t->utf8_need == 0) {
+                t->pstate = PS_GROUND;
+                uint32_t cp = t->utf8_cp;
+                if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+                    cp = 0xFFFD;
+                term_putc(t, cp);
+            }
+        } else if (b == 0x1B) {
+            term_putc(t, 0xFFFD);
+            t->pstate = PS_ESC;
+        } else {
+            term_putc(t, 0xFFFD);
+            t->pstate = PS_GROUND;
+            feed_byte(t, b);
+        }
+        break;
+    case PS_ESC:
+        if (b == '[') {
+            csi_reset(t);
+            t->pstate = PS_CSI_ENTRY;
+        } else if (b == ']') {
+            t->osc_len = 0;
+            t->pstate = PS_OSC;
+        } else if (b == 'P' || b == 'X' || b == '^' || b == '_') {
+            t->pstate = PS_STR;
+        } else if (b == '(' || b == ')' || b == '*' || b == '+' || b == '#' || b == '%' || b == ' ') {
+            t->p_inter = b;
+            t->pstate = PS_ESC_INT;
+        } else if (b == '7') {
+            save_cursor(t);
+            t->pstate = PS_GROUND;
+        } else if (b == '8') {
+            restore_cursor(t);
+            t->pstate = PS_GROUND;
+        } else if (b == 'D') {
+            do_lf(t);
+            t->pstate = PS_GROUND;
+        } else if (b == 'M') {
+            do_ri(t);
+            t->pstate = PS_GROUND;
+        } else if (b == 'E') {
+            t->cx = 0;
+            do_lf(t);
+            t->pstate = PS_GROUND;
+        } else if (b == 'c') {
+            term_reset(t);
+            t->pstate = PS_GROUND;
+        } else if (b == '=') {
+            t->app_keypad = 1;
+            t->pstate = PS_GROUND;
+        } else if (b == '>') {
+            t->app_keypad = 0;
+            t->pstate = PS_GROUND;
+        } else if (b == 0x1B) {
+            /* stanna i ESC */
+        } else if (b < 0x20) {
+            control(t, b);
+            t->pstate = PS_GROUND;
+        } else {
+            t->pstate = PS_GROUND;
+        }
+        break;
+    case PS_ESC_INT:
+        if (b == 0x1B) {
+            t->pstate = PS_ESC;
+        } else if (b >= 0x30 && b <= 0x7E) {
+            if (t->p_inter == '#' && b == '8')
+                decaln(t);
+            t->pstate = PS_GROUND;
+        } else if (b < 0x20) {
+            control(t, b);
+        }
+        break;
+    case PS_CSI_ENTRY:
+        if (b >= '0' && b <= '9') {
+            t->cur_val = b - '0';
+            t->cur_digits = 1;
+            t->pstate = PS_CSI_PARAM;
+        } else if (b == ';' || b == ':') {
+            push_param(t);
+            t->pstate = PS_CSI_PARAM;
+        } else if (b == '?' || b == '>' || b == '!' || b == '<' || b == '=') {
+            t->p_private = b;
+            t->pstate = PS_CSI_PARAM;
+        } else if (b >= 0x20 && b <= 0x2F) {
+            t->p_inter = b;
+            t->pstate = PS_CSI_INT;
+        } else if (b >= 0x40 && b <= 0x7E) {
+            csi_finish(t, b);
+        } else if (b == 0x1B) {
+            t->pstate = PS_ESC;
+        } else if (b == 0x18 || b == 0x1A) {
+            t->pstate = PS_GROUND;
+        }
+        break;
+    case PS_CSI_PARAM:
+        if (b >= '0' && b <= '9') {
+            if (t->cur_val < 100000)
+                t->cur_val = t->cur_val * 10 + (b - '0');
+            t->cur_digits = 1;
+        } else if (b == ';' || b == ':') {
+            push_param(t);
+        } else if (b >= 0x20 && b <= 0x2F) {
+            if (t->cur_digits || t->nparams > 0)
+                push_param(t);
+            t->p_inter = b;
+            t->pstate = PS_CSI_INT;
+        } else if (b >= 0x40 && b <= 0x7E) {
+            csi_finish(t, b);
+        } else if (b == 0x1B) {
+            t->pstate = PS_ESC;
+        } else if (b == 0x18 || b == 0x1A) {
+            t->pstate = PS_GROUND;
+        }
+        break;
+    case PS_CSI_INT:
+        if (b >= 0x30 && b <= 0x3F) {
+            /* ogiltig blandning; fortsätt ignorera */
+        } else if (b >= 0x40 && b <= 0x7E) {
+            csi_finish(t, b);
+        } else if (b == 0x1B) {
+            t->pstate = PS_ESC;
+        } else if (b == 0x18 || b == 0x1A) {
+            t->pstate = PS_GROUND;
+        }
+        break;
+    case PS_OSC:
+        if (b == 0x07) {
+            osc_dispatch(t);
+            t->pstate = PS_GROUND;
+        } else if (b == 0x1B) {
+            t->pstate = PS_OSC_ESC;
+        } else if (t->osc_len < (int)sizeof(t->osc) - 1) {
+            t->osc[t->osc_len++] = (char)b;
+        }
+        break;
+    case PS_OSC_ESC:
+        if (b == '\\') {
+            osc_dispatch(t);
+            t->pstate = PS_GROUND;
+        } else {
+            t->pstate = PS_OSC;
+            if (b != 0x1B && t->osc_len < (int)sizeof(t->osc) - 1)
+                t->osc[t->osc_len++] = (char)b;
+        }
+        break;
+    case PS_STR:
+        if (b == 0x1B)
+            t->pstate = PS_STR_ESC;
+        break;
+    case PS_STR_ESC:
+        if (b == '\\')
+            t->pstate = PS_GROUND;
+        else if (b != 0x1B)
+            t->pstate = PS_STR;
+        break;
+    default:
+        t->pstate = PS_GROUND;
+        break;
+    }
+}
+
+void
+term_feed(Term *t, const char *data, size_t len)
+{
+    if (len == 0)
+        return;
+    size_t i = 0;
+    while (i < len) {
+        unsigned char b = (unsigned char)data[i];
+        /* Snabbspår: vanliga ASCII-tecken i normalläge, utan insättning. */
+        if (t->pstate == PS_GROUND && b >= 0x20 && b < 0x7F && !t->insert_mode) {
+            Cell *l;
+            if (t->wrap_pending) {
+                t->wrap_pending = 0;
+                if (t->autowrap) {
+                    t->cx = 0;
+                    do_lf(t);
+                }
+            }
+            if (t->cx >= t->cols)
+                t->cx = t->cols - 1;
+            l = srow(t, t->cy);
+            if (t->cx > 0 && (l[t->cx - 1].flags & F_WIDE))
+                l[t->cx - 1].flags &= (uint8_t)~F_WIDE;
+            if ((l[t->cx].flags & F_WIDE) && t->cx + 1 < t->cols)
+                l[t->cx + 1].flags &= (uint8_t)~F_CONT;
+            if (t->cx + 1 < t->cols && (l[t->cx + 1].flags & F_CONT))
+                l[t->cx + 1].flags &= (uint8_t)~F_CONT;
+            l[t->cx].ch = b;
+            l[t->cx].fg = t->fg;
+            l[t->cx].bg = t->bg;
+            l[t->cx].flags = t->flags;
+            l[t->cx].link = (uint8_t)t->cur_link;
+            t->cx++;
+            if (t->cx >= t->cols) {
+                t->cx = t->cols - 1;
+                if (t->autowrap)
+                    t->wrap_pending = 1;
+            }
+            i++;
+            continue;
+        }
+        feed_byte(t, b);
+        i++;
+    }
+    t->dirty = 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Tangentbord                                                               */
+/* ------------------------------------------------------------------------- */
+
+static void
+send_csi_tilde(Term *t, int code, int m)
+{
+    char buf[32];
+    if (m == 1)
+        snprintf(buf, sizeof(buf), "\x1b[%d~", code);
+    else
+        snprintf(buf, sizeof(buf), "\x1b[%d;%d~", code, m);
+    term_write_str(t, buf);
+}
+
+static void
+send_cursor_key(Term *t, char final, int m)
+{
+    char buf[32];
+    if (m == 1) {
+        if (t->app_cursor)
+            snprintf(buf, sizeof(buf), "\x1bO%c", final);
+        else
+            snprintf(buf, sizeof(buf), "\x1b[%c", final);
+    } else {
+        snprintf(buf, sizeof(buf), "\x1b[1;%d%c", m, final);
+    }
+    term_write_str(t, buf);
+}
+
+static void
+send_ss3(Term *t, char final, int m)
+{
+    char buf[32];
+    if (m == 1)
+        snprintf(buf, sizeof(buf), "\x1bO%c", final);
+    else
+        snprintf(buf, sizeof(buf), "\x1b[1;%d%c", m, final);
+    term_write_str(t, buf);
+}
+
+void
+term_key(Term *t, KeySym ks, const char *utf8, int ulen, unsigned mods)
+{
+    int shift = (mods & TM_SHIFT) != 0;
+    int ctrl = (mods & TM_CTRL) != 0;
+    int alt = (mods & TM_ALT) != 0;
+    int m = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+    char seq[8];
+
+    switch (ks) {
+    case XK_Up: send_cursor_key(t, 'A', m); return;
+    case XK_Down: send_cursor_key(t, 'B', m); return;
+    case XK_Right: send_cursor_key(t, 'C', m); return;
+    case XK_Left: send_cursor_key(t, 'D', m); return;
+    case XK_Home: send_cursor_key(t, 'H', m); return;
+    case XK_End: send_cursor_key(t, 'F', m); return;
+    case XK_Insert: send_csi_tilde(t, 2, m); return;
+    case XK_Delete: send_csi_tilde(t, 3, m); return;
+    case XK_Prior: send_csi_tilde(t, 5, m); return;
+    case XK_Next: send_csi_tilde(t, 6, m); return;
+    case XK_F1: send_ss3(t, 'P', m); return;
+    case XK_F2: send_ss3(t, 'Q', m); return;
+    case XK_F3: send_ss3(t, 'R', m); return;
+    case XK_F4: send_ss3(t, 'S', m); return;
+    case XK_F5: send_csi_tilde(t, 15, m); return;
+    case XK_F6: send_csi_tilde(t, 17, m); return;
+    case XK_F7: send_csi_tilde(t, 18, m); return;
+    case XK_F8: send_csi_tilde(t, 19, m); return;
+    case XK_F9: send_csi_tilde(t, 20, m); return;
+    case XK_F10: send_csi_tilde(t, 21, m); return;
+    case XK_F11: send_csi_tilde(t, 23, m); return;
+    case XK_F12: send_csi_tilde(t, 24, m); return;
+    case XK_BackSpace:
+        if (alt)
+            term_queue(t, "\x1b", 1);
+        term_queue(t, ctrl ? "\x08" : "\x7f", 1);
+        return;
+    case XK_Tab:
+        if (shift)
+            term_write_str(t, "\x1b[Z");
+        else
+            term_queue(t, "\t", 1);
+        return;
+    case XK_ISO_Left_Tab:
+        term_write_str(t, "\x1b[Z");
+        return;
+    case XK_Return:
+    case XK_KP_Enter:
+        if (alt)
+            term_queue(t, "\x1b", 1);
+        term_queue(t, "\r", 1);
+        return;
+    case XK_Escape:
+        term_queue(t, "\x1b", 1);
+        return;
+    default:
+        break;
+    }
+
+    /* Ctrl + tangentbordstecken → kontrolltecken */
+    if (ctrl && ks >= 0x20 && ks <= 0x7E) {
+        int c = (int)ks;
+        if (c >= 'a' && c <= 'z')
+            c = c - 'a' + 1;
+        else if (c >= 'A' && c <= 'Z')
+            c = c - 'A' + 1;
+        else if (c == ' ')
+            c = 0;
+        else if (c == '[')
+            c = 27;
+        else if (c == '\\')
+            c = 28;
+        else if (c == ']')
+            c = 29;
+        else if (c == '^')
+            c = 30;
+        else if (c == '_')
+            c = 31;
+        else if (c == '?')
+            c = 127;
+        else if (c == '@')
+            c = 0;
+        else
+            return;
+        if (alt)
+            term_queue(t, "\x1b", 1);
+        seq[0] = (char)c;
+        term_queue(t, seq, 1);
+        return;
+    }
+
+    if (alt && !ctrl && ks >= 0x80) {
+        /* Alt + specialtecken utan text: skicka ESC och sedan texten. */
+    }
+
+    if (ulen > 0 && utf8 != NULL) {
+        if (alt)
+            term_queue(t, "\x1b", 1);
+        term_queue(t, utf8, (size_t)ulen);
+        return;
+    }
+
+    /* Sifferknappsats och enstaka specialtecken */
+    if (ks >= XK_KP_0 && ks <= XK_KP_9) {
+        seq[0] = (char)('0' + (ks - XK_KP_0));
+        term_queue(t, seq, 1);
+        return;
+    }
+    if (ks == XK_KP_Add) { term_queue(t, "+", 1); return; }
+    if (ks == XK_KP_Subtract) { term_queue(t, "-", 1); return; }
+    if (ks == XK_KP_Multiply) { term_queue(t, "*", 1); return; }
+    if (ks == XK_KP_Divide) { term_queue(t, "/", 1); return; }
+    if (ks == XK_KP_Decimal) { term_queue(t, ".", 1); return; }
+    if (ks == XK_KP_Separator) { term_queue(t, ",", 1); return; }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Inklistring                                                               */
+/* ------------------------------------------------------------------------- */
+
+void
+term_paste(Term *t, const char *text, size_t len)
+{
+    if (len == 0)
+        return;
+    char *buf = malloc(len + 1);
+    if (buf == NULL)
+        return;
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == '\r') {
+            if (i + 1 < len && text[i + 1] == '\n')
+                i++;
+            buf[n++] = '\r';
+        } else if (c == '\n') {
+            buf[n++] = '\r';
+        } else if (c == '\t') {
+            buf[n++] = '\t';
+        } else if (c < 0x20 || c == 0x7F) {
+            /* hoppa över övriga kontrolltecken */
+        } else {
+            buf[n++] = (char)c;
+        }
+    }
+    if (t->bracketed_paste) {
+        term_write_str(t, "\x1b[200~");
+        term_queue(t, buf, n);
+        term_write_str(t, "\x1b[201~");
+    } else {
+        term_queue(t, buf, n);
+    }
+    free(buf);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Mus                                                                       */
+/* ------------------------------------------------------------------------- */
+
+int
+term_mouse_active(const Term *t)
+{
+    return t->mouse_mode != 0;
+}
+
+void
+term_mouse(Term *t, int button, int press, int col, int row, unsigned mods)
+{
+    if (t->mouse_mode == 0)
+        return;
+    if (col < 0)
+        col = 0;
+    if (row < 0)
+        row = 0;
+    int b;
+    if (button >= 1 && button <= 3)
+        b = button - 1;
+    else if (button == 4)
+        b = 64;
+    else if (button == 5)
+        b = 65;
+    else
+        return;
+    if (!press && b >= 64)
+        return;
+    int mm = (mods & TM_SHIFT ? 4 : 0) | (mods & TM_ALT ? 8 : 0) | (mods & TM_CTRL ? 16 : 0);
+    char buf[48];
+    if (t->mouse_sgr) {
+        snprintf(buf, sizeof(buf), "\x1b[<%d;%d;%d%c", b + mm, col + 1, row + 1, press ? 'M' : 'm');
+        term_write_str(t, buf);
+    } else {
+        if (col + 1 > 223 || row + 1 > 223)
+            return;
+        buf[0] = 0x1b;
+        buf[1] = '[';
+        buf[2] = 'M';
+        buf[3] = (char)(32 + b + mm);
+        buf[4] = (char)(33 + col);
+        buf[5] = (char)(33 + row);
+        term_queue(t, buf, 6);
+    }
+}
+
+void
+term_mouse_motion(Term *t, int button_down, int col, int row, unsigned mods)
+{
+    if (t->mouse_mode != 1002 && t->mouse_mode != 1003)
+        return;
+    if (t->mouse_mode == 1002 && button_down == 0)
+        return;
+    if (col < 0)
+        col = 0;
+    if (row < 0)
+        row = 0;
+    int cb = 32 + (button_down >= 1 && button_down <= 3 ? button_down - 1 : 3);
+    int mm = (mods & TM_SHIFT ? 4 : 0) | (mods & TM_ALT ? 8 : 0) | (mods & TM_CTRL ? 16 : 0);
+    char buf[48];
+    if (t->mouse_sgr) {
+        snprintf(buf, sizeof(buf), "\x1b[<%d;%d;%dM", cb + mm, col + 1, row + 1);
+        term_write_str(t, buf);
+    } else {
+        if (col + 1 > 223 || row + 1 > 223)
+            return;
+        buf[0] = 0x1b;
+        buf[1] = '[';
+        buf[2] = 'M';
+        buf[3] = (char)(cb + mm);
+        buf[4] = (char)(33 + col);
+        buf[5] = (char)(33 + row);
+        term_queue(t, buf, 6);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* PTY                                                                       */
+/* ------------------------------------------------------------------------- */
+
+int
+term_spawn(Term *t, char *const argv[], const char *cwd, const char *term_name)
+{
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0)
+        return -1;
+    if (grantpt(master) != 0 || unlockpt(master) != 0) {
+        close(master);
+        return -1;
+    }
+    char *slave_name = ptsname(master);
+    if (slave_name == NULL) {
+        close(master);
+        return -1;
+    }
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_row = (unsigned short)t->rows;
+    ws.ws_col = (unsigned short)t->cols;
+    ioctl(master, TIOCSWINSZ, &ws);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(master);
+        return -1;
+    }
+    if (pid == 0) {
+        setsid();
+        int slave = open(slave_name, O_RDWR);
+        if (slave < 0)
+            _exit(127);
+        ioctl(slave, TIOCSCTTY, 0);
+        dup2(slave, 0);
+        dup2(slave, 1);
+        dup2(slave, 2);
+        if (slave > 2)
+            close(slave);
+        close(master);
+        signal(SIGCHLD, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        if (cwd != NULL && cwd[0] != '\0')
+            (void)!chdir(cwd);
+        setenv("TERM", term_name != NULL ? term_name : "xterm-256color", 1);
+        setenv("COLORTERM", "truecolor", 1);
+        setenv("TERM_PROGRAM", LIGHTTERM_NAME, 1);
+        setenv("TERM_PROGRAM_VERSION", LIGHTTERM_VERSION, 1);
+        setenv("LIGHTTERM", "1", 1);
+        execvp(argv[0], argv);
+        fprintf(stderr, "%s: Kunde inte starta %s: %s\n", LIGHTTERM_NAME, argv[0],
+                strerror(errno));
+        _exit(127);
+    }
+    int flags = fcntl(master, F_GETFL, 0);
+    if (flags >= 0)
+        fcntl(master, F_SETFL, flags | O_NONBLOCK);
+    fcntl(master, F_SETFD, FD_CLOEXEC);
+    t->fd = master;
+    t->pid = pid;
+    return 0;
+}

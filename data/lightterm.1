@@ -1,0 +1,89 @@
+.TH LIGHTTERM 1 "2026-12-28" "LightTerm 1.1.0" "Anv\\[:a]ndarkommandon"
+.SH NAMN
+lightterm \\- l\\[:a]ttviktig terminal f\\[:o]r Linux
+.SH SYNOPSIS
+.B lightterm
+.RB [ \\-d
+.IR KATALOG ]
+.RB [ \\-e
+.IR KOMMANDO
+.RI [ ARG ...]]
+.br
+.B lightterm
+.RB [ \\-\\- ]
+.IR KOMMANDO
+.RI [ ARG ...]
+.br
+.B lightterm
+.RB [ \\-t | \\-\\-toggle ]
+.SH BESKRIVNING
+.B lightterm
+\\[:a]r en grafisk terminal f\\[:o]r Linux med egen terminalemulering byggd p\\[:a]
+Xlib och Xft. Den har flikar, delade paneler, scrollback, s\\[:o]kning, klipp och
+klistra, klickbara l\\[:a]nkar, skalintegration, teman och inst\\[:a]llningar.
+.PP
+Programmet k\\[:o]r som en enda process. En ny flik, panel eller ett nytt
+f\\[:o]nster \\[:a]r d\\[:a]rf\\[:o]r billigt i minne. Scrollback \\[:a]r begr\\[:a]nsad till
+5000 rader som standard. Historikrader lagras bara med de celler som anv\\[:a]nds
+och komprimeras med zlib n\\[:a]r terminalen \\[:a]r stilla, s\\[:a] en full historik
+kostar cirka 0,25 MB privat minne. Minska v\\[:a]rdet f\\[:o]r \\[:a]nnu l\\[:a]gre
+minnesanv\\[:a]ndning.
+.SH ALTERNATIV
+.TP
+.BR \\-d ", " \\-\\-directory =\\fIKATALOG\\fR
+Starta terminalen i angiven katalog.
+.TP
+.BR \\-e ", " \\-\\-execute
+K\\[:o]r angivet kommando i st\\[:a]llet f\\[:o]r skalet. Resten av kommandoraden
+\\[:a]r kommandots argument.
+.TP
+.BR \\-t ", " \\-\\-toggle
+Visa eller d\\[:o]lj f\\[:o]nstret i en LightTerm som redan \\[:a]r ig\\[:a]ng. Om ingen
+LightTerm \\[:a]r ig\\[:a]ng startas ett vanligt f\\[:o]nster. Bra att knyta till en
+global tangent, till exempel f\\[:o]r en rullgardinsterminal.
+.TP
+.BR \\-h ", " \\-\\-help
+Visa hj\\[:a]lp och avsluta.
+.TP
+.BR \\-V ", " \\-\\-version
+Visa version och avsluta.
+.SH L\\[:A]NKAR
+Webbadresser och filv\\[:a]gar \\[:o]ppnas med Ctrl+klick. Program kan ocks\\[:a]
+skicka OSC 8-hyperl\\[:a]nkar. Ctrl+Skift+U visar snabbl\\[:a]nkar: varje synlig
+l\\[:a]nk f\\[:a]r en bokstav och trycker du p\\[:a] den \\[:o]ppnas l\\[:a]nken med
+.BR xdg-open .
+.SH SKALINTEGRATION
+LightTerm f\\[:o]rst\\[:a]r OSC 7 (aktuell katalog), OSC 133 (kommandoprompt,
+kommando och slut) och OSC 9;4 (f\\[:o]rlopp i flikens titel). D\\[:a] fungerar
+Alt+Page Up och Alt+Page Down f\\[:o]r att hoppa mellan kommandopromptar,
+Ctrl+Skift+O f\\[:o]r att kopiera senaste kommandots utdata och nya flikar
+\\[:a]rver skalets katalog. Skripten installeras i
+.I $(PREFIX)/share/lightterm/
+och laddas fr\\[:a]n skalets startfil, till exempel:
+.PP
+.nf
+[ -n "$LIGHTTERM" ] && . /usr/local/share/lightterm/lightterm-integration.bash
+.fi
+.SH FILER
+.TP
+.I $XDG_CONFIG_HOME/lightterm/lightterm.ini
+Inst\\[:a]llningar. Standardplatsen \\[:a]r
+.IR ~/.config/lightterm/lightterm.ini .
+.TP
+.I $(PREFIX)/share/lightterm/lightterm-integration.bash
+.TQ
+.I $(PREFIX)/share/lightterm/lightterm-integration.zsh
+.TQ
+.I $(PREFIX)/share/lightterm/lightterm-integration.fish
+Skalintegration f\\[:o]r bash, zsh och fish.
+.SH MILJ\\[:O]VARIABLER
+.TP
+.B SHELL
+Skal som startas n\\[:a]r inget annat skal \\[:a]r valt i inst\\[:a]llningarna.
+.TP
+.B LIGHTTERM
+S\\[:a]tts till 1 i terminalens skal.
+.SH SE \\[:A]VEN
+Inst\\[:a]llningarna kan \\[:a]ndras i programmet med Ctrl+, eller i konfigurationsfilen.
+.SH F\\[:O]RFATTARE
+LightTerm-bidragsgivare.

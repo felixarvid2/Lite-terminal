@@ -1,0 +1,7 @@
+build/
+dist/
+.deps/
+*.o
+*.png
+!docs/*.png
+*.log

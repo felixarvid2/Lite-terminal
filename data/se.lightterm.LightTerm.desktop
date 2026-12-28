@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=LightTerm
+Name[en]=LightTerm
+GenericName=Terminal
+GenericName[en]=Terminal
+Comment=En lättviktig terminal för Linux
+Comment[en]=A lightweight terminal for Linux
+Exec=lightterm
+Icon=lightterm
+Terminal=false
+Categories=System;TerminalEmulator;Utility;
+Keywords=terminal;console;shell;lightterm;
+StartupNotify=true
+StartupWMClass=lightterm

@@ -1,0 +1,290 @@
+/* LightTerm – en lättviktig terminal för Linux.
+ * SPDX-License-Identifier: MIT
+ *
+ * Terminalkärnan (term.c) och konfigurationen (config.c) använder bara
+ * standardbiblioteket. Gränssnittet (ui.c) ritar direkt på X11 med Xlib och
+ * Xft, utan GTK, GLib eller VTE.
+ */
+#ifndef LIGHTTERM_H
+#define LIGHTTERM_H
+
+#include <X11/Xlib.h>
+#include <X11/Xft/Xft.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#define LIGHTTERM_NAME "LightTerm"
+#define LIGHTTERM_VERSION "1.1.0"
+#define LIGHTTERM_APP_ID "se.lightterm.LightTerm"
+
+/* En färgpalett för terminalen. Alla färger är strängar i formatet #rrggbb. */
+typedef struct {
+    const char *id;
+    const char *label;
+    const char *fg;
+    const char *bg;
+    const char *cursor;
+    const char *selection_bg;
+    const char *selection_fg;
+    const char *palette[16];
+    int dark;
+} Theme;
+
+/* Alla inställningar. Strukturen innehåller inga pekare och kan kopieras rakt. */
+typedef struct {
+    char theme[32];
+    char font_family[128];
+    int font_size;
+    int scrollback;
+    int copy_on_select;
+    int audible_bell;
+    int cursor_blink;
+    char cursor_shape[16]; /* block, ibeam eller underline */
+    int bold_is_bright;
+    int hyperlinks;
+    int scroll_on_output;
+    int scroll_on_keystroke;
+    char shell[512];
+    int window_width;
+    int window_height;
+} Config;
+
+/* config.c */
+void config_set_defaults(Config *cfg);
+void config_load(Config *cfg);
+int config_save(const Config *cfg);
+const Theme *theme_get(const char *id);
+int theme_count(void);
+const Theme *theme_at(int index);
+int theme_is_dark(const Theme *theme);
+uint32_t color_parse_hex(const char *hex, uint32_t fallback);
+
+/* ------------------------------------------------------------------------- */
+/* Terminalkärna (term.c)                                                    */
+/* ------------------------------------------------------------------------- */
+
+/* En teckencell. 8 byte per cell gör scrollback mycket minnesbillig. */
+typedef struct {
+    uint32_t ch;    /* Unicode-kodpunkt, 0 = tom */
+    uint8_t fg;     /* index i Term.colors */
+    uint8_t bg;     /* index i Term.colors */
+    uint8_t flags;  /* F_* */
+    uint8_t link;   /* hyperlänk (OSC 8): index i Term.uris, 0 = ingen */
+} Cell;
+
+enum {
+    F_BOLD = 1,
+    F_DIM = 2,
+    F_ITALIC = 4,
+    F_UNDER = 8,
+    F_REVERSE = 16,
+    F_STRIKE = 32,
+    F_WIDE = 64,     /* första cellen i ett brett tecken */
+    F_CONT = 128,    /* andra cellen i ett brett tecken */
+};
+
+enum {
+    COLOR_DEF_FG = 16,  /* standardförgrund */
+    COLOR_DEF_BG = 17,  /* standardbakgrund */
+    COLOR_CUSTOM = 18,  /* första egna färgen (256-färg eller truecolor) */
+    COLOR_TABLE = 256,
+};
+
+typedef struct {
+    int cols, rows;
+    Cell **ring;      /* ringbuffert med rader */
+    int cap;          /* antal platser i ringen */
+    int start;        /* fysiskt index för logisk rad 0 */
+    int count;        /* antal rader (historik + skärm) */
+} Buf;
+
+/* Tangent- och musmodifierare till term_key/term_mouse. */
+enum { TM_SHIFT = 1, TM_CTRL = 2, TM_ALT = 4 };
+
+typedef struct Term {
+    /* Storlek */
+    int cols, rows;
+
+    /* Buffertar: huvudskärm med scrollback och alternativ skärm */
+    Buf main_buf, alt_buf, *buf;
+    int in_alt;
+
+    /* Markör */
+    int cx, cy;
+    int wrap_pending;
+    int top, bottom;             /* rullningsområde, 0-baserat och inklusive */
+
+    /* Aktuella attribut */
+    uint8_t fg, bg, flags;
+
+    /* Lägen */
+    int autowrap, origin, insert_mode, lnm;
+    int cursor_visible, app_cursor, app_keypad;
+    int mouse_mode;              /* 0, 1000, 1002 eller 1003 */
+    int mouse_sgr, bracketed_paste;
+
+    /* Sparad markör (DECSC) */
+    int s_cx, s_cy;
+    uint8_t s_fg, s_bg, s_flags;
+    int s_origin, s_autowrap, s_valid;
+
+    /* Färger: 0-15 palett, 16 standard-fg, 17 standard-bg, 18- egna */
+    uint32_t colors[COLOR_TABLE];
+    int ncolors;
+
+    /* Tolkare */
+    int pstate;
+    int p_private;
+    int p_inter;
+    int nparams;
+    int params[24];
+    int cur_val, cur_digits;
+    char osc[2048];
+    int osc_len;
+    uint32_t utf8_cp;
+    int utf8_need;
+
+    /* Utdata till skalet */
+    char *out;
+    int out_len, out_cap;
+
+    /* Scrollback och vy */
+    int scrollback;              /* högsta antal historikrader */
+    int view_off;                /* antal rader upp från botten */
+
+    /* Markering: [start, slut) i logiska radnummer */
+    int sel_active;
+    int sel_mode;                /* 0 tecken, 1 ord, 2 rad */
+    long sel_aline; int sel_acol; /* ankare */
+    long sel_line0, sel_line1;
+    int sel_col0, sel_col1;
+    long sel_anchor_w0, sel_anchor_w1; /* ordgränser vid ankaret */
+
+    /* Sökträff att lyfta fram */
+    long hl_line;
+    int hl_col0, hl_col1;
+
+    /* Status */
+    int dirty;
+    int title_dirty;
+    int bell;
+    int exited;
+    int closing;
+    int fd;
+    pid_t pid;
+    char title[256];
+
+    /* Scrollback: trimmade rader, komprimering när fönstret är stilla */
+    Cell *scratch;      /* tillfällig rad när en trimmad/komprimerad rad läses */
+    int scratch_cols;
+    int compact_cursor; /* nästa historikrad att komprimera, -1 = klar */
+
+    /* Hyperlänkar (OSC 8): celler pekar på en URI i tabellen med sin link */
+    char *uris[256];
+    int cur_link;
+
+    /* Skalintegration (OSC 7 och 133) och förlopp (OSC 9;4) */
+    char osc_cwd[512];
+    int progress;       /* 0-100 */
+    int progress_state; /* 0 ingen, 1/3 pågår, 2 fel */
+} Term;
+
+/* Livscykel */
+void term_init(Term *t, int cols, int rows, int scrollback);
+void term_free(Term *t);
+void term_set_theme(Term *t, const Theme *th);
+void term_set_size(Term *t, int cols, int rows);
+void term_set_scrollback(Term *t, int lines);
+void term_clear_scrollback(Term *t);
+void term_reset(Term *t);
+int term_spawn(Term *t, char *const argv[], const char *cwd, const char *term_name);
+void term_close_pty(Term *t);
+
+/* Data */
+void term_feed(Term *t, const char *data, size_t len);
+void term_queue(Term *t, const char *data, size_t len);
+int term_flush(Term *t);
+void term_write_str(Term *t, const char *s);
+int term_has_output(const Term *t);
+
+/* Tangentbord och mus */
+void term_key(Term *t, KeySym ks, const char *utf8, int ulen, unsigned mods);
+void term_paste(Term *t, const char *text, size_t len);
+int term_mouse_active(const Term *t);
+void term_mouse(Term *t, int button, int press, int col, int row, unsigned mods);
+void term_mouse_motion(Term *t, int button_down, int col, int row, unsigned mods);
+
+/* Vy och rader */
+long term_line_count(const Term *t);
+long term_top_line(const Term *t);
+Cell *term_line(Term *t, long logical);
+void term_scroll_view(Term *t, int delta);
+void term_scroll_to(Term *t, int view_off);
+int term_hist_lines(const Term *t);
+int term_compact(Term *t, int max_rows);
+int term_compact_wants(const Term *t);
+
+/* Text och markering */
+int term_line_text(Term *t, long line, char *out, int outsz, int *colmap, int mapsz);
+int term_sel_text(Term *t, char **out);
+void term_sel_start(Term *t, long line, int col, int mode);
+void term_sel_update(Term *t, long line, int col);
+void term_sel_clear(Term *t);
+void term_sel_all(Term *t);
+long term_word_start(Cell *cells, int cols, int col);
+long term_word_end(Cell *cells, int cols, int col);
+void term_hl_clear(Term *t);
+void term_hl_set(Term *t, long line, int col0, int col1);
+void term_ensure_visible(Term *t, long line);
+
+/* Skalintegration: hoppa mellan kommandoprompt och hämta senaste utdata */
+long term_prompt_jump(Term *t, long current_top, int dir);
+int term_cmd_output(Term *t, char **out);
+
+/* Hjälpfunktioner */
+int lt_utf8_encode(uint32_t cp, char *out);
+int lt_char_width(uint32_t cp);
+void lt_utf8_decode(const char *s, uint32_t *cp, int *bytes);
+
+/* ------------------------------------------------------------------------- */
+/* Gränssnitt (ui.c) och programstart (main.c)                               */
+/* ------------------------------------------------------------------------- */
+
+typedef struct Win Win;
+
+typedef struct App {
+    Display *dpy;
+    int screen;
+    Window root;
+    Visual *visual;
+    int depth;
+    Colormap cmap;
+    Atom utf8_string, clipboard, targets, text_atom, wm_protocols, wm_delete;
+    Atom net_wm_name, net_wm_pid, net_wm_state, net_wm_state_fs, paste_prop;
+    XIM im;
+    Config config;
+    const Theme *theme;
+    Win *windows;
+    /* Färgcache för Xft */
+    struct { uint32_t rgb; XftColor c; } ccol[256];
+    int ncol;
+    /* Urklipp */
+    Window clip_owner, prim_owner;
+    char *clip_text; int clip_len;
+    char *prim_text; int prim_len;
+    int listen_fd;
+    char sock_path[256];
+    int sig_pipe[2];
+    struct { char *cwd; char **argv; } pending_init;
+    int running;
+} App;
+
+#define LIGHTTERM_TOGGLE_MSG "\001toggle"
+
+int ui_init(App *app);
+Win *ui_window_new(App *app, const char *cwd, char **cmd);
+void ui_run(App *app);
+void ui_set_listen_fd(App *app, int fd, const char *path);
+
+#endif /* LIGHTTERM_H */
