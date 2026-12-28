@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/releases/v*.md'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag att ge ut, till exempel v1.1.0'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Hämta koden
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Bestäm tagg
+        id: tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_INPUT: ${{ inputs.tag }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$TAG_INPUT"
+          else
+            tag=""
+            before="$BEFORE_SHA"
+            if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] \
+               && git cat-file -e "$before^{commit}" 2>/dev/null; then
+              while IFS= read -r f; do
+                case "$f" in
+                  docs/releases/v*.md) tag="$(basename "$f" .md)" ;;
+                esac
+              done < <(git diff --name-only --diff-filter=ACMR "$before" "$HEAD_SHA")
+            fi
+            if [ -z "$tag" ]; then
+              f="$(ls -1 docs/releases/v*.md 2>/dev/null | sort -V | tail -n 1 || true)"
+              if [ -n "$f" ]; then
+                tag="$(basename "$f" .md)"
+              fi
+            fi
+          fi
+          case "$tag" in
+            v[0-9]*) ;;
+            *) echo "Ogiltig tagg: $tag" >&2; exit 1 ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Release: $tag"
+
+      - name: Installera byggberoenden
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libx11-dev libxft-dev zlib1g-dev
+
+      - name: Bygg deb-paket
+        run: make deb
+
+      - name: Publicera release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: LightTerm ${{ steps.tag.outputs.tag }}
+          body_path: docs/releases/${{ steps.tag.outputs.tag }}.md
+          files: dist/*.deb
+          overwrite_files: true
+          fail_on_unmatched_files: true
