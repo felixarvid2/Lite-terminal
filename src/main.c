@@ -6,6 +6,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fontconfig/fontconfig.h>
 #include <limits.h>
 #include <locale.h>
 #include <stdio.h>
@@ -333,5 +334,6 @@ main(int argc, char **argv)
     if (app.im != NULL)
         XCloseIM(app.im);
     XCloseDisplay(app.dpy);
+    FcFini();
     return 0;
 }
