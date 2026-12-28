@@ -1,0 +1,152 @@
+.TH LIGHTTERM-WAYLAND 1 "2026-12-28" "LightTerm 1.2.0" "User Commands"
+.SH NAME
+lightterm-wayland \\- lightweight terminal for Wayland
+.SH SYNOPSIS
+.B lightterm-wayland
+.RB [ \\-d
+.IR DIRECTORY ]
+.RB [ \\-e
+.IR COMMAND
+.RI [ ARG ...]]
+.br
+.B lightterm-wayland
+.RB [ \\-\\- ]
+.IR COMMAND
+.RI [ ARG ...]
+.br
+.B lightterm-wayland
+.SH DESCRIPTION
+.B lightterm-wayland
+is the Wayland build of LightTerm, a graphical terminal for Linux with its own
+terminal emulation. It has the same features as
+.BR lightterm (1):
+tabs, split panes, scrollback, search, copy and paste, clickable links, shell
+integration, themes, session restore and a settings dialog.
+.PP
+The program uses the Wayland client library together with Cairo and Pango on
+software buffers from
+.BR wl_shm .
+It needs a compositor that supports
+.B xdg_wm_base
+and
+.BR wl_shm .
+Settings and the session file are shared with
+.BR lightterm .
+Like the X11 version, it runs as a single process; new tabs, panes and windows
+start only a new terminal and shell.
+.SH OPTIONS
+.TP
+.BR \\-d ", " \\-\\-directory =\\fIDIRECTORY\\fR
+Start the terminal in the given directory.
+.TP
+.BR \\-e ", " \\-\\-execute
+Run the given command instead of the shell. The rest of the command line are
+the arguments of the command.
+.TP
+.B \\-\\-no\\-restore
+Do not restore the previous session. A fresh window is opened instead.
+.TP
+.BR \\-h ", " \\-\\-help
+Show help and exit.
+.TP
+.BR \\-V ", " \\-\\-version
+Show version and exit.
+.SH WAYLAND NOTES
+.TP
+.B Clipboard
+Copy and paste use the regular clipboard
+.RB ( CLIPBOARD )
+through
+.BR wl_data_device .
+The primary selection is not implemented; middle-click pastes the regular
+clipboard. Offered MIME types are
+.IR text/plain;charset=utf-8 ,
+.I UTF8_STRING
+and
+.IR text/plain .
+.TP
+.B Window management
+The window uses its own header bar and requests client-side decoration with
+.B xdg-decoration-unstable-v1
+when the compositor advertises it. Without that protocol the compositor
+decides about decorations. Minimize, maximize, fullscreen and close use the
+corresponding
+.B xdg_toplevel
+requests.
+.TP
+.B Toggle
+The X11 flag
+.BR \\-t / \\-\\-toggle
+is accepted but has no effect, because Wayland has no portable way to hide or
+show a window from another process. A normal window opens in the running
+instance. The option is not listed in the help text.
+.TP
+.B Rendering and scaling
+All drawing goes through Cairo and Pango into
+.B wl_shm
+buffers; there is no EGL or OpenGL path. Buffers are rendered at scale 1, so
+HiDPI and fractional scaling depend on the compositor stretching the surface.
+Input methods (IME) are not supported.
+.TP
+.B Single instance
+One instance runs per Wayland display. Further invocations send their
+directory, command and arguments over the Unix socket
+.I $XDG_RUNTIME_DIR/lightterm-wayland-DISPLAY.sock
+(display names are reduced to letters, digits, dash and underscore). No D-Bus
+or desktop portal is used.
+.SH SAFE PASTE AND OSC 52
+Pasting text that contains line breaks opens a confirmation dialog: Enter pastes
+and Esc cancels. Control characters other than tab and line breaks are removed
+before the text is sent to the terminal. OSC 52 clipboard writes are ignored
+unless
+.I allow_osc52=true
+is set in the settings; they use the regular clipboard.
+.SH ENVIRONMENT
+.TP
+.B WAYLAND_DISPLAY
+Wayland display to connect to. Used for the display connection and for the
+single-instance socket name.
+.TP
+.B XDG_RUNTIME_DIR
+Directory for the single-instance socket. If unset,
+.I /tmp
+is used.
+.TP
+.B SHELL
+Shell started when no other shell is configured.
+.TP
+.B LIGHTTERM
+Set to 1 in the shell started by the terminal.
+.TP
+.B LANG
+Together with
+.B LC_ALL
+and
+.BR LC_MESSAGES ,
+a value starting with \\(lqsv\\(rq selects the Swedish interface when
+.I language=auto
+is used. English is the default.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/lightterm/lightterm.ini
+Settings, shared with the X11 version.
+.TP
+.I $XDG_CONFIG_HOME/lightterm/session
+Saved window, tab, pane layout and working directories for session restore,
+shared with the X11 version.
+.TP
+.I $(PREFIX)/share/lightterm/lightterm-integration.bash
+.TQ
+.I $(PREFIX)/share/lightterm/lightterm-integration.zsh
+.TQ
+.I $(PREFIX)/share/lightterm/lightterm-integration.fish
+Shell integration for bash, zsh and fish, shared with the X11 version.
+.SH SEE ALSO
+.BR lightterm (1)
+.PP
+The Wayland build was tested with a headless Weston compositor and with a
+small test compositor in
+.IR tests/smoke-wayland.sh .
+It has not yet been verified on a full desktop compositor.
+.SH AUTHOR
+LightTerm contributors.

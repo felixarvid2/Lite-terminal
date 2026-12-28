@@ -21,32 +21,65 @@ static const char *g_prog = "lightterm";
 static void
 print_help(void)
 {
-    printf("Usage:\n"
-           "  %s [OPTION…] KOMMANDO [ARG...]\n"
-           "\n"
-           "En lättviktig terminal för Linux med flikar, paneler och sökning.\n"
-           "\n"
-           "Options:\n"
-           "  -d, --directory=KATALOG     Starta i den här katalogen\n"
-           "  -e, --execute               Kör ett kommando i stället för skalet; resten av argumenten blir kommandot\n"
-           "  -t, --toggle                Visa eller dölj fönstret i en redan startad LightTerm\n"
-           "  -h, --help                  Visa den här hjälpen\n"
-           "  -V, --version               Visa version och avsluta\n"
-           "\n"
-           "Exempel:\n"
-           "  lightterm\n"
-           "  lightterm -d ~/Projekt\n"
-           "  lightterm -e htop\n"
-           "  lightterm -e bash -c 'echo hej'\n"
-           "\n"
-           "Efter -e eller -- tolkas resten av argumenten som ett kommando.\n",
-           g_prog);
+    if (i18n_is_sv()) {
+        printf("Användning:\n"
+               "  %s [OPTION…] KOMMANDO [ARG...]\n"
+               "\n"
+               "En lättviktig terminal för Linux med flikar, paneler och sökning.\n"
+               "\n"
+               "Alternativ:\n"
+               "  -d, --directory=KATALOG     Starta i den här katalogen\n"
+               "  -e, --execute               Kör ett kommando i stället för skalet; resten av argumenten blir kommandot\n"
+               "  -t, --toggle                Visa eller dölj fönstret i en redan startad LightTerm\n"
+               "      --no-restore            Återställ inte föregående session\n"
+               "  -h, --help                  Visa den här hjälpen\n"
+               "  -V, --version               Visa version och avsluta\n"
+               "\n"
+               "Exempel:\n"
+               "  lightterm\n"
+               "  lightterm -d ~/Projekt\n"
+               "  lightterm -e htop\n"
+               "  lightterm -e bash -c 'echo hej'\n"
+               "\n"
+               "Efter -e eller -- tolkas resten av argumenten som ett kommando.\n",
+               g_prog);
+    } else {
+        printf("Usage:\n"
+               "  %s [OPTION…] COMMAND [ARG...]\n"
+               "\n"
+               "A lightweight terminal for Linux with tabs, panes and search.\n"
+               "\n"
+               "Options:\n"
+               "  -d, --directory=DIR         Start in this directory\n"
+               "  -e, --execute               Run a command instead of the shell; the rest of the arguments become the command\n"
+               "  -t, --toggle                Show or hide the window in an already running LightTerm\n"
+               "      --no-restore            Do not restore the previous session\n"
+               "  -h, --help                  Show this help\n"
+               "  -V, --version               Show version and exit\n"
+               "\n"
+               "Examples:\n"
+               "  lightterm\n"
+               "  lightterm -d ~/Projects\n"
+               "  lightterm -e htop\n"
+               "  lightterm -e bash -c 'echo hello'\n"
+               "\n"
+               "After -e or --, the rest of the arguments are treated as a command.\n",
+               g_prog);
+    }
+}
+
+static const char *
+msg_err(const char *sv, const char *en)
+{
+    return i18n_is_sv() ? sv : en;
 }
 
 static int
 option_error(const char *msg)
 {
-    fprintf(stderr, "%s: %s\nKör ”%s --help” för hjälp.\n", LIGHTTERM_NAME, msg, g_prog);
+    fprintf(stderr, "%s: %s\n%s\n", LIGHTTERM_NAME, msg,
+            i18n_is_sv() ? "Kör ”--help” för hjälp." : "Run “--help” for help.");
+    (void)g_prog;
     return 1;
 }
 
@@ -168,9 +201,13 @@ main(int argc, char **argv)
     if (slash != NULL && slash[1] != '\0')
         g_prog = slash + 1;
 
+    Config bootcfg;
+    config_load(&bootcfg);
+    i18n_init(bootcfg.language);
+
     const char *dir = NULL;
     char **cmd = NULL;
-    int toggle = 0;
+    int toggle = 0, no_restore = 0;
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
         if (strcmp(a, "--") == 0) {
@@ -180,7 +217,8 @@ main(int argc, char **argv)
         }
         if (strcmp(a, "-e") == 0 || strcmp(a, "--execute") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "%s: Inget kommando angavs efter -e.\n", LIGHTTERM_NAME);
+                fprintf(stderr, "%s: %s\n", LIGHTTERM_NAME,
+                        msg_err("Inget kommando angavs efter -e.", "No command given after -e."));
                 return 1;
             }
             cmd = &argv[i + 1];
@@ -188,6 +226,10 @@ main(int argc, char **argv)
         }
         if (strcmp(a, "-t") == 0 || strcmp(a, "--toggle") == 0) {
             toggle = 1;
+            continue;
+        }
+        if (strcmp(a, "--no-restore") == 0) {
+            no_restore = 1;
             continue;
         }
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
@@ -237,12 +279,14 @@ main(int argc, char **argv)
         else
             snprintf(joined, sizeof(joined), "%s/%s", cwd, dir);
         if (realpath(joined, workdir) == NULL) {
-            fprintf(stderr, "%s: Katalogen finns inte: %s\n", LIGHTTERM_NAME, joined);
+            fprintf(stderr, "%s: %s: %s\n", LIGHTTERM_NAME,
+                    msg_err("Katalogen finns inte", "Directory does not exist"), joined);
             return 1;
         }
         struct stat st;
         if (stat(workdir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-            fprintf(stderr, "%s: Katalogen finns inte: %s\n", LIGHTTERM_NAME, joined);
+            fprintf(stderr, "%s: %s: %s\n", LIGHTTERM_NAME,
+                    msg_err("Katalogen finns inte", "Directory does not exist"), joined);
             return 1;
         }
     } else {
@@ -261,15 +305,21 @@ main(int argc, char **argv)
 
     App app;
     memset(&app, 0, sizeof(app));
-    config_load(&app.config);
+    app.config = bootcfg;
 
     if (ui_init(&app) != 0) {
-        fprintf(stderr, "%s: Kunde inte öppna bildskärmen. Kontrollera DISPLAY.\n", LIGHTTERM_NAME);
+        fprintf(stderr, "%s: %s\n", LIGHTTERM_NAME,
+                msg_err("Kunde inte öppna bildskärmen. Kontrollera DISPLAY.",
+                        "Could not open the display. Check DISPLAY."));
         return 1;
     }
     int lfd = listen_socket(path);
     ui_set_listen_fd(&app, lfd, lfd >= 0 ? path : NULL);
-    ui_window_new(&app, workdir, cmd);
+    int restored = 0;
+    if (!no_restore && app.config.restore_session && cmd == NULL && dir == NULL && !toggle)
+        restored = session_restore(&app);
+    if (restored == 0)
+        ui_window_new(&app, workdir, cmd);
     ui_run(&app);
     if (lfd >= 0)
         unlink(path);

@@ -1,89 +1,117 @@
-.TH LIGHTTERM 1 "2026-12-28" "LightTerm 1.1.0" "Anv\\[:a]ndarkommandon"
-.SH NAMN
-lightterm \\- l\\[:a]ttviktig terminal f\\[:o]r Linux
+.TH LIGHTTERM 1 "2026-12-28" "LightTerm 1.2.0" "User Commands"
+.SH NAME
+lightterm \- lightweight terminal for Linux
 .SH SYNOPSIS
 .B lightterm
-.RB [ \\-d
-.IR KATALOG ]
-.RB [ \\-e
-.IR KOMMANDO
+.RB [ \-d
+.IR DIRECTORY ]
+.RB [ \-e
+.IR COMMAND
 .RI [ ARG ...]]
 .br
 .B lightterm
-.RB [ \\-\\- ]
-.IR KOMMANDO
+.RB [ \-\- ]
+.IR COMMAND
 .RI [ ARG ...]
 .br
 .B lightterm
-.RB [ \\-t | \\-\\-toggle ]
-.SH BESKRIVNING
+.RB [ \-t | \-\-toggle ]
+.SH DESCRIPTION
 .B lightterm
-\\[:a]r en grafisk terminal f\\[:o]r Linux med egen terminalemulering byggd p\\[:a]
-Xlib och Xft. Den har flikar, delade paneler, scrollback, s\\[:o]kning, klipp och
-klistra, klickbara l\\[:a]nkar, skalintegration, teman och inst\\[:a]llningar.
+is a graphical terminal for Linux with its own terminal emulation built on
+Xlib and Xft. It has tabs, split panes, scrollback, search, copy and paste,
+clickable links, shell integration, themes, session restore and a settings
+dialog.
 .PP
-Programmet k\\[:o]r som en enda process. En ny flik, panel eller ett nytt
-f\\[:o]nster \\[:a]r d\\[:a]rf\\[:o]r billigt i minne. Scrollback \\[:a]r begr\\[:a]nsad till
-5000 rader som standard. Historikrader lagras bara med de celler som anv\\[:a]nds
-och komprimeras med zlib n\\[:a]r terminalen \\[:a]r stilla, s\\[:a] en full historik
-kostar cirka 0,25 MB privat minne. Minska v\\[:a]rdet f\\[:o]r \\[:a]nnu l\\[:a]gre
-minnesanv\\[:a]ndning.
-.SH ALTERNATIV
+The program runs as a single process. A new tab, pane or window is therefore
+cheap in memory. Scrollback is limited to 5000 lines by default. History lines
+store only the cells that are used and are compressed with zlib when the
+terminal is idle.
+.SH OPTIONS
 .TP
-.BR \\-d ", " \\-\\-directory =\\fIKATALOG\\fR
-Starta terminalen i angiven katalog.
+.BR \-d ", " \-\-directory =\fIDIRECTORY\fR
+Start the terminal in the given directory.
 .TP
-.BR \\-e ", " \\-\\-execute
-K\\[:o]r angivet kommando i st\\[:a]llet f\\[:o]r skalet. Resten av kommandoraden
-\\[:a]r kommandots argument.
+.BR \-e ", " \-\-execute
+Run the given command instead of the shell. The rest of the command line are
+the arguments of the command.
 .TP
-.BR \\-t ", " \\-\\-toggle
-Visa eller d\\[:o]lj f\\[:o]nstret i en LightTerm som redan \\[:a]r ig\\[:a]ng. Om ingen
-LightTerm \\[:a]r ig\\[:a]ng startas ett vanligt f\\[:o]nster. Bra att knyta till en
-global tangent, till exempel f\\[:o]r en rullgardinsterminal.
+.BR \-t ", " \-\-toggle
+Show or hide the window in an already running LightTerm. If no LightTerm is
+running, a normal window is started. Useful for a global hotkey, for example a
+drop-down terminal.
 .TP
-.BR \\-h ", " \\-\\-help
-Visa hj\\[:a]lp och avsluta.
+.B \-\-no\-restore
+Do not restore the previous session. A fresh window is opened instead.
 .TP
-.BR \\-V ", " \\-\\-version
-Visa version och avsluta.
-.SH L\\[:A]NKAR
-Webbadresser och filv\\[:a]gar \\[:o]ppnas med Ctrl+klick. Program kan ocks\\[:a]
-skicka OSC 8-hyperl\\[:a]nkar. Ctrl+Skift+U visar snabbl\\[:a]nkar: varje synlig
-l\\[:a]nk f\\[:a]r en bokstav och trycker du p\\[:a] den \\[:o]ppnas l\\[:a]nken med
+.BR \-h ", " \-\-help
+Show help and exit.
+.TP
+.BR \-V ", " \-\-version
+Show version and exit.
+.SH SAFE PASTE AND OSC 52
+Pasting text that contains line breaks opens a confirmation dialog: Enter pastes
+and Esc cancels. Control characters other than tab and line breaks are removed
+before the text is sent to the terminal.
+.PP
+Programs can request clipboard writes with OSC 52. Such requests are ignored
+unless
+.I allow_osc52=true
+is set in the settings. Requests are limited to the OSC buffer (about 6 kB of
+decoded text).
+.SH LINKS
+Web addresses and existing file paths are opened with Ctrl+click. Programs can
+also send OSC 8 hyperlinks. Ctrl+Shift+U shows link hints: every visible link
+gets a letter, and pressing it opens the link with
 .BR xdg-open .
-.SH SKALINTEGRATION
-LightTerm f\\[:o]rst\\[:a]r OSC 7 (aktuell katalog), OSC 133 (kommandoprompt,
-kommando och slut) och OSC 9;4 (f\\[:o]rlopp i flikens titel). D\\[:a] fungerar
-Alt+Page Up och Alt+Page Down f\\[:o]r att hoppa mellan kommandopromptar,
-Ctrl+Skift+O f\\[:o]r att kopiera senaste kommandots utdata och nya flikar
-\\[:a]rver skalets katalog. Skripten installeras i
+.SH SHELL INTEGRATION
+LightTerm understands OSC 7 (current directory), OSC 133 (prompt, command and
+end) and OSC 9;4 (progress in the tab title). This enables Alt+Page Up and
+Alt+Page Down to jump between prompts, Ctrl+Shift+O to copy the last command's
+output and inheritance of the shell directory for new tabs. The scripts are
+installed in
 .I $(PREFIX)/share/lightterm/
-och laddas fr\\[:a]n skalets startfil, till exempel:
+and are loaded from the shell's start file, for example:
 .PP
 .nf
 [ -n "$LIGHTTERM" ] && . /usr/local/share/lightterm/lightterm-integration.bash
 .fi
-.SH FILER
+.SH FILES
 .TP
 .I $XDG_CONFIG_HOME/lightterm/lightterm.ini
-Inst\\[:a]llningar. Standardplatsen \\[:a]r
+Settings. The default location is
 .IR ~/.config/lightterm/lightterm.ini .
+.TP
+.I $XDG_CONFIG_HOME/lightterm/session
+Saved window, tab, pane layout and working directories for session restore.
+The file is removed when the last window is closed.
 .TP
 .I $(PREFIX)/share/lightterm/lightterm-integration.bash
 .TQ
 .I $(PREFIX)/share/lightterm/lightterm-integration.zsh
 .TQ
 .I $(PREFIX)/share/lightterm/lightterm-integration.fish
-Skalintegration f\\[:o]r bash, zsh och fish.
-.SH MILJ\\[:O]VARIABLER
+Shell integration for bash, zsh and fish.
+.SH ENVIRONMENT
 .TP
 .B SHELL
-Skal som startas n\\[:a]r inget annat skal \\[:a]r valt i inst\\[:a]llningarna.
+Shell started when no other shell is configured.
 .TP
 .B LIGHTTERM
-S\\[:a]tts till 1 i terminalens skal.
-.SH SE \\[:A]VEN
-Inst\\[:a]llningarna kan \\[:a]ndras i programmet med Ctrl+, eller i konfigurationsfilen.
-.SH F\\[:O]RFATTARE
-LightTerm-bidragsgivare.
+Set to 1 in the shell started by the terminal.
+.TP
+.B LANG
+Together with
+.B LC_ALL
+and
+.BR LC_MESSAGES ,
+a value starting with \(lqsv\(rq selects the Swedish interface when
+.I language=auto
+is used. English is the default.
+.SH SEE ALSO
+Settings can be changed in the program with Ctrl+, or in the configuration
+file. The interface language is selected with
+.I language=auto|en|sv
+.
+.SH AUTHOR
+LightTerm contributors.

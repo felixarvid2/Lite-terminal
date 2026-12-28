@@ -101,11 +101,98 @@ lt_char_width(uint32_t cp)
         (cp >= 0xA960 && cp <= 0xA97F) || (cp >= 0xAC00 && cp <= 0xD7A3) ||
         (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE10 && cp <= 0xFE19) ||
         (cp >= 0xFE30 && cp <= 0xFE6F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
-        (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1F64F) ||
-        (cp >= 0x1F680 && cp <= 0x1F6FF) || (cp >= 0x1F900 && cp <= 0x1F9FF) ||
+        (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F000 && cp <= 0x1F2FF) ||
+        (cp >= 0x1F300 && cp <= 0x1F64F) || (cp >= 0x1F650 && cp <= 0x1F6FF) ||
+        (cp >= 0x1F700 && cp <= 0x1F8FF) || (cp >= 0x1F900 && cp <= 0x1F9FF) ||
         (cp >= 0x1FA70 && cp <= 0x1FAFF) || (cp >= 0x20000 && cp <= 0x3FFFD))
         return 2;
+    /* Enskilda symboler som räknas som breda (emoji och symboler). */
+    if ((cp >= 0x231A && cp <= 0x231B) || (cp >= 0x23E9 && cp <= 0x23EC) ||
+        cp == 0x23F0 || cp == 0x23F3 || (cp >= 0x25FD && cp <= 0x25FE) ||
+        (cp >= 0x2614 && cp <= 0x2615) || (cp >= 0x2648 && cp <= 0x2653) ||
+        cp == 0x267F || cp == 0x2693 || cp == 0x26A1 || (cp >= 0x26AA && cp <= 0x26AB) ||
+        (cp >= 0x26BD && cp <= 0x26BE) || (cp >= 0x26C4 && cp <= 0x26C5) ||
+        cp == 0x26CE || cp == 0x26D4 || cp == 0x26EA || (cp >= 0x26F2 && cp <= 0x26F3) ||
+        cp == 0x26F5 || cp == 0x26FA || cp == 0x26FD || cp == 0x2705 ||
+        (cp >= 0x270A && cp <= 0x270B) || cp == 0x2728 || cp == 0x274C || cp == 0x274E ||
+        (cp >= 0x2753 && cp <= 0x2755) || cp == 0x2757 || (cp >= 0x2795 && cp <= 0x2797) ||
+        cp == 0x27B0 || cp == 0x27BF || (cp >= 0x2B1B && cp <= 0x2B1C) ||
+        cp == 0x2B50 || cp == 0x2B55)
+        return 2;
     return 1;
+}
+
+/* Base64-avkodning för OSC 52. Returnerar en nollterminerad buffer. */
+unsigned char *
+lt_b64_decode(const char *in, size_t len, int *out_len)
+{
+    static const signed char tbl[256] = {
+        ['A'] = 0, ['B'] = 1, ['C'] = 2, ['D'] = 3, ['E'] = 4, ['F'] = 5, ['G'] = 6,
+        ['H'] = 7, ['I'] = 8, ['J'] = 9, ['K'] = 10, ['L'] = 11, ['M'] = 12, ['N'] = 13,
+        ['O'] = 14, ['P'] = 15, ['Q'] = 16, ['R'] = 17, ['S'] = 18, ['T'] = 19,
+        ['U'] = 20, ['V'] = 21, ['W'] = 22, ['X'] = 23, ['Y'] = 24, ['Z'] = 25,
+        ['a'] = 26, ['b'] = 27, ['c'] = 28, ['d'] = 29, ['e'] = 30, ['f'] = 31,
+        ['g'] = 32, ['h'] = 33, ['i'] = 34, ['j'] = 35, ['k'] = 36, ['l'] = 37,
+        ['m'] = 38, ['n'] = 39, ['o'] = 40, ['p'] = 41, ['q'] = 42, ['r'] = 43,
+        ['s'] = 44, ['t'] = 45, ['u'] = 46, ['v'] = 47, ['w'] = 48, ['x'] = 49,
+        ['y'] = 50, ['z'] = 51, ['0'] = 52, ['1'] = 53, ['2'] = 54, ['3'] = 55,
+        ['4'] = 56, ['5'] = 57, ['6'] = 58, ['7'] = 59, ['8'] = 60, ['9'] = 61,
+        ['+'] = 62, ['-'] = 62, ['/'] = 63, ['_'] = 63,
+    };
+    unsigned char *out = malloc(len / 4 * 3 + 4);
+    if (out == NULL)
+        return NULL;
+    int n = 0, bits = 0;
+    unsigned int acc = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '=')
+            break;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            continue;
+        int valid = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_';
+        signed char v = tbl[c];
+        if (!valid || v < 0) {
+            free(out);
+            return NULL;
+        }
+        acc = (acc << 6) | (unsigned int)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[n++] = (unsigned char)((acc >> bits) & 0xFF);
+            acc &= (1u << bits) - 1u;
+        }
+    }
+    out[n] = '\0';
+    if (out_len != NULL)
+        *out_len = n;
+    return out;
+}
+
+int
+lt_count_lines(const char *s, size_t len)
+{
+    int n = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '\n' || s[i] == '\r') {
+            if (s[i] == '\r' && i + 1 < len && s[i + 1] == '\n')
+                i++;
+            n++;
+        }
+    }
+    return n;
+}
+
+int
+lt_text_has_newline(const char *s, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '\n' || s[i] == '\r')
+            return 1;
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -540,6 +627,9 @@ term_free(Term *t)
     free(t->scratch);
     t->scratch = NULL;
     t->scratch_cols = 0;
+    free(t->clip_req);
+    t->clip_req = NULL;
+    t->clip_req_len = 0;
     term_clear_hyperlinks(t);
 }
 
@@ -596,6 +686,16 @@ term_reset(Term *t)
     t->progress = 0;
     t->progress_state = 0;
     t->compact_cursor = 0;
+    t->focus_report = 0;
+    t->g0_gfx = 0;
+    t->g1_gfx = 0;
+    t->gl = 0;
+    t->last_cp = 0;
+    t->cursor_style = 0;
+    free(t->clip_req);
+    t->clip_req = NULL;
+    t->clip_req_len = 0;
+    t->clip_req_sel = 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1560,9 +1660,29 @@ cursor_right(Term *t, int n)
     t->wrap_pending = 0;
 }
 
+/* DEC Special Graphics: 0x60-0x7E blir linjer och symboler. */
+static uint32_t
+dec_gfx(uint32_t cp)
+{
+    static const uint32_t map[31] = {
+        0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0, 0x00B1, 0x2424,
+        0x240B, 0x2518, 0x2510, 0x250C, 0x2514, 0x253C, 0x23BA, 0x23BB, 0x2500,
+        0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534, 0x252C, 0x2502, 0x2264, 0x2265,
+        0x03C0, 0x2260, 0x00A3, 0x00B7,
+    };
+    if (cp >= 0x60 && cp <= 0x7E)
+        return map[cp - 0x60];
+    return cp;
+}
+
 static void
 term_putc(Term *t, uint32_t cp)
 {
+    if (cp >= 0x20) {
+        if (t->gl ? t->g1_gfx : t->g0_gfx)
+            cp = dec_gfx(cp);
+        t->last_cp = cp;
+    }
     int w = lt_char_width(cp);
     if (w == 0)
         return;
@@ -2167,6 +2287,7 @@ dec_modes(Term *t, int on)
             else if (t->mouse_mode == p)
                 t->mouse_mode = 0;
             break;
+        case 1004: t->focus_report = on; break;
         case 1006: t->mouse_sgr = on; break;
         case 2004: t->bracketed_paste = on; break;
         default:
@@ -2207,6 +2328,38 @@ decaln(Term *t)
     t->wrap_pending = 0;
 }
 
+/* DECRQM: rapportera om ett läge är på, av eller okänt. */
+static void
+decrqm(Term *t, int private_mode)
+{
+    int p = getp(t, 0, 0);
+    int v = -1;
+    if (private_mode) {
+        switch (p) {
+        case 1: v = t->app_cursor; break;
+        case 6: v = t->origin; break;
+        case 7: v = t->autowrap; break;
+        case 25: v = t->cursor_visible; break;
+        case 47: case 1047: case 1049: v = t->in_alt; break;
+        case 1000: v = t->mouse_mode == 1000; break;
+        case 1002: v = t->mouse_mode == 1002; break;
+        case 1003: v = t->mouse_mode == 1003; break;
+        case 1004: v = t->focus_report; break;
+        case 1006: v = t->mouse_sgr; break;
+        case 2004: v = t->bracketed_paste; break;
+        default: break;
+        }
+    } else {
+        if (p == 4)
+            v = t->insert_mode;
+        else if (p == 20)
+            v = t->lnm;
+    }
+    char buf[48];
+    snprintf(buf, sizeof(buf), "\x1b[%s%d;%d$y", private_mode ? "?" : "", p, v < 0 ? 0 : (v ? 1 : 2));
+    term_write_str(t, buf);
+}
+
 static void
 csi_dispatch(Term *t, unsigned char final)
 {
@@ -2222,6 +2375,10 @@ csi_dispatch(Term *t, unsigned char final)
             erase_line(t, getp(t, 0, 0));
             break;
         case 'n': do_dsr(t); break;
+        case 'p':
+            if (t->p_inter == '$')
+                decrqm(t, 1);
+            break;
         default: break;
         }
         return;
@@ -2229,6 +2386,22 @@ csi_dispatch(Term *t, unsigned char final)
     if (t->p_private == '>') {
         if (final == 'c')
             term_write_str(t, "\x1b[>0;10;1c");
+        return;
+    }
+    if (t->p_private == 0 && t->p_inter == ' ' && final == 'q') {
+        /* DECSCUSR: markörens form. */
+        int p = getp(t, 0, 0);
+        if (p <= 2)
+            t->cursor_style = 1;
+        else if (p <= 4)
+            t->cursor_style = 2;
+        else
+            t->cursor_style = 3;
+        t->dirty = 1;
+        return;
+    }
+    if (t->p_private == 0 && t->p_inter == '$' && final == 'p') {
+        decrqm(t, 0);
         return;
     }
     if (t->p_private != 0 || t->p_inter != 0)
@@ -2285,6 +2458,20 @@ csi_dispatch(Term *t, unsigned char final)
         if (t->nparams == 0)
             term_write_str(t, "\x1b[?62;22c");
         break;
+    case 'b': {
+        /* REP: upprepa senaste tecknet. */
+        int n = getp(t, 0, 1);
+        if (n < 1)
+            n = 1;
+        if (n > t->cols * t->rows)
+            n = t->cols * t->rows;
+        uint32_t cp = t->last_cp;
+        if (cp != 0) {
+            for (int i = 0; i < n; i++)
+                term_putc(t, cp);
+        }
+        break;
+    }
     case 'g': break;
     case 'm': sgr(t); break;
     case 'n': do_dsr(t); break;
@@ -2431,9 +2618,11 @@ osc_set_cwd(Term *t, const char *rest)
     int n = 0;
     for (const char *q = slash; *q != '\0' && n < (int)sizeof(clean) - 1; q++) {
         if (*q == '%' && hex_val(q[1]) >= 0 && hex_val(q[2]) >= 0) {
-            clean[n++] = (char)(hex_val(q[1]) * 16 + hex_val(q[2]));
+            unsigned char c = (unsigned char)(hex_val(q[1]) * 16 + hex_val(q[2]));
+            if (c >= 0x20 && c != 0x7F)
+                clean[n++] = (char)c;
             q += 2;
-        } else if ((unsigned char)*q >= 0x20) {
+        } else if ((unsigned char)*q >= 0x20 && (unsigned char)*q != 0x7F) {
             clean[n++] = *q;
         }
     }
@@ -2442,6 +2631,37 @@ osc_set_cwd(Term *t, const char *rest)
         snprintf(t->osc_cwd, sizeof(t->osc_cwd), "%s", clean);
         t->title_dirty = 1;
     }
+}
+
+/* OSC 52: urklippsförfrågan sparas och hanteras av gränssnittet. */
+static void
+osc_clip(Term *t, const char *rest)
+{
+    const char *semi = strchr(rest, ';');
+    if (semi == NULL)
+        return;
+    int sel = 0;
+    for (const char *p = rest; p < semi; p++) {
+        if (*p == 'p' || *p == 'P')
+            sel = 1;
+        else if (*p == 'c' || *p == 'C')
+            sel = 0;
+    }
+    const char *b64 = semi + 1;
+    if (b64[0] == '?' || b64[0] == '\0')
+        return;
+    int len = 0;
+    unsigned char *buf = lt_b64_decode(b64, strlen(b64), &len);
+    if (buf == NULL)
+        return;
+    if (len > 1024 * 1024) {
+        free(buf);
+        return;
+    }
+    free(t->clip_req);
+    t->clip_req = (char *)buf;
+    t->clip_req_len = len;
+    t->clip_req_sel = sel;
 }
 
 static void
@@ -2491,6 +2711,15 @@ osc_dispatch(Term *t)
         osc_set_link(t, sp != NULL ? sp + 1 : "");
     } else if (code == 9) {
         osc_set_progress(t, rest);
+    } else if (code == 52) {
+        osc_clip(t, rest);
+    } else if ((code == 10 || code == 11) && strcmp(rest, "?") == 0) {
+        uint32_t rgb = t->colors[code == 10 ? COLOR_DEF_FG : COLOR_DEF_BG];
+        char buf[64];
+        snprintf(buf, sizeof(buf), "\x1b]%d;rgb:%04x/%04x/%04x\x1b\\", code,
+                 (unsigned)((rgb >> 16) & 0xFF) * 0x101, (unsigned)((rgb >> 8) & 0xFF) * 0x101,
+                 (unsigned)(rgb & 0xFF) * 0x101);
+        term_write_str(t, buf);
     } else if (code == 133) {
         if (rest[0] == 'A')
             row_mark(t, ROW_MARK_PROMPT);
@@ -2523,6 +2752,8 @@ control(Term *t, unsigned char b)
         if (t->lnm)
             t->cx = 0;
         break;
+    case 0x0E: t->gl = 1; break;
+    case 0x0F: t->gl = 0; break;
     case 0x0B: case 0x0C: do_lf(t); break;
     case 0x0D: t->cx = 0; t->wrap_pending = 0; break;
     default: break;
@@ -2629,6 +2860,10 @@ feed_byte(Term *t, unsigned char b)
         } else if (b >= 0x30 && b <= 0x7E) {
             if (t->p_inter == '#' && b == '8')
                 decaln(t);
+            else if (t->p_inter == '(')
+                t->g0_gfx = (b == '0');
+            else if (t->p_inter == ')')
+                t->g1_gfx = (b == '0');
             t->pstate = PS_GROUND;
         } else if (b < 0x20) {
             control(t, b);
@@ -2732,7 +2967,8 @@ term_feed(Term *t, const char *data, size_t len)
     while (i < len) {
         unsigned char b = (unsigned char)data[i];
         /* Snabbspår: vanliga ASCII-tecken i normalläge, utan insättning. */
-        if (t->pstate == PS_GROUND && b >= 0x20 && b < 0x7F && !t->insert_mode) {
+        if (t->pstate == PS_GROUND && b >= 0x20 && b < 0x7F && !t->insert_mode &&
+            !(t->gl ? t->g1_gfx : t->g0_gfx)) {
             Cell *l;
             if (t->wrap_pending) {
                 t->wrap_pending = 0;
@@ -2755,6 +2991,7 @@ term_feed(Term *t, const char *data, size_t len)
             l[t->cx].bg = t->bg;
             l[t->cx].flags = t->flags;
             l[t->cx].link = (uint8_t)t->cur_link;
+            t->last_cp = b;
             t->cx++;
             if (t->cx >= t->cols) {
                 t->cx = t->cols - 1;

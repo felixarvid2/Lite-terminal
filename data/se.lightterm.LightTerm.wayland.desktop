@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=LightTerm (Wayland)
+Name[en]=LightTerm (Wayland)
+GenericName=Terminal
+GenericName[en]=Terminal
+Comment=En lättviktig terminal för Wayland
+Comment[en]=A lightweight terminal for Wayland
+Exec=lightterm-wayland
+Icon=lightterm
+Terminal=false
+Categories=System;TerminalEmulator;Utility;
+Keywords=terminal;console;shell;lightterm;wayland;
+StartupNotify=true
+StartupWMClass=se.lightterm.LightTerm

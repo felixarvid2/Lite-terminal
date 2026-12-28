@@ -5,7 +5,7 @@ CC ?= cc
 PKG_CONFIG ?= pkg-config
 PREFIX ?= /usr/local
 DESTDIR ?=
-VERSION := 1.1.0
+VERSION := 1.2.0
 ARCH := $(shell dpkg --print-architecture 2>/dev/null || echo amd64)
 DEB_VERSION := $(VERSION)-1
 DEB_DIR := build/deb/lightterm_$(DEB_VERSION)_$(ARCH)
@@ -16,13 +16,32 @@ CFLAGS ?= -Os
 CFLAGS += $(WARNINGS) -std=c11 -D_GNU_SOURCE -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables
 LDFLAGS += -Wl,--gc-sections -Wl,--as-needed -s
 CPPFLAGS += $(shell $(PKG_CONFIG) --cflags x11 xft)
-LDLIBS += $(shell $(PKG_CONFIG) --libs x11 xft) -lz
+LDLIBS += $(shell $(PKG_CONFIG) --libs x11 xft) -lfontconfig -lz
 
-SRC := src/main.c src/config.c src/term.c src/ui.c src/input.c
+SRC := src/main.c src/config.c src/i18n.c src/term.c src/ui.c src/input.c
 OBJ := $(SRC:src/%.c=build/%.o)
 BIN := build/lightterm
 
-.PHONY: all install uninstall clean run deb
+# Wayland-versionen (separat binär så att X11-bygget inte får Wayland-beroenden)
+WL_PKGS := wayland-client xkbcommon cairo pangocairo fontconfig
+WAYLAND_SCANNER ?= wayland-scanner
+WAYLAND_PROTOCOLS_DIR ?= $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)
+WL_PROTO_SRC := build/xdg-shell-protocol.c build/xdg-decoration-protocol.c
+WL_PROTO_HDR := build/xdg-shell-client-protocol.h build/xdg-decoration-client-protocol.h
+WL_SRC := src/wayland/wl_gfx.c src/wayland/wl_ui.c src/wayland/wl_main.c
+WL_OBJ := build/wayland/wl_gfx.o build/wayland/wl_ui.o build/wayland/wl_input.o \
+          build/wayland/wl_main.o build/wayland/xdg-shell-protocol.o \
+          build/wayland/xdg-decoration-protocol.o \
+          build/wayland/term.o build/wayland/config.o build/wayland/i18n.o
+WL_BIN := build/lightterm-wayland
+WL_CPPFLAGS := $(shell $(PKG_CONFIG) --cflags x11 $(WL_PKGS)) -Isrc -Isrc/wayland -Ibuild
+WL_LDLIBS := $(shell $(PKG_CONFIG) --libs $(WL_PKGS)) -lz -lm
+
+TEST_CFLAGS := $(WARNINGS) -std=c11 -D_GNU_SOURCE -g -O1
+SAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -g -O1
+FUZZ_ITERS ?= 3000
+
+.PHONY: all install uninstall clean run deb test asan fuzz security smoke bench wayland install-wayland wl-harness smoke-wayland security-wayland
 
 all: $(BIN)
 
@@ -34,6 +53,80 @@ build/%.o: src/%.c src/lightterm.h src/ui.h | build
 
 $(BIN): $(OBJ) | build
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
+
+# Wayland-versionen
+wayland: $(WL_BIN)
+
+build/wayland:
+	mkdir -p build/wayland
+
+build/xdg-shell-client-protocol.h: $(WAYLAND_PROTOCOLS_DIR)/stable/xdg-shell/xdg-shell.xml | build
+	$(WAYLAND_SCANNER) client-header $< $@
+
+build/xdg-shell-protocol.c: $(WAYLAND_PROTOCOLS_DIR)/stable/xdg-shell/xdg-shell.xml | build
+	$(WAYLAND_SCANNER) private-code $< $@
+
+build/xdg-decoration-client-protocol.h: $(WAYLAND_PROTOCOLS_DIR)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml | build
+	$(WAYLAND_SCANNER) client-header $< $@
+
+build/xdg-decoration-protocol.c: $(WAYLAND_PROTOCOLS_DIR)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml | build
+	$(WAYLAND_SCANNER) private-code $< $@
+
+build/wayland/xdg-shell-protocol.o: build/xdg-shell-protocol.c build/xdg-shell-client-protocol.h | build/wayland
+	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+build/wayland/xdg-decoration-protocol.o: build/xdg-decoration-protocol.c build/xdg-decoration-client-protocol.h | build/wayland
+	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+build/wayland/wl_%.o: src/wayland/wl_%.c src/lightterm.h src/wayland/wl.h $(WL_PROTO_HDR) | build/wayland
+	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+build/wayland/term.o: src/term.c src/lightterm.h | build/wayland
+	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+build/wayland/config.o: src/config.c src/lightterm.h | build/wayland
+	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+build/wayland/i18n.o: src/i18n.c src/lightterm.h | build/wayland
+	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(WL_BIN): $(WL_OBJ) | build
+	$(CC) $(CFLAGS) -Wl,--gc-sections -Wl,--as-needed -s -o $@ $(WL_OBJ) $(WL_LDLIBS)
+
+install-wayland: $(WL_BIN)
+	install -Dm755 $(WL_BIN) $(DESTDIR)$(PREFIX)/bin/lightterm-wayland
+	install -Dm644 data/se.lightterm.LightTerm.wayland.desktop \
+		$(DESTDIR)$(PREFIX)/share/applications/se.lightterm.LightTerm.wayland.desktop
+	install -Dm644 data/lightterm.svg \
+		$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/lightterm.svg
+	install -Dm644 data/lightterm-wayland.1 \
+		$(DESTDIR)$(PREFIX)/share/man/man1/lightterm-wayland.1
+	install -Dm644 data/lightterm-integration.bash \
+		$(DESTDIR)$(PREFIX)/share/lightterm/lightterm-integration.bash
+	install -Dm644 data/lightterm-integration.zsh \
+		$(DESTDIR)$(PREFIX)/share/lightterm/lightterm-integration.zsh
+	install -Dm644 data/lightterm-integration.fish \
+		$(DESTDIR)$(PREFIX)/share/lightterm/lightterm-integration.fish
+
+# Testkompositor för Wayland-versionen (används av smoke-wayland)
+build/xdg-shell-server-protocol.h: $(WAYLAND_PROTOCOLS_DIR)/stable/xdg-shell/xdg-shell.xml | build
+	$(WAYLAND_SCANNER) server-header $< $@
+
+build/wayland/xdg-shell-server-protocol.o: build/xdg-shell-protocol.c build/xdg-shell-server-protocol.h | build/wayland
+	$(CC) $(shell $(PKG_CONFIG) --cflags wayland-server) -Ibuild $(CFLAGS) -c $< -o $@
+
+build/wl_harness: tests/wl_harness.c build/xdg-shell-server-protocol.h build/wayland/xdg-shell-server-protocol.o src/lightterm.h | build
+	$(CC) $(shell $(PKG_CONFIG) --cflags wayland-server) -Ibuild -Itests $(WARNINGS) -std=c11 -D_GNU_SOURCE -g -O1 -o $@ tests/wl_harness.c build/wayland/xdg-shell-server-protocol.o $(shell $(PKG_CONFIG) --libs wayland-server) -lrt
+
+wl-harness: build/wl_harness
+
+# Röktest för Wayland-versionen med falsk kompositor (kräver ingen skärm)
+smoke-wayland: $(WL_BIN) build/wl_harness
+	BIN=$(abspath $(WL_BIN)) HARNESS=$(abspath build/wl_harness) bash tests/smoke-wayland.sh
+
+# Säkerhetstester för Wayland-versionen med falsk kompositor
+security-wayland: $(WL_BIN) build/wl_harness
+	BIN=$(abspath $(WL_BIN)) HARNESS=$(abspath build/wl_harness) bash tests/security-wayland.sh
 
 install: $(BIN)
 	install -Dm755 $(BIN) $(DESTDIR)$(PREFIX)/bin/lightterm
@@ -52,20 +145,26 @@ install: $(BIN)
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/lightterm
+	rm -f $(DESTDIR)$(PREFIX)/bin/lightterm-wayland
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/se.lightterm.LightTerm.desktop
+	rm -f $(DESTDIR)$(PREFIX)/share/applications/se.lightterm.LightTerm.wayland.desktop
+	rm -f $(DESTDIR)$(PREFIX)/share/man/man1/lightterm-wayland.1
 	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/lightterm.svg
 	rm -f $(DESTDIR)$(PREFIX)/share/man/man1/lightterm.1
 	rm -f $(DESTDIR)$(PREFIX)/share/lightterm/lightterm-integration.bash
 	rm -f $(DESTDIR)$(PREFIX)/share/lightterm/lightterm-integration.zsh
 	rm -f $(DESTDIR)$(PREFIX)/share/lightterm/lightterm-integration.fish
 
-deb: $(BIN)
+deb: $(BIN) $(WL_BIN)
 	rm -rf $(DEB_DIR)
 	mkdir -p $(DEB_DIR)/DEBIAN $(DEB_DIR)/usr/share/doc/lightterm dist
 	$(MAKE) install DESTDIR=$(abspath $(DEB_DIR)) PREFIX=/usr
+	$(MAKE) install-wayland DESTDIR=$(abspath $(DEB_DIR)) PREFIX=/usr
 	gzip -9n $(DEB_DIR)/usr/share/man/man1/lightterm.1
+	gzip -9n $(DEB_DIR)/usr/share/man/man1/lightterm-wayland.1
 	install -m644 packaging/debian/copyright $(DEB_DIR)/usr/share/doc/lightterm/copyright
 	install -m644 README.md $(DEB_DIR)/usr/share/doc/lightterm/README.md
+	install -m644 README.sv.md $(DEB_DIR)/usr/share/doc/lightterm/README.sv.md
 	gzip -9nc packaging/debian/changelog > $(DEB_DIR)/usr/share/doc/lightterm/changelog.Debian.gz
 	chmod 644 $(DEB_DIR)/usr/share/doc/lightterm/changelog.Debian.gz
 	(cd $(DEB_DIR) && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
@@ -75,8 +174,45 @@ deb: $(BIN)
 	dpkg-deb --build --root-owner-group $(DEB_DIR) $(DEB_FILE)
 	@echo "Byggde $(DEB_FILE)"
 
-run: $(BIN)
-	./$(BIN)
+# Enhetstester för terminalkärna, inställningar och översättning
+test: build/test_term build/test_config
+	./build/test_term
+	./build/test_config
+
+build/test_term: tests/test_term.c src/term.c src/config.c src/i18n.c src/lightterm.h | build
+	$(CC) $(CPPFLAGS) -Isrc $(TEST_CFLAGS) -o $@ tests/test_term.c src/term.c src/config.c src/i18n.c $(LDLIBS)
+
+build/test_config: tests/test_config.c src/config.c src/i18n.c src/lightterm.h | build
+	$(CC) $(CPPFLAGS) -Isrc $(TEST_CFLAGS) -o $@ tests/test_config.c src/config.c src/i18n.c $(LDLIBS)
+
+# Bygge med AddressSanitizer, LeakSanitizer och UBSan
+asan: build/lightterm-asan
+build/lightterm-asan: $(SRC) src/lightterm.h src/ui.h | build
+	$(CC) $(CPPFLAGS) $(WARNINGS) -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -o $@ $(SRC) $(LDLIBS)
+
+# Röktest under Xvfb (hoppar över om Xvfb eller xdotool saknas)
+smoke: $(BIN) build/lightterm-asan
+	BIN=$(abspath $(BIN)) ASAN_BIN=$(abspath build/lightterm-asan) bash tests/smoke.sh
+
+# Fuzzning av terminaltolken med sanitizers
+fuzz: build/fuzz_term
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./build/fuzz_term $(FUZZ_ITERS)
+build/fuzz_term: tests/fuzz_term.c src/term.c src/config.c src/i18n.c src/lightterm.h | build
+	$(CC) $(CPPFLAGS) -Isrc $(WARNINGS) -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -o $@ tests/fuzz_term.c src/term.c src/config.c src/i18n.c $(LDLIBS)
+
+# Säkerhetstester med sanitizers: fientlig utdata, config och flera fuzzfrön
+SECURITY_SEEDS ?= 1 7 42 1337 65535
+security: build/test_security build/fuzz_term
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./build/test_security
+	@for s in $(SECURITY_SEEDS); do \
+		ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./build/fuzz_term $(FUZZ_ITERS) $$s || exit 1; \
+	done
+build/test_security: tests/test_security.c src/term.c src/config.c src/i18n.c src/lightterm.h | build
+	$(CC) $(CPPFLAGS) -Isrc $(WARNINGS) -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -o $@ tests/test_security.c src/term.c src/config.c src/i18n.c $(LDLIBS)
+
+# Prestandamätning under Xvfb
+bench: $(BIN)
+	bash benchmarks/bench.sh $(abspath $(BIN))
 
 clean:
 	rm -rf build

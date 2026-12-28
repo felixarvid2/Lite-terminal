@@ -14,7 +14,7 @@
 static const Theme themes[] = {
     {
         .id = "dark",
-        .label = "Mörk (Catppuccin)",
+        .label = "Catppuccin Mocha",
         .fg = "#cdd6f4",
         .bg = "#1e1e2e",
         .cursor = "#f5e0dc",
@@ -30,17 +30,17 @@ static const Theme themes[] = {
     },
     {
         .id = "light",
-        .label = "Ljus",
-        .fg = "#2e3436",
-        .bg = "#ffffff",
-        .cursor = "#2e3436",
-        .selection_bg = "#3584e4",
-        .selection_fg = "#ffffff",
+        .label = "Catppuccin Latte",
+        .fg = "#4c4f69",
+        .bg = "#eff1f5",
+        .cursor = "#dc8a78",
+        .selection_bg = "#acb0be",
+        .selection_fg = "#4c4f69",
         .palette = {
-            "#2e3436", "#cc0000", "#4e9a06", "#a67600",
-            "#3465a4", "#75507b", "#06989a", "#d3d7cf",
-            "#555753", "#ef2929", "#8ae234", "#c4a000",
-            "#729fcf", "#ad7fa8", "#34e2e2", "#eeeeec",
+            "#5c5f77", "#d20f39", "#40a02b", "#df8e1d",
+            "#1e66f5", "#ea76cb", "#179299", "#acb0be",
+            "#6c6f85", "#d20f39", "#40a02b", "#df8e1d",
+            "#1e66f5", "#ea76cb", "#179299", "#bcc0cc",
         },
         .dark = 0,
     },
@@ -121,6 +121,198 @@ static const Theme themes[] = {
             "#458588", "#b16286", "#689d6a", "#a89984",
             "#928374", "#fb4934", "#b8bb26", "#fabd2f",
             "#83a598", "#d3869b", "#8ec07c", "#ebdbb2",
+        },
+        .dark = 1,
+    },
+    {
+        .id = "tokyo-night",
+        .label = "Tokyo Night",
+        .fg = "#c0caf5",
+        .bg = "#1a1b26",
+        .cursor = "#c0caf5",
+        .selection_bg = "#33467c",
+        .selection_fg = "#c0caf5",
+        .palette = {
+            "#15161e", "#f7768e", "#9ece6a", "#e0af68",
+            "#7aa2f7", "#bb9af7", "#7dcfff", "#a9b1d6",
+            "#414868", "#f7768e", "#9ece6a", "#e0af68",
+            "#7aa2f7", "#bb9af7", "#7dcfff", "#c0caf5",
+        },
+        .dark = 1,
+    },
+    {
+        .id = "one-dark",
+        .label = "One Dark",
+        .fg = "#abb2bf",
+        .bg = "#282c34",
+        .cursor = "#528bff",
+        .selection_bg = "#3e4451",
+        .selection_fg = "#abb2bf",
+        .palette = {
+            "#1e2127", "#e06c75", "#98c379", "#d19a66",
+            "#61afef", "#c678dd", "#56b6c2", "#abb2bf",
+            "#5c6370", "#e06c75", "#98c379", "#d19a66",
+            "#61afef", "#c678dd", "#56b6c2", "#ffffff",
+        },
+        .dark = 1,
+    },
+    {
+        .id = "rose-pine",
+        .label = "Rosé Pine",
+        .fg = "#e0def4",
+        .bg = "#191724",
+        .cursor = "#ebbcba",
+        .selection_bg = "#403d52",
+        .selection_fg = "#e0def4",
+        .palette = {
+            "#26233a", "#eb6f92", "#31748f", "#f6c177",
+            "#9ccfd8", "#c4a7e7", "#ebbcba", "#e0def4",
+            "#6e6a86", "#eb6f92", "#31748f", "#f6c177",
+            "#9ccfd8", "#c4a7e7", "#ebbcba", "#e0def4",
+        },
+        .dark = 1,
+    },
+    {
+        .id = "kanagawa",
+        .label = "Kanagawa",
+        .fg = "#dcd7ba",
+        .bg = "#1f1f28",
+        .cursor = "#c8c093",
+        .selection_bg = "#2d4f67",
+        .selection_fg = "#c8c093",
+        .palette = {
+            "#1f1f28", "#c34043", "#76946a", "#c0a36e",
+            "#7e9cd8", "#957fb8", "#6a9589", "#c8c093",
+            "#727169", "#e82424", "#98bb6c", "#e6c384",
+            "#7fb4ca", "#938aa9", "#7aa89f", "#dcd7ba",
+        },
+        .dark = 1,
+    },
+    {
+        .id = "monokai",
+        .label = "Monokai",
+        .fg = "#f8f8f2",
+        .bg = "#272822",
+        .cursor = "#f8f8f0",
+        .selection_bg = "#49483e",
+        .selection_fg = "#f8f8f2",
+        .palette = {
+            "#272822", "#f92672", "#a6e22e", "#f4bf75",
+            "#66d9ef", "#ae81ff", "#a1efe4", "#f8f8f2",
+            "#75715e", "#f92672", "#a6e22e", "#f4bf75",
+            "#66d9ef", "#ae81ff", "#a1efe4", "#f9f8f5",
+        },
+        .dark = 1,
+    },
+    {
+        .id = "everforest-dark",
+        .label = "Everforest Dark",
+        .fg = "#d3c6aa",
+        .bg = "#2d353b",
+        .cursor = "#e69875",
+        .selection_bg = "#475258",
+        .selection_fg = "#d3c6aa",
+        .palette = {
+            "#343f44", "#e67e80", "#a7c080", "#dbbc7f",
+            "#7fbbb3", "#d699b6", "#83c092", "#d3c6aa",
+            "#7a8478", "#e67e80", "#a7c080", "#dbbc7f",
+            "#7fbbb3", "#d699b6", "#83c092", "#f2efdf",
+        },
+        .dark = 1,
+    },
+    {
+        .id = "ayu-mirage",
+        .label = "Ayu Mirage",
+        .fg = "#cccac2",
+        .bg = "#1f2430",
+        .cursor = "#ffcc66",
+        .selection_bg = "#33415e",
+        .selection_fg = "#cccac2",
+        .palette = {
+            "#1f2430", "#f28779", "#bae67e", "#ffd580",
+            "#73d0ff", "#d4bfff", "#95e6cb", "#c7c7c7",
+            "#323e4f", "#f28779", "#bae67e", "#ffd580",
+            "#73d0ff", "#d4bfff", "#95e6cb", "#ffffff",
+        },
+        .dark = 1,
+    },
+    {
+        .id = "palenight",
+        .label = "Palenight",
+        .fg = "#eeffff",
+        .bg = "#292d3e",
+        .cursor = "#ffcc00",
+        .selection_bg = "#444267",
+        .selection_fg = "#eeffff",
+        .palette = {
+            "#292d3e", "#f07178", "#c3e88d", "#ffcb6b",
+            "#82aaff", "#c792ea", "#89ddff", "#eeffff",
+            "#676e95", "#ff5370", "#c3e88d", "#ffcb6b",
+            "#82aaff", "#c792ea", "#89ddff", "#ffffff",
+        },
+        .dark = 1,
+    },
+    {
+        .id = "cobalt2",
+        .label = "Cobalt2",
+        .fg = "#ffffff",
+        .bg = "#193549",
+        .cursor = "#ffc600",
+        .selection_bg = "#0050a4",
+        .selection_fg = "#ffffff",
+        .palette = {
+            "#000000", "#ff0000", "#38de21", "#ffe50a",
+            "#1460d2", "#ff005d", "#00bbbb", "#bbbbbb",
+            "#555555", "#f40e17", "#3bd01d", "#edc809",
+            "#5555ff", "#ff55ff", "#6ae3fa", "#ffffff",
+        },
+        .dark = 1,
+    },
+    {
+        .id = "zenburn",
+        .label = "Zenburn",
+        .fg = "#dcdccc",
+        .bg = "#3f3f3f",
+        .cursor = "#dcdccc",
+        .selection_bg = "#545454",
+        .selection_fg = "#dcdccc",
+        .palette = {
+            "#4d4d4d", "#705050", "#60b48a", "#f0dfaf",
+            "#506070", "#dc8cc3", "#8cd0d3", "#dcdccc",
+            "#709080", "#dca3a3", "#c3bf9f", "#e0cf9f",
+            "#94bff3", "#ec93d3", "#93e0e3", "#ffffff",
+        },
+        .dark = 1,
+    },
+    {
+        .id = "nightfox",
+        .label = "Nightfox",
+        .fg = "#cdcecf",
+        .bg = "#192330",
+        .cursor = "#cdcecf",
+        .selection_bg = "#2b3b51",
+        .selection_fg = "#cdcecf",
+        .palette = {
+            "#393b44", "#c94f6d", "#81f499", "#dbc074",
+            "#719cd6", "#9d79d6", "#63cdcf", "#d6d6d7",
+            "#575860", "#d16983", "#8ebaa4", "#e0c989",
+            "#86aeff", "#ae86c9", "#7ad5d6", "#e4e4e5",
+        },
+        .dark = 1,
+    },
+    {
+        .id = "github-dark",
+        .label = "GitHub Dark",
+        .fg = "#e6edf3",
+        .bg = "#0d1117",
+        .cursor = "#58a6ff",
+        .selection_bg = "#264f78",
+        .selection_fg = "#ffffff",
+        .palette = {
+            "#484f58", "#ff7b72", "#3fb950", "#d29922",
+            "#58a6ff", "#bc8cff", "#39c5cf", "#b1bac4",
+            "#6e7681", "#ffa198", "#56d364", "#e3b341",
+            "#79c0ff", "#d2a8ff", "#56d4dd", "#ffffff",
         },
         .dark = 1,
     },
@@ -240,6 +432,9 @@ config_set_defaults(Config *cfg)
     cfg->shell[0] = '\0';
     cfg->window_width = 980;
     cfg->window_height = 620;
+    cfg->allow_osc52 = 0;
+    cfg->restore_session = 1;
+    copy_string(cfg->language, sizeof(cfg->language), "auto");
 }
 
 static void
@@ -260,6 +455,10 @@ config_sanitize(Config *cfg)
     }
 
     trim(cfg->shell);
+    if (strcmp(cfg->language, "auto") != 0 && strcmp(cfg->language, "en") != 0 &&
+        strcmp(cfg->language, "sv") != 0) {
+        copy_string(cfg->language, sizeof(cfg->language), "auto");
+    }
     cfg->window_width = clamp_int(cfg->window_width, 420, 10000);
     cfg->window_height = clamp_int(cfg->window_height, 280, 10000);
 }
@@ -363,6 +562,12 @@ config_load(Config *cfg)
                 parse_bool(val, &cfg->scroll_on_keystroke);
             else if (strcmp(key, "shell") == 0)
                 copy_string(cfg->shell, sizeof(cfg->shell), val);
+            else if (strcmp(key, "allow_osc52") == 0)
+                parse_bool(val, &cfg->allow_osc52);
+            else if (strcmp(key, "restore_session") == 0)
+                parse_bool(val, &cfg->restore_session);
+            else if (strcmp(key, "language") == 0)
+                copy_string(cfg->language, sizeof(cfg->language), val);
         } else if (strcmp(group, "window") == 0) {
             if (strcmp(key, "width") == 0 && sscanf(val, "%d", &iv) == 1)
                 cfg->window_width = iv;
@@ -388,14 +593,12 @@ config_save(const Config *cfg)
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     FILE *fp = fopen(tmp, "w");
     if (fp == NULL) {
-        fprintf(stderr, "%s: Kunde inte spara inställningarna i %s: %s\n",
-                LIGHTTERM_NAME, path, strerror(errno));
+        fprintf(stderr, "%s: %s %s: %s\n", LIGHTTERM_NAME,
+                tr("Kunde inte spara inställningarna i"), path, strerror(errno));
         return 0;
     }
     fprintf(fp,
-            "# LightTerm – inställningar\n"
-            "# Filen skrivs av programmet. Du kan även redigera den för hand.\n"
-            "# Minnesvänligt: håll scrollback måttligt, till exempel 5000 rader.\n"
+            "%s\n%s\n%s\n"
             "\n"
             "[appearance]\n"
             "theme=%s\n"
@@ -413,10 +616,16 @@ config_save(const Config *cfg)
             "scroll_on_output=%s\n"
             "scroll_on_keystroke=%s\n"
             "shell=%s\n"
+            "allow_osc52=%s\n"
+            "restore_session=%s\n"
+            "language=%s\n"
             "\n"
             "[window]\n"
             "width=%d\n"
             "height=%d\n",
+            tr("# LightTerm – inställningar"),
+            tr("# Filen skrivs av programmet. Du kan även redigera den för hand."),
+            tr("# Minnesvänligt: håll scrollback måttligt, till exempel 5000 rader."),
             clean.theme, clean.font_family, clean.font_size, clean.cursor_shape,
             clean.cursor_blink ? "true" : "false",
             clean.bold_is_bright ? "true" : "false",
@@ -427,10 +636,13 @@ config_save(const Config *cfg)
             clean.scroll_on_output ? "true" : "false",
             clean.scroll_on_keystroke ? "true" : "false",
             clean.shell,
+            clean.allow_osc52 ? "true" : "false",
+            clean.restore_session ? "true" : "false",
+            clean.language,
             clean.window_width, clean.window_height);
     if (fclose(fp) != 0 || rename(tmp, path) != 0) {
-        fprintf(stderr, "%s: Kunde inte spara inställningarna i %s: %s\n",
-                LIGHTTERM_NAME, path, strerror(errno));
+        fprintf(stderr, "%s: %s %s: %s\n", LIGHTTERM_NAME,
+                tr("Kunde inte spara inställningarna i"), path, strerror(errno));
         remove(tmp);
         return 0;
     }
