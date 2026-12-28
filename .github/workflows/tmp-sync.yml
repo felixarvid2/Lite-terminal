@@ -1,0 +1,31 @@
+name: Temporary sync
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  sync:
+    if: contains(github.event.head_commit.message, 'Add temporary sync workflow')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build feature branch from archive
+        env:
+          ARCHIVE_URL: https://envs.sh/ulPPQdMa.txz
+          ARCHIVE_SHA256: b7093502bd2f6ac33fe5e9750e803aa5dc9e99cfc09264ecf5b99319a1e85338
+          BRANCH: freebuff/bc772be204a8cfe957489513
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-delay 3 "$ARCHIVE_URL" -o /tmp/lt.txz
+          echo "$ARCHIVE_SHA256  /tmp/lt.txz" | sha256sum -c -
+          git config user.name "Freebuff"
+          git config user.email "cloud@freebuff.local"
+          git checkout -b "$BRANCH"
+          rm -f .github/workflows/tmp-sync.yml
+          tar -xJf /tmp/lt.txz -C .
+          git add -A
+          git commit -m "Lägg till Wayland-version, teman och säkerhetstester"
+          git push origin "HEAD:refs/heads/$BRANCH"
