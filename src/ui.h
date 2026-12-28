@@ -80,7 +80,7 @@ typedef struct {
     int sep;
 } MenuItem;
 
-enum { OV_NONE = 0, OV_PREFS, OV_SHORTCUTS, OV_ABOUT };
+enum { OV_NONE = 0, OV_PREFS, OV_SHORTCUTS, OV_ABOUT, OV_PASTE_CONFIRM };
 enum { DRAG_NONE = 0, DRAG_SELECT, DRAG_DIVIDER, DRAG_SCROLL };
 
 typedef struct {
@@ -138,10 +138,19 @@ struct Win {
     /* Dialoger */
     int overlay;
     Config draft;
-    int prefs_dd;       /* -1 stängd, 0 tema, 1 teckensnitt, 2 markörform */
+    int prefs_dd;       /* -1 stängd, 0 tema, 1 teckensnitt, 2 markörform, 3 språk */
     int prefs_focus;    /* 0 inget, 1 skal-fältet */
     char shell_edit[512];
     int shell_len;
+
+    /* Bekräftelse av inklistring med flera rader */
+    char *paste_buf;
+    int paste_len, paste_lines;
+
+    /* Reservteckensnitt för tecken som basteckensnittet saknar */
+    XftFont *fb[32];
+    uint32_t fb_cp[32];
+    int nfb, fb_next;
 
     /* Drag och klick */
     int drag;
@@ -162,12 +171,18 @@ typedef struct {
     int font_x, font_y, font_w, font_h;
     int size_minus_x, size_plus_x, size_y, size_val_x, size_val_w, size_btn;
     int cur_x, cur_y, cur_w, cur_h;
-    int sw_x, sw_y[7], sw_w, sw_h;
+    int lang_x, lang_y, lang_w, lang_h;
+    int sw_x, sw_y[8], sw_w, sw_h;
     int sb_minus_x, sb_plus_x, sb_val_x, sb_val_w, sb_y, sb_btn;
     int shell_x, shell_y, shell_w, shell_h;
     int ok_x, ok_y, ok_w, ok_h;
     int cancel_x, cancel_y, cancel_w, cancel_h;
 } PrefsLayout;
+
+typedef struct {
+    int px, py, pw, ph;
+    int cancel_x, cancel_y, ok_x, ok_y, bw, bh;
+} PasteLayout;
 
 typedef struct {
     int ex, ey, ew, eh;
@@ -206,11 +221,16 @@ void terminal_close(Terminal *t);
 void term_get_cwd(Terminal *t, char *buf, size_t sz);
 void win_scroll_geom(Pane *p, Term *T, int *th, int *maxpos, int *ty);
 int is_directory(const char *path);
+void win_paste_text(Win *w, const char *txt, size_t len);
+void win_paste_confirm(Win *w, int accept);
+XftFont *font_fallback(Win *w, uint32_t cp, int bold, int italic, int size);
 
 /* ritning */
 void win_render_prefs(Win *w, const Pal *P);
 void win_render_shortcuts(Win *w, const Pal *P);
 void win_render_about(Win *w, const Pal *P);
+void win_render_paste(Win *w, const Pal *P);
+void paste_layout(Win *w, PasteLayout *L);
 void win_render_menu(Win *w, const Pal *P);
 void win_render_dropdown(Win *w, const Pal *P);
 void prefs_layout(Win *w, PrefsLayout *L);
@@ -231,6 +251,9 @@ const char *font_family_at(int idx);
 int font_family_count(void);
 int cursor_shape_index(const char *shape);
 const char *cursor_shape_label(int idx);
+int language_index(const char *id);
+const char *language_id(int idx);
+const char *language_label(int idx);
 void draw_button(Win *w, const Pal *P, int x, int y, int ww, int hh, const char *label, int primary);
 void draw_combo(Win *w, const Pal *P, int x, int y, int ww, int hh, const char *text);
 XftColor *xcolor(App *app, uint32_t rgb);

@@ -6,6 +6,7 @@
 
 #include <X11/Xatom.h>
 #include <errno.h>
+#include <fontconfig/fontconfig.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,9 @@
 
 static XftFont *font_italic(App *app, LFont *f);
 static XftFont *font_bold(App *app, LFont *f);
+static void font_fallbacks_free(Win *w);
+
+#define TR(s) tr(s)
 
 /* ------------------------------------------------------------------------- */
 /* Små hjälpare                                                              */
@@ -155,7 +159,7 @@ font_load(App *app, LFont *f, const char *family, int size)
         f->reg = XftFontOpenName(app->dpy, app->screen, pat);
     }
     if (f->reg == NULL) {
-        fprintf(stderr, "%s: Kunde inte öppna något teckensnitt.\n", LIGHTTERM_NAME);
+        fprintf(stderr, "%s: %s\n", LIGHTTERM_NAME, TR("Kunde inte öppna något teckensnitt."));
         exit(1);
     }
     /* Fet och kursiv laddas först när de behövs, så att en vanlig terminal
@@ -199,6 +203,83 @@ font_italic(App *app, LFont *f)
     return f->ital;
 }
 
+/* Hittar ett reservteckensnitt (t.ex. emoji eller symboler) för en kodpunkt. */
+XftFont *
+font_fallback(Win *w, uint32_t cp, int bold, int italic, int size)
+{
+    App *app = w->app;
+    if (cp < 0x80 || app->dpy == NULL)
+        return NULL;
+    uint32_t key = cp ^ (bold ? 0x80000000u : 0) ^ (italic ? 0x40000000u : 0);
+    for (int i = 0; i < w->nfb; i++) {
+        if (w->fb_cp[i] == key)
+            return w->fb[i];
+    }
+    FcPattern *pat = FcPatternCreate();
+    if (pat == NULL)
+        return NULL;
+    FcCharSet *cs = FcCharSetCreate();
+    if (cs == NULL) {
+        FcPatternDestroy(pat);
+        return NULL;
+    }
+    FcCharSetAddChar(cs, cp);
+    FcPatternAddCharSet(pat, FC_CHARSET, cs);
+    FcPatternAddInteger(pat, FC_WEIGHT, bold ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR);
+    FcPatternAddInteger(pat, FC_SLANT, italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
+    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+    FcConfigSubstitute(NULL, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult res;
+    FcPattern *m = FcFontMatch(NULL, pat, &res);
+    XftFont *out = NULL;
+    if (m != NULL) {
+        FcCharSet *got = NULL;
+        FcChar8 *fam = NULL;
+        if (FcPatternGetCharSet(m, FC_CHARSET, 0, &got) == FcResultMatch && got != NULL &&
+            FcCharSetHasChar(got, cp) &&
+            FcPatternGetString(m, FC_FAMILY, 0, &fam) == FcResultMatch && fam != NULL) {
+            char name[320];
+            snprintf(name, sizeof(name), "%s:size=%d:weight=%s:slant=%s", (const char *)fam, size,
+                     bold ? "bold" : "regular", italic ? "italic" : "roman");
+            out = XftFontOpenName(app->dpy, app->screen, name);
+            if (out != NULL && !XftCharExists(app->dpy, out, cp)) {
+                XftFontClose(app->dpy, out);
+                out = NULL;
+            }
+        }
+        FcPatternDestroy(m);
+    }
+    FcCharSetDestroy(cs);
+    FcPatternDestroy(pat);
+    if (out != NULL) {
+        int slot;
+        if (w->nfb < 32) {
+            slot = w->nfb++;
+        } else {
+            slot = w->fb_next++ % 32;
+            if (w->fb[slot] != NULL)
+                XftFontClose(app->dpy, w->fb[slot]);
+        }
+        w->fb[slot] = out;
+        w->fb_cp[slot] = key;
+    }
+    return out;
+}
+
+static void
+font_fallbacks_free(Win *w)
+{
+    for (int i = 0; i < w->nfb; i++) {
+        if (w->fb[i] != NULL)
+            XftFontClose(w->app->dpy, w->fb[i]);
+        w->fb[i] = NULL;
+        w->fb_cp[i] = 0;
+    }
+    w->nfb = 0;
+    w->fb_next = 0;
+}
+
 static void
 font_free(App *app, LFont *f)
 {
@@ -217,6 +298,7 @@ win_load_fonts(Win *w, int terminal_only)
     App *app = w->app;
     Config *cfg = &app->config;
     const char *fam = cfg->font_family[0] != '\0' ? cfg->font_family : "DejaVu Sans Mono";
+    font_fallbacks_free(w);
     if (!terminal_only) {
         font_free(app, &w->font);
         font_free(app, &w->uifont);
@@ -303,7 +385,7 @@ const char *
 theme_label_at(int idx)
 {
     const Theme *t = theme_at(idx);
-    return t != NULL ? t->label : "";
+    return t != NULL ? TR(t->label) : "";
 }
 
 static const char *const cursor_ids[3] = {"block", "ibeam", "underline"};
@@ -323,8 +405,39 @@ const char *
 cursor_shape_label(int idx)
 {
     if (idx < 0 || idx >= 3)
-        return cursor_labels[0];
-    return cursor_labels[idx];
+        idx = 0;
+    return TR(cursor_labels[idx]);
+}
+
+static const char *const language_ids[3] = {"auto", "en", "sv"};
+static const char *const language_labels[3] = {"Automatisk", "English", "Svenska"};
+
+int
+language_index(const char *id)
+{
+    if (id != NULL) {
+        if (strcmp(id, "sv") == 0)
+            return 2;
+        if (strcmp(id, "en") == 0)
+            return 1;
+    }
+    return 0;
+}
+
+const char *
+language_id(int idx)
+{
+    if (idx < 0 || idx >= 3)
+        return "auto";
+    return language_ids[idx];
+}
+
+const char *
+language_label(int idx)
+{
+    if (idx < 0 || idx >= 3)
+        idx = 0;
+    return TR(language_labels[idx]);
 }
 
 int
@@ -338,21 +451,26 @@ dropdown_geom(Win *w, const char **items, int *n, int *x, int *y, int *wide)
     if (w->prefs_dd == 0) {
         cx = L.theme_x; cy = L.theme_y; cw = L.theme_w; ch = L.theme_h;
         *n = theme_count();
-        for (int i = 0; i < *n && i < 16; i++)
+        for (int i = 0; i < *n && i < 32; i++)
             items[i] = theme_label_at(i);
     } else if (w->prefs_dd == 1) {
         cx = L.font_x; cy = L.font_y; cw = L.font_w; ch = L.font_h;
         *n = font_family_count();
         for (int i = 0; i < *n && i < 16; i++)
             items[i] = font_family_at(i);
-    } else {
+    } else if (w->prefs_dd == 2) {
         cx = L.cur_x; cy = L.cur_y; cw = L.cur_w; ch = L.cur_h;
         *n = 3;
         for (int i = 0; i < 3; i++)
             items[i] = cursor_shape_label(i);
+    } else {
+        cx = L.lang_x; cy = L.lang_y; cw = L.lang_w; ch = L.lang_h;
+        *n = 3;
+        for (int i = 0; i < 3; i++)
+            items[i] = language_label(i);
     }
-    if (*n > 16)
-        *n = 16;
+    if (*n > 32)
+        *n = 32;
     int h = *n * 22;
     int y0 = cy + ch;
     if (y0 + h > w->height)
@@ -532,6 +650,8 @@ win_layout(Win *w)
         h = 1;
     for (Tab *tb = w->tabs; tb != NULL; tb = tb->next)
         layout_pane(w, tb->root, 0, top, w->width, h);
+    if (w->app != NULL && !w->app->session_loading)
+        w->app->session_dirty = 1;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -740,7 +860,7 @@ tab_title_of(Tab *tab, char *out, size_t outsz)
     extra[0] = '\0';
     if (tm != NULL && tm->progress_state != 0) {
         if (tm->progress_state == 2)
-            snprintf(extra, sizeof(extra), " fel");
+            snprintf(extra, sizeof(extra), "%s", TR(" fel"));
         else
             snprintf(extra, sizeof(extra), " %d%%", tm->progress);
     }
@@ -779,7 +899,7 @@ win_update_title(Win *w)
         snprintf(buf, sizeof(buf), "%s — %s", title, LIGHTTERM_NAME);
     if (w->sync_input) {
         size_t bl = strlen(buf);
-        snprintf(buf + bl, sizeof(buf) - bl, " [synk]");
+        snprintf(buf + bl, sizeof(buf) - bl, "%s", TR(" [synk]"));
     }
     XStoreName(w->app->dpy, w->xwin, buf);
     XChangeProperty(w->app->dpy, w->xwin, w->app->net_wm_name, w->app->utf8_string, 8,
@@ -807,6 +927,8 @@ win_make_active(Win *w, Terminal *t)
         }
     }
     win_update_title(w);
+    if (w->app != NULL && !w->app->session_loading)
+        w->app->session_dirty = 1;
     w->dirty = 1;
 }
 
@@ -880,8 +1002,11 @@ win_close(Win *w)
         XDestroyIC(w->ic);
     if (w->draw != NULL)
         XftDrawDestroy(w->draw);
+    font_fallbacks_free(w);
     font_free(app, &w->font);
     font_free(app, &w->uifont);
+    free(w->paste_buf);
+    w->paste_buf = NULL;
     if (w->gc != 0)
         XFreeGC(app->dpy, w->gc);
     if (w->back != 0)
@@ -889,8 +1014,13 @@ win_close(Win *w)
     XDestroyWindow(app->dpy, w->xwin);
     XSync(app->dpy, False);
     free(w);
-    if (app->windows == NULL)
+    if (app->windows == NULL) {
         app->running = 0;
+        if (!app->session_loading)
+            session_clear();
+    } else if (!app->session_loading) {
+        app->session_dirty = 1;
+    }
 }
 
 void
@@ -1265,8 +1395,8 @@ win_resize_back(Win *w, int nw, int nh)
     w->height = nh;
 }
 
-Win *
-ui_window_new(App *app, const char *cwd, char **cmd)
+static Win *
+window_new_internal(App *app, const char *cwd, char **cmd, int skip_tab, int ww, int wh)
 {
     Win *w = calloc(1, sizeof(*w));
     if (w == NULL)
@@ -1281,8 +1411,8 @@ ui_window_new(App *app, const char *cwd, char **cmd)
     int count = 0;
     for (Win *o = app->windows; o != NULL; o = o->next)
         count++;
-    w->width = app->config.window_width;
-    w->height = app->config.window_height;
+    w->width = ww > 0 ? ww : app->config.window_width;
+    w->height = wh > 0 ? wh : app->config.window_height;
     w->x = 60 + 28 * (count % 8);
     w->y = 50 + 28 * (count % 8);
 
@@ -1330,10 +1460,264 @@ ui_window_new(App *app, const char *cwd, char **cmd)
 
     const char *home = getenv("HOME");
     const char *start = (cwd != NULL && is_directory(cwd)) ? cwd : (home != NULL ? home : "/");
-    win_add_tab(w, start, cmd);
+    if (!skip_tab)
+        win_add_tab(w, start, cmd);
     win_update_title(w);
     w->dirty = 1;
     return w;
+}
+
+Win *
+ui_window_new(App *app, const char *cwd, char **cmd)
+{
+    return window_new_internal(app, cwd, cmd, 0, 0, 0);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Session: spara och återställ fönster, flikar och paneler                  */
+/* ------------------------------------------------------------------------- */
+
+static void
+session_path(char *buf, size_t sz)
+{
+    const char *base = getenv("XDG_CONFIG_HOME");
+    char fallback[512];
+    if (base == NULL || base[0] == '\0') {
+        const char *home = getenv("HOME");
+        snprintf(fallback, sizeof(fallback), "%s/.config", home != NULL ? home : ".");
+        base = fallback;
+    }
+    snprintf(buf, sz, "%s/lightterm/session", base);
+}
+
+void
+session_clear(void)
+{
+    char path[700];
+    session_path(path, sizeof(path));
+    unlink(path);
+}
+
+static void
+session_write_pane(FILE *fp, Pane *p)
+{
+    if (p == NULL)
+        return;
+    if (p->split) {
+        fprintf(fp, "S %d %.4f\n", p->dir, p->ratio);
+        session_write_pane(fp, p->a);
+        session_write_pane(fp, p->b);
+    } else if (p->term != NULL) {
+        char cwd[PATH_MAX];
+        term_get_cwd(p->term, cwd, sizeof(cwd));
+        for (char *q = cwd; *q != '\0'; q++) {
+            if (*q == '\n' || *q == '\r')
+                *q = ' ';
+        }
+        fprintf(fp, "L %s\n", cwd);
+    }
+}
+
+void
+session_save(App *app)
+{
+    if (app == NULL || app->session_loading)
+        return;
+    app->session_dirty = 0;
+    char path[700], tmp[720];
+    session_path(path, sizeof(path));
+    if (app->windows == NULL) {
+        unlink(path);
+        return;
+    }
+    {
+        const char *base = getenv("XDG_CONFIG_HOME");
+        char fb[512];
+        if (base == NULL || base[0] == '\0') {
+            const char *home = getenv("HOME");
+            snprintf(fb, sizeof(fb), "%s/.config", home != NULL ? home : ".");
+            base = fb;
+        }
+        char dir[640];
+        snprintf(dir, sizeof(dir), "%s/lightterm", base);
+        mkdir(base, 0700);
+        mkdir(dir, 0700);
+    }
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *fp = fopen(tmp, "w");
+    if (fp == NULL)
+        return;
+    fprintf(fp, "lightterm-session 1\n");
+    for (Win *w = app->windows; w != NULL; w = w->next) {
+        if (w->hidden || w->tabs == NULL)
+            continue;
+        int active = 0, idx = 0;
+        for (Tab *t = w->tabs; t != NULL; t = t->next, idx++) {
+            if (t == w->active_tab)
+                active = idx;
+        }
+        fprintf(fp, "W %d %d %d\n", w->width, w->height, active);
+        for (Tab *t = w->tabs; t != NULL; t = t->next) {
+            Pane *ps[64];
+            int pn = 0, aleaf = 0;
+            collect_panes(t->root, ps, &pn, 64);
+            for (int i = 0; i < pn; i++) {
+                if (ps[i]->term == t->active)
+                    aleaf = i;
+            }
+            fprintf(fp, "T %d\n", aleaf);
+            session_write_pane(fp, t->root);
+        }
+        fprintf(fp, "E\n");
+    }
+    if (fclose(fp) != 0 || rename(tmp, path) != 0) {
+        remove(tmp);
+        return;
+    }
+}
+
+static Pane *
+session_read_pane(FILE *fp, Win *w, Tab *tab, Terminal **leaves, int *n, int depth)
+{
+    if (depth >= 64)
+        return NULL;
+    char line[PATH_MAX + 64];
+    if (fgets(line, sizeof(line), fp) == NULL)
+        return NULL;
+    size_t l = strlen(line);
+    while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
+        line[--l] = '\0';
+    if (line[0] == 'L' && line[1] == ' ') {
+        if (*n >= 64)
+            return NULL;
+        Pane *p = calloc(1, sizeof(*p));
+        if (p == NULL)
+            abort();
+        p->ratio = 0.5;
+        char dir[PATH_MAX];
+        if (is_directory(line + 2)) {
+            snprintf(dir, sizeof(dir), "%.*s", (int)sizeof(dir) - 1, line + 2);
+        } else {
+            const char *h = getenv("HOME");
+            snprintf(dir, sizeof(dir), "%s", h != NULL ? h : "/");
+        }
+        p->term = term_ui_new(w, tab, p, dir, NULL);
+        leaves[(*n)++] = p->term;
+        return p;
+    }
+    if (line[0] == 'S' && line[1] == ' ') {
+        int dir = 0;
+        double ratio = 0.5;
+        if (sscanf(line + 2, "%d %lf", &dir, &ratio) != 2 || (dir != 0 && dir != 1))
+            return NULL;
+        if (!(ratio >= 0.05))
+            ratio = 0.05;
+        if (ratio > 0.95)
+            ratio = 0.95;
+        Pane *sp = calloc(1, sizeof(*sp));
+        if (sp == NULL)
+            abort();
+        sp->split = 1;
+        sp->dir = dir;
+        sp->ratio = ratio;
+        sp->a = session_read_pane(fp, w, tab, leaves, n, depth + 1);
+        if (sp->a == NULL) {
+            free(sp);
+            return NULL;
+        }
+        sp->b = session_read_pane(fp, w, tab, leaves, n, depth + 1);
+        if (sp->b == NULL) {
+            sp->split = 0;
+            pane_destroy(sp->a);
+            free(sp);
+            return NULL;
+        }
+        sp->a->parent = sp;
+        sp->b->parent = sp;
+        return sp;
+    }
+    return NULL;
+}
+
+int
+session_restore(App *app)
+{
+    char path[700];
+    session_path(path, sizeof(path));
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL)
+        return 0;
+    char line[PATH_MAX + 64];
+    if (fgets(line, sizeof(line), fp) == NULL || strncmp(line, "lightterm-session 1", 19) != 0) {
+        fclose(fp);
+        return 0;
+    }
+    app->session_loading = 1;
+    int wins = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (line[0] != 'W' || line[1] != ' ')
+            continue;
+        int ww = 0, wh = 0, active = 0;
+        if (sscanf(line + 2, "%d %d %d", &ww, &wh, &active) != 3)
+            break;
+        if (ww < 420 || ww > 10000 || wh < 280 || wh > 10000) {
+            ww = app->config.window_width;
+            wh = app->config.window_height;
+        }
+        Win *w = window_new_internal(app, NULL, NULL, 1, ww, wh);
+        int tab_idx = 0, have_tabs = 0;
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            if (line[0] == 'E')
+                break;
+            if (line[0] != 'T' || line[1] != ' ')
+                continue;
+            int aleaf = 0;
+            sscanf(line + 2, "%d", &aleaf);
+            Tab *tab = calloc(1, sizeof(*tab));
+            if (tab == NULL)
+                abort();
+            tab->win = w;
+            Terminal *leaves[64];
+            int nleaves = 0;
+            Pane *root = session_read_pane(fp, w, tab, leaves, &nleaves, 0);
+            if (root == NULL || nleaves == 0) {
+                if (root != NULL)
+                    pane_destroy(root);
+                free(tab);
+                continue;
+            }
+            tab->root = root;
+            if (aleaf < 0 || aleaf >= nleaves)
+                aleaf = 0;
+            tab->active = leaves[aleaf];
+            tab->prev = w->last_tab;
+            tab->next = NULL;
+            if (w->last_tab != NULL)
+                w->last_tab->next = tab;
+            else
+                w->tabs = tab;
+            w->last_tab = tab;
+            if (tab_idx == active)
+                w->active_tab = tab;
+            tab_idx++;
+            have_tabs++;
+        }
+        if (!have_tabs) {
+            win_add_tab(w, NULL, NULL);
+        } else {
+            if (w->active_tab == NULL)
+                w->active_tab = w->tabs;
+            win_layout(w);
+            win_make_active(w, w->active_tab->active);
+        }
+        wins++;
+    }
+    fclose(fp);
+    app->session_loading = 0;
+    app->session_dirty = 0;
+    if (wins == 0)
+        session_clear();
+    return wins;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1466,7 +1850,7 @@ search_layout(Win *w, SearchLayout *r)
 void
 prefs_layout(Win *w, PrefsLayout *L)
 {
-    int pw = 600, ph = 470;
+    int pw = 600, ph = 500;
     int px = (w->width - pw) / 2;
     if (px < 0)
         px = 0;
@@ -1487,20 +1871,21 @@ prefs_layout(Win *w, PrefsLayout *L)
     L->size_val_w = 36;
     L->size_plus_x = cx + 288;
     L->cur_x = cx; L->cur_y = py + 122; L->cur_w = 190; L->cur_h = 24;
+    L->lang_x = cx; L->lang_y = py + 152; L->lang_w = 190; L->lang_h = 24;
     L->sw_x = cx;
     L->sw_w = 34;
     L->sw_h = 16;
     for (int i = 0; i < 2; i++)
-        L->sw_y[i] = py + 154 + i * 21;
-    for (int i = 2; i < 7; i++)
-        L->sw_y[i] = py + 247 + (i - 2) * 21;
+        L->sw_y[i] = py + 184 + i * 21;
+    for (int i = 2; i < 8; i++)
+        L->sw_y[i] = py + 277 + (i - 2) * 21;
     L->sb_btn = 24;
-    L->sb_y = py + 217;
+    L->sb_y = py + 247;
     L->sb_minus_x = cx;
     L->sb_val_x = cx + 28;
     L->sb_val_w = 56;
     L->sb_plus_x = cx + 88;
-    L->shell_x = cx; L->shell_y = py + 372; L->shell_w = 310; L->shell_h = 24;
+    L->shell_x = cx; L->shell_y = py + 422; L->shell_w = 310; L->shell_h = 24;
     L->ok_w = 80; L->ok_h = 26;
     L->ok_x = px + pw - 20 - 80;
     L->ok_y = py + ph - 42;
@@ -1615,7 +2000,7 @@ render_search(Win *w, const Pal *P)
     fill_rect(w, r.ex, r.ey + r.eh - 1, r.ew, 1, w->search_focus ? P->accent : P->border);
     int base = r.ey + (r.eh - w->uifont.ch) / 2 + w->uifont.asc;
     if (w->search_len == 0) {
-        draw_text(w, &w->uifont, 0, 0, P->dim, r.ex + 8, base, "Sök i terminalen", -1);
+        draw_text(w, &w->uifont, 0, 0, P->dim, r.ex + 8, base, TR("Sök i terminalen"), -1);
     } else {
         XRectangle clip;
         clip.x = (short)r.ex;
@@ -1786,11 +2171,30 @@ render_term(Win *w, Terminal *t, const Pal *P)
             if (rw > 0 && s.bg != defbg)
                 fill_rect(w, rx, py, rw, ch, s.bg);
 
+            XftFont *basef = s.bold ? font_bold(w->app, &w->font) :
+                             s.italic ? font_italic(w->app, &w->font) : w->font.reg;
             if (wide) {
                 if (c->ch != 0 && c->ch != ' ') {
                     char tmp[4];
                     int n = lt_utf8_encode(c->ch, tmp);
-                    draw_text(w, &w->font, s.bold, s.italic, s.fg, rx, base, tmp, n);
+                    if (XftCharExists(w->app->dpy, basef, c->ch)) {
+                        draw_text(w, &w->font, s.bold, s.italic, s.fg, rx, base, tmp, n);
+                    } else {
+                        XftFont *fb = font_fallback(w, c->ch, s.bold, s.italic,
+                                                    (int)(w->zoom + 0.5));
+                        if (fb != NULL) {
+                            XGlyphInfo gi;
+                            XftTextExtentsUtf8(w->app->dpy, fb, (const FcChar8 *)tmp, (unsigned)n,
+                                               &gi);
+                            int fx = rx + (rw - gi.xOff) / 2;
+                            if (fx < rx)
+                                fx = rx;
+                            XftDrawStringUtf8(w->draw, xcolor(w->app, s.fg), fb, fx, base,
+                                              (const FcChar8 *)tmp, n);
+                        } else {
+                            draw_text(w, &w->font, s.bold, s.italic, s.fg, rx, base, tmp, n);
+                        }
+                    }
                 }
             } else {
                 int blen = 0;
@@ -1801,10 +2205,37 @@ render_term(Win *w, Terminal *t, const Pal *P)
                     if (q->flags & F_CONT)
                         continue;
                     uint32_t cp = q->ch != 0 ? q->ch : ' ';
-                    if (cp != ' ')
-                        ink = 1;
                     char tmp[4];
                     int n = lt_utf8_encode(cp, tmp);
+                    if (cp != ' ' && !XftCharExists(w->app->dpy, basef, cp)) {
+                        if (ink) {
+                            run[blen] = '\0';
+                            draw_text(w, &w->font, s.bold, s.italic, s.fg,
+                                      p->gx + run_start * cw, base, run, blen);
+                        }
+                        ink = 0;
+                        blen = 0;
+                        run_start = k + 1;
+                        XftFont *fb = font_fallback(w, cp, s.bold, s.italic,
+                                                    (int)(w->zoom + 0.5));
+                        if (fb != NULL) {
+                            XGlyphInfo gi;
+                            XftTextExtentsUtf8(w->app->dpy, fb, (const FcChar8 *)tmp, (unsigned)n,
+                                               &gi);
+                            int cellx = p->gx + k * cw;
+                            int fx = cellx + (cw - gi.xOff) / 2;
+                            if (fx < cellx)
+                                fx = cellx;
+                            XftDrawStringUtf8(w->draw, xcolor(w->app, s.fg), fb, fx, base,
+                                              (const FcChar8 *)tmp, n);
+                        } else {
+                            XftDrawStringUtf8(w->draw, xcolor(w->app, s.fg), basef,
+                                              p->gx + k * cw, base, (const FcChar8 *)tmp, n);
+                        }
+                        continue;
+                    }
+                    if (cp != ' ')
+                        ink = 1;
                     if (blen + n > (int)sizeof(run) - 8) {
                         run[blen] = '\0';
                         if (ink) {
@@ -1837,7 +2268,9 @@ render_term(Win *w, Terminal *t, const Pal *P)
         T->cy >= 0 && T->cy < T->rows) {
         int px = p->gx + T->cx * cw;
         int py = p->gy + T->cy * ch;
-        const char *shape = w->app->config.cursor_shape;
+        const char *shape = T->cursor_style == 1 ? "block" :
+                            T->cursor_style == 2 ? "underline" :
+                            T->cursor_style == 3 ? "ibeam" : w->app->config.cursor_shape;
         if (strcmp(shape, "ibeam") == 0) {
             fill_rect(w, px + 1, py, 2, ch, P->cursor);
         } else if (strcmp(shape, "underline") == 0) {
@@ -1964,7 +2397,7 @@ win_render_menu(Win *w, const Pal *P)
 void
 win_render_dropdown(Win *w, const Pal *P)
 {
-    const char *items[16];
+    const char *items[32];
     int n = 0, x = 0, y = 0, wide = 0;
     if (!dropdown_geom(w, items, &n, &x, &y, &wide))
         return;
@@ -1983,8 +2416,10 @@ win_render_dropdown(Win *w, const Pal *P)
             selected = strcmp(theme_at(i)->id, current) == 0;
         } else if (w->prefs_dd == 1) {
             selected = strcmp(items[i], w->draft.font_family) == 0;
-        } else {
+        } else if (w->prefs_dd == 2) {
             selected = cursor_shape_index(w->draft.cursor_shape) == i;
+        } else {
+            selected = language_index(w->draft.language) == i;
         }
         int iy = y + i * 22;
         if (selected)
@@ -2019,16 +2454,16 @@ win_render_prefs(Win *w, const Pal *P)
     int ua = w->uifont.asc;
     int uh = w->uifont.ch;
     int mid = (24 - uh) / 2 + ua;
-    draw_text(w, &w->uifont, 1, 0, P->fg, lx, L.py + 30, "Inställningar", -1);
-    draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 52, "Utseende", -1);
-    draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 207, "Beteende", -1);
-    draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 362, "Start", -1);
+    draw_text(w, &w->uifont, 1, 0, P->fg, lx, L.py + 30, TR("Inställningar"), -1);
+    draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 52, TR("Utseende"), -1);
+    draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 237, TR("Beteende"), -1);
+    draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 412, TR("Start"), -1);
 
     /* Tema */
-    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.theme_y + mid, "Tema", -1);
+    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.theme_y + mid, TR("Tema"), -1);
     draw_combo(w, P, L.theme_x, L.theme_y, L.theme_w, L.theme_h, theme_get(w->draft.theme)->label);
     /* Teckensnitt */
-    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.font_y + mid, "Teckensnitt", -1);
+    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.font_y + mid, TR("Teckensnitt"), -1);
     draw_combo(w, P, L.font_x, L.font_y, L.font_w, L.font_h, w->draft.font_family);
     int sy = L.size_y;
     draw_button(w, P, L.size_minus_x, sy, L.size_btn, 24, "−", 0);
@@ -2038,27 +2473,31 @@ win_render_prefs(Win *w, const Pal *P)
     draw_text(w, &w->uifont, 0, 0, P->fg, L.size_val_x + (L.size_val_w - tw) / 2, sy + mid, num, -1);
     draw_button(w, P, L.size_plus_x, sy, L.size_btn, 24, "+", 0);
     /* Markörform */
-    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.cur_y + mid, "Markörform", -1);
+    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.cur_y + mid, TR("Markörform"), -1);
     draw_combo(w, P, L.cur_x, L.cur_y, L.cur_w, L.cur_h,
                cursor_shape_label(cursor_shape_index(w->draft.cursor_shape)));
+    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.lang_y + mid, TR("Språk"), -1);
+    draw_combo(w, P, L.lang_x, L.lang_y, L.lang_w, L.lang_h,
+               language_label(language_index(w->draft.language)));
 
-    static const char *sw_labels[7] = {
+    static const char *const sw_labels[8] = {
         "Markören blinkar", "Fet text ger ljusare färg", "Kopiera vid markering",
         "Hörbar klocka", "Klickbara länkar", "Rulla vid ny utdata", "Rulla vid tangenttryck",
+        "Tillåt OSC 52 (urklipp)",
     };
-    int on[7] = {
+    int on[8] = {
         w->draft.cursor_blink, w->draft.bold_is_bright, w->draft.copy_on_select,
         w->draft.audible_bell, w->draft.hyperlinks, w->draft.scroll_on_output,
-        w->draft.scroll_on_keystroke,
+        w->draft.scroll_on_keystroke, w->draft.allow_osc52,
     };
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 8; i++) {
         int sby = L.sw_y[i] + (18 - uh) / 2 + ua;
-        draw_text(w, &w->uifont, 0, 0, P->fg, lx, sby, sw_labels[i], -1);
+        draw_text(w, &w->uifont, 0, 0, P->fg, lx, sby, TR(sw_labels[i]), -1);
         draw_switch(w, P, L.sw_x, L.sw_y[i], on[i]);
     }
 
     /* Scrollback */
-    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.sb_y + mid, "Scrollback (rader)", -1);
+    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.sb_y + mid, TR("Scrollback (rader)"), -1);
     draw_button(w, P, L.sb_minus_x, L.sb_y, L.sb_btn, 24, "−", 0);
     snprintf(num, sizeof(num), "%d", w->draft.scrollback);
     tw = text_w(w, &w->uifont, 0, num, -1);
@@ -2066,13 +2505,13 @@ win_render_prefs(Win *w, const Pal *P)
     draw_button(w, P, L.sb_plus_x, L.sb_y, L.sb_btn, 24, "+", 0);
 
     /* Skal */
-    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.shell_y + mid, "Skal", -1);
+    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.shell_y + mid, TR("Skal"), -1);
     fill_rect(w, L.shell_x, L.shell_y, L.shell_w, L.shell_h, P->entry);
     fill_rect(w, L.shell_x, L.shell_y + L.shell_h - 1, L.shell_w, 1,
               w->prefs_focus == 1 ? P->accent : P->border);
     if (w->shell_len == 0 && w->prefs_focus != 1) {
         draw_text(w, &w->uifont, 0, 0, P->dim, L.shell_x + 8, L.shell_y + mid,
-                  "standard: $SHELL", -1);
+                  TR("standard: $SHELL"), -1);
     } else {
         XRectangle clip;
         clip.x = (short)L.shell_x;
@@ -2089,8 +2528,8 @@ win_render_prefs(Win *w, const Pal *P)
         XftDrawSetClip(w->draw, None);
     }
 
-    draw_button(w, P, L.cancel_x, L.cancel_y, L.cancel_w, L.cancel_h, "Avbryt", 0);
-    draw_button(w, P, L.ok_x, L.ok_y, L.ok_w, L.ok_h, "Spara", 1);
+    draw_button(w, P, L.cancel_x, L.cancel_y, L.cancel_w, L.cancel_h, TR("Avbryt"), 0);
+    draw_button(w, P, L.ok_x, L.ok_y, L.ok_w, L.ok_h, TR("Spara"), 1);
 
     win_render_dropdown(w, P);
 }
@@ -2152,14 +2591,14 @@ win_render_shortcuts(Win *w, const Pal *P)
     fill_rect(w, px, py + ph - 1, pw, 1, P->border);
     fill_rect(w, px, py, 1, ph, P->border);
     fill_rect(w, px + pw - 1, py, 1, ph, P->border);
-    draw_text(w, &w->uifont, 1, 0, P->fg, px + 20, py + 28, "Tangentkommandon", -1);
+    draw_text(w, &w->uifont, 1, 0, P->fg, px + 20, py + 28, TR("Tangentkommandon"), -1);
     for (int i = 0; i < N_SHORTCUTS; i++) {
         int by = py + 54 + i * 19;
-        draw_text(w, &w->uifont, 0, 0, P->fg, px + 20, by, shortcut_rows[i][0], -1);
-        draw_text(w, &w->uifont, 0, 0, P->dim, px + 300, by, shortcut_rows[i][1], -1);
+        draw_text(w, &w->uifont, 0, 0, P->fg, px + 20, by, TR(shortcut_rows[i][0]), -1);
+        draw_text(w, &w->uifont, 0, 0, P->dim, px + 300, by, TR(shortcut_rows[i][1]), -1);
     }
     int by = win_button_pos_y(py, ph, w->height);
-    draw_button(w, P, px + pw - 20 - 80, by, 80, 26, "Stäng", 1);
+    draw_button(w, P, px + pw - 20 - 80, by, 80, 26, TR("Stäng"), 1);
 }
 
 void
@@ -2182,12 +2621,63 @@ win_render_about(Win *w, const Pal *P)
     draw_text(w, &w->uifont, 1, 0, P->fg, px + 20, py + 20 + ua, "LightTerm", -1);
     draw_text(w, &w->uifont, 0, 0, P->dim, px + 20, py + 40 + ua, "Version " LIGHTTERM_VERSION, -1);
     draw_text(w, &w->uifont, 0, 0, P->fg, px + 20, py + 72 + ua,
-              "En lättviktig terminal för Linux med flikar, paneler,", -1);
-    draw_text(w, &w->uifont, 0, 0, P->fg, px + 20, py + 92 + ua, "sökning och teman.", -1);
+              TR("En lättviktig terminal för Linux med flikar, paneler,"), -1);
+    draw_text(w, &w->uifont, 0, 0, P->fg, px + 20, py + 92 + ua, TR("sökning och teman."), -1);
     draw_text(w, &w->uifont, 0, 0, P->dim, px + 20, py + 124 + ua,
-              "Copyright © 2026 LightTerm-bidragsgivare", -1);
-    draw_text(w, &w->uifont, 0, 0, P->dim, px + 20, py + 144 + ua, "Licens: MIT", -1);
-    draw_button(w, P, px + pw - 20 - 80, win_button_pos_y(py, ph, w->height), 80, 26, "Stäng", 1);
+              TR("Copyright © 2026 LightTerm-bidragsgivare"), -1);
+    draw_text(w, &w->uifont, 0, 0, P->dim, px + 20, py + 144 + ua, TR("Licens: MIT"), -1);
+    draw_button(w, P, px + pw - 20 - 80, win_button_pos_y(py, ph, w->height), 80, 26, TR("Stäng"), 1);
+}
+
+void
+paste_layout(Win *w, PasteLayout *L)
+{
+    int pw = 460, ph = 176;
+    int px = (w->width - pw) / 2;
+    if (px < 0)
+        px = 0;
+    int py = (w->height - ph) / 2;
+    if (py < 4)
+        py = 4;
+    L->px = px;
+    L->py = py;
+    L->pw = pw;
+    L->ph = ph;
+    L->bw = 80;
+    L->bh = 26;
+    L->ok_x = px + pw - 20 - L->bw;
+    L->ok_y = py + ph - 40;
+    L->cancel_x = L->ok_x - 8 - L->bw;
+    L->cancel_y = L->ok_y;
+}
+
+void
+win_render_paste(Win *w, const Pal *P)
+{
+    PasteLayout L;
+    paste_layout(w, &L);
+    fill_rect(w, L.px + 4, L.py + 4, L.pw, L.ph, rgb_mix(P->bg, 0x000000, 0.35));
+    fill_rect(w, L.px, L.py, L.pw, L.ph, P->panel);
+    fill_rect(w, L.px, L.py, L.pw, 1, P->border);
+    fill_rect(w, L.px, L.py + L.ph - 1, L.pw, 1, P->border);
+    fill_rect(w, L.px, L.py, 1, L.ph, P->border);
+    fill_rect(w, L.px + L.pw - 1, L.py, 1, L.ph, P->border);
+    int ua = w->uifont.asc;
+    draw_text(w, &w->uifont, 1, 0, P->fg, L.px + 20, L.py + 22 + ua,
+              TR("Klistra in flera rader?"), -1);
+    char txt[160];
+    if (i18n_is_sv()) {
+        snprintf(txt, sizeof(txt), "%d rader och %d tecken. Klistra in ändå?",
+                 w->paste_lines + 1, w->paste_len);
+    } else {
+        snprintf(txt, sizeof(txt), "%d lines and %d characters. Paste anyway?",
+                 w->paste_lines + 1, w->paste_len);
+    }
+    draw_text(w, &w->uifont, 0, 0, P->fg, L.px + 20, L.py + 58 + ua, txt, -1);
+    draw_text(w, &w->uifont, 0, 0, P->dim, L.px + 20, L.py + 84 + ua,
+              TR("Retur = klistra in, Esc = avbryt"), -1);
+    draw_button(w, P, L.cancel_x, L.cancel_y, L.bw, L.bh, TR("Avbryt"), 0);
+    draw_button(w, P, L.ok_x, L.ok_y, L.bw, L.bh, TR("Klistra in"), 1);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2216,6 +2706,8 @@ win_paint(Win *w)
         win_render_shortcuts(w, &P);
     else if (w->overlay == OV_ABOUT)
         win_render_about(w, &P);
+    else if (w->overlay == OV_PASTE_CONFIRM)
+        win_render_paste(w, &P);
     XCopyArea(app->dpy, w->back, w->xwin, w->gc, 0, 0, (unsigned)w->width, (unsigned)w->height,
               0, 0);
     XFlush(app->dpy);

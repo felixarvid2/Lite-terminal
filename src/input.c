@@ -250,7 +250,7 @@ win_search_step(Win *w, int backward)
         return;
     Pat pt;
     if (pat_prepare(&pt, w->search_text, w->search_case, w->search_regex) != 0) {
-        snprintf(w->search_status, sizeof(w->search_status), "Ogiltigt uttryck");
+        snprintf(w->search_status, sizeof(w->search_status), "%s", tr("Ogiltigt uttryck"));
         w->search_err = 1;
         w->match_valid = 0;
         term_hl_clear(T);
@@ -285,7 +285,7 @@ win_search_step(Win *w, int backward)
         term_ensure_visible(T, fl);
     } else {
         w->match_valid = 0;
-        snprintf(w->search_status, sizeof(w->search_status), "Inga träffar");
+        snprintf(w->search_status, sizeof(w->search_status), "%s", tr("Inga träffar"));
         w->search_err = 1;
         term_hl_clear(T);
     }
@@ -430,6 +430,50 @@ sel_commit(Win *w, Terminal *t)
     free(txt);
 }
 
+/* Klistrar in text, men frågar först om texten har flera rader. */
+void
+win_paste_text(Win *w, const char *txt, size_t len)
+{
+    if (w == NULL || w->active == NULL || txt == NULL || len == 0)
+        return;
+    if (lt_text_has_newline(txt, len)) {
+        char *copy = malloc(len + 1);
+        if (copy == NULL)
+            return;
+        memcpy(copy, txt, len);
+        copy[len] = '\0';
+        free(w->paste_buf);
+        w->paste_buf = copy;
+        w->paste_len = (int)len;
+        w->paste_lines = lt_count_lines(txt, len);
+        w->popup = 0;
+        w->overlay = OV_PASTE_CONFIRM;
+        w->dirty = 1;
+        return;
+    }
+    term_paste(&w->active->term, txt, len);
+    term_flush(&w->active->term);
+    w->dirty = 1;
+}
+
+void
+win_paste_confirm(Win *w, int accept)
+{
+    if (w == NULL)
+        return;
+    if (accept && w->paste_buf != NULL && w->paste_len > 0 && w->active != NULL) {
+        term_paste(&w->active->term, w->paste_buf, (size_t)w->paste_len);
+        term_flush(&w->active->term);
+    }
+    free(w->paste_buf);
+    w->paste_buf = NULL;
+    w->paste_len = 0;
+    w->paste_lines = 0;
+    if (w->overlay == OV_PASTE_CONFIRM)
+        w->overlay = OV_NONE;
+    w->dirty = 1;
+}
+
 static void
 paste_sel(Win *w, Atom sel)
 {
@@ -443,9 +487,7 @@ paste_sel(Win *w, Atom sel)
         const char *txt = (sel == app->clipboard) ? app->clip_text : app->prim_text;
         int len = (sel == app->clipboard) ? app->clip_len : app->prim_len;
         if (txt != NULL && len > 0)
-            term_paste(&w->active->term, txt, (size_t)len);
-        term_flush(&w->active->term);
-        w->dirty = 1;
+            win_paste_text(w, txt, (size_t)len);
         return;
     }
     XConvertSelection(app->dpy, sel, app->utf8_string, app->paste_prop, w->xwin, CurrentTime);
@@ -526,7 +568,7 @@ handle_sel_notify(App *app, XSelectionEvent *ev)
         return;
     if (type == app->utf8_string || type == app->text_atom) {
         if (nitems > 0)
-            term_paste(&w->active->term, (const char *)data, nitems);
+            win_paste_text(w, (const char *)data, nitems);
     } else if (type == XA_STRING) {
         char *u = malloc(nitems * 2 + 1);
         if (u != NULL) {
@@ -540,11 +582,10 @@ handle_sel_notify(App *app, XSelectionEvent *ev)
                     u[n++] = (char)(0x80 | (c & 0x3F));
                 }
             }
-            term_paste(&w->active->term, u, n);
+            win_paste_text(w, u, n);
             free(u);
         }
     }
-    term_flush(&w->active->term);
     XFree(data);
     w->dirty = 1;
 }
@@ -962,11 +1003,13 @@ win_menu_open(Win *w, int x, int y, int context)
     int n = 0;
     while ((src[n].label != NULL || src[n].sep) && n < 39) {
         w->menu[n] = src[n];
+        if (w->menu[n].label != NULL)
+            w->menu[n].label = tr(w->menu[n].label);
         n++;
     }
     for (int i = 0; i < n; i++) {
         if (!w->menu[i].sep && w->menu[i].action == A_SYNC_INPUT && w->sync_input)
-            w->menu[i].label = "✓ Synkronisera skrivning";
+            w->menu[i].label = tr("✓ Synkronisera skrivning");
     }
     w->nmenu = n;
     int mw = 150;
@@ -1152,6 +1195,7 @@ win_prefs_commit(Win *w)
     snprintf(w->draft.shell, sizeof(w->draft.shell), "%s", w->shell_edit);
     w->app->config = w->draft;
     config_save(&w->app->config);
+    i18n_init(w->app->config.language);
     w->overlay = OV_NONE;
     w->prefs_dd = -1;
     w->prefs_focus = 0;
@@ -1161,6 +1205,10 @@ win_prefs_commit(Win *w)
 void
 win_overlay_close(Win *w)
 {
+    if (w->overlay == OV_PASTE_CONFIRM) {
+        win_paste_confirm(w, 0);
+        return;
+    }
     w->overlay = OV_NONE;
     w->prefs_dd = -1;
     w->prefs_focus = 0;
@@ -1285,7 +1333,7 @@ prefs_click(Win *w, int x, int y)
     PrefsLayout L;
     prefs_layout(w, &L);
     if (w->prefs_dd >= 0) {
-        const char *items[16];
+        const char *items[32];
         int n = 0, dx = 0, dy = 0, dw = 0;
         dropdown_geom(w, items, &n, &dx, &dy, &dw);
         if (hit_rect(x, y, dx, dy, dw, n * 22)) {
@@ -1298,10 +1346,13 @@ prefs_click(Win *w, int x, int y)
                 const char *fam = font_family_at(idx);
                 if (fam != NULL && fam[0] != '\0')
                     snprintf(d->font_family, sizeof(d->font_family), "%s", fam);
-            } else {
+            } else if (w->prefs_dd == 2) {
                 static const char *const ids[3] = {"block", "ibeam", "underline"};
                 if (idx >= 0 && idx < 3)
                     snprintf(d->cursor_shape, sizeof(d->cursor_shape), "%s", ids[idx]);
+            } else {
+                if (idx >= 0 && idx < 3)
+                    snprintf(d->language, sizeof(d->language), "%s", language_id(idx));
             }
         }
         w->prefs_dd = -1;
@@ -1326,6 +1377,12 @@ prefs_click(Win *w, int x, int y)
         w->dirty = 1;
         return;
     }
+    if (hit_rect(x, y, L.lang_x, L.lang_y, L.lang_w, L.lang_h)) {
+        w->prefs_dd = 3;
+        w->prefs_focus = 0;
+        w->dirty = 1;
+        return;
+    }
     if (hit_rect(x, y, L.size_minus_x, L.size_y, L.size_btn, 24)) {
         if (d->font_size > 6)
             d->font_size--;
@@ -1338,12 +1395,12 @@ prefs_click(Win *w, int x, int y)
         w->dirty = 1;
         return;
     }
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 8; i++) {
         if (hit_rect(x, y, L.sw_x, L.sw_y[i], L.sw_w + 6, 18)) {
             int *flag = i == 0 ? &d->cursor_blink : i == 1 ? &d->bold_is_bright :
                         i == 2 ? &d->copy_on_select : i == 3 ? &d->audible_bell :
                         i == 4 ? &d->hyperlinks : i == 5 ? &d->scroll_on_output :
-                                 &d->scroll_on_keystroke;
+                        i == 6 ? &d->scroll_on_keystroke : &d->allow_osc52;
             *flag = !*flag;
             w->dirty = 1;
             return;
@@ -1388,6 +1445,17 @@ overlay_click(Win *w, XButtonEvent *e)
             prefs_click(w, e->x, e->y);
         return;
     }
+    if (w->overlay == OV_PASTE_CONFIRM) {
+        if (e->button == 1) {
+            PasteLayout L;
+            paste_layout(w, &L);
+            if (hit_rect(e->x, e->y, L.ok_x, L.ok_y, L.bw, L.bh))
+                win_paste_confirm(w, 1);
+            else if (hit_rect(e->x, e->y, L.cancel_x, L.cancel_y, L.bw, L.bh))
+                win_paste_confirm(w, 0);
+        }
+        return;
+    }
     /* Tangentkommandon och Om stängs med ett klick, Esc eller Retur. */
     win_overlay_close(w);
 }
@@ -1396,6 +1464,13 @@ static void
 overlay_key(Win *w, KeySym ks, const char *buf, int ulen, int shift, int ctrl, int alt)
 {
     (void)shift;
+    if (w->overlay == OV_PASTE_CONFIRM) {
+        if (ks == XK_Return || ks == XK_KP_Enter || ks == XK_y || ks == XK_Y)
+            win_paste_confirm(w, 1);
+        else if (ks == XK_Escape || ks == XK_n || ks == XK_N)
+            win_paste_confirm(w, 0);
+        return;
+    }
     if (w->overlay == OV_PREFS) {
         if (ks == XK_Escape) {
             win_overlay_close(w);
@@ -2171,6 +2246,28 @@ win_handle_motion(Win *w, XMotionEvent *ev)
 /* Terminaldata, fönsterhändelser och händelseloop                           */
 /* ------------------------------------------------------------------------- */
 
+/* Verkställer en OSC 52-förfrågan om inställningen tillåter det. */
+static void
+term_take_clip(App *app, Terminal *t)
+{
+    Term *T = &t->term;
+    if (T->clip_req == NULL)
+        return;
+    if (app->config.allow_osc52 && T->clip_req_len > 0 && t->win != NULL) {
+        if (T->clip_req_sel == 1) {
+            set_sel_text(app, t->win->xwin, XA_PRIMARY, &app->prim_text, &app->prim_len,
+                         T->clip_req, T->clip_req_len);
+        } else {
+            set_sel_text(app, t->win->xwin, app->clipboard, &app->clip_text, &app->clip_len,
+                         T->clip_req, T->clip_req_len);
+        }
+    }
+    free(T->clip_req);
+    T->clip_req = NULL;
+    T->clip_req_len = 0;
+    T->clip_req_sel = 0;
+}
+
 static int
 pty_read(App *app, Terminal *t)
 {
@@ -2180,6 +2277,7 @@ pty_read(App *app, Terminal *t)
         ssize_t n = read(t->term.fd, buf, sizeof(buf));
         if (n > 0) {
             term_feed(&t->term, buf, (size_t)n);
+            term_take_clip(app, t);
             Win *w = t->win;
             if (!(w->active == t && w->focused) && t->tab != NULL) {
                 if (t->term.bell)
@@ -2255,6 +2353,10 @@ handle_event(App *app, XEvent *ev)
                 w->active_tab->activity = 0;
             w->blink_on = 1;
             w->dirty = 1;
+            if (w->active != NULL && w->active->term.focus_report) {
+                term_write_str(&w->active->term, "\x1b[I");
+                term_flush(&w->active->term);
+            }
         }
         break;
     case FocusOut:
@@ -2263,6 +2365,10 @@ handle_event(App *app, XEvent *ev)
             w->focused = 0;
             if (w->ic != NULL)
                 XUnsetICFocus(w->ic);
+            if (w->active != NULL && w->active->term.focus_report) {
+                term_write_str(&w->active->term, "\x1b[O");
+                term_flush(&w->active->term);
+            }
         }
         break;
     case KeyPress:
@@ -2430,6 +2536,10 @@ ui_run(App *app)
     int blink = 1;
     struct timespec last_busy;
     clock_gettime(CLOCK_MONOTONIC, &last_busy);
+    struct timespec sess_due;
+    sess_due.tv_sec = 0;
+    sess_due.tv_nsec = 0;
+    int sess_pending = 0;
     while (app->running) {
         while (XPending(app->dpy) > 0) {
             XEvent ev;
@@ -2455,6 +2565,22 @@ ui_run(App *app)
         for (Win *w = app->windows; w != NULL; w = w->next) {
             if (w->dirty)
                 win_paint(w);
+        }
+        if (app->session_dirty) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (!sess_pending) {
+                sess_due = now;
+                sess_pending = 1;
+            }
+            long ms = (now.tv_sec - sess_due.tv_sec) * 1000 +
+                      (now.tv_nsec - sess_due.tv_nsec) / 1000000;
+            if (ms >= 300) {
+                session_save(app);
+                sess_pending = 0;
+            }
+        } else {
+            sess_pending = 0;
         }
 
         struct pollfd pfds[264];

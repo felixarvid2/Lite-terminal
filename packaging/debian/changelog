@@ -1,3 +1,20 @@
+lightterm (1.2.0-1) unstable; urgency=medium
+
+  * Safe paste: confirm multi-line paste, strip control characters.
+  * OSC 52 clipboard requests, denied by default (allow_osc52).
+  * Session restore of windows, tabs, pane layout and directories
+    (restore_session, --no-restore, session file).
+  * Terminal compatibility: DEC special graphics, REP, DECSCUSR, DECRQM,
+    focus reporting (1004), OSC 10/11 queries, better emoji widths and
+    scalable font fallback.
+  * English UI and documentation by default; Swedish via locale or
+    language=sv, language dropdown in preferences.
+  * Unit tests, ASan/LSan/UBSan smoke test, escape-sequence fuzzer,
+    benchmark script and GitHub Actions CI.
+  * Fix signed overflow in the OSC 52 base64 decoder (found by fuzzing).
+
+ -- felixarvid2 <felixarvid2@users.noreply.github.com>  Mon, 28 Dec 2026 18:30:00 +0000
+
 lightterm (1.1.0-1) unstable; urgency=medium
 
   * Initial public release.

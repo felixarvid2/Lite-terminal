@@ -15,7 +15,7 @@
 #include <sys/types.h>
 
 #define LIGHTTERM_NAME "LightTerm"
-#define LIGHTTERM_VERSION "1.1.0"
+#define LIGHTTERM_VERSION "1.2.0"
 #define LIGHTTERM_APP_ID "se.lightterm.LightTerm"
 
 /* En färgpalett för terminalen. Alla färger är strängar i formatet #rrggbb. */
@@ -48,7 +48,15 @@ typedef struct {
     char shell[512];
     int window_width;
     int window_height;
+    int allow_osc52;      /* tillåt program att sätta urklipp via OSC 52 */
+    int restore_session;  /* återställ flikar och paneler vid start */
+    char language[8];     /* auto, en eller sv */
 } Config;
+
+/* i18n.c */
+void i18n_init(const char *setting);
+const char *tr(const char *sv);
+int i18n_is_sv(void);
 
 /* config.c */
 void config_set_defaults(Config *cfg);
@@ -122,7 +130,12 @@ typedef struct Term {
     int autowrap, origin, insert_mode, lnm;
     int cursor_visible, app_cursor, app_keypad;
     int mouse_mode;              /* 0, 1000, 1002 eller 1003 */
-    int mouse_sgr, bracketed_paste;
+    int mouse_sgr, bracketed_paste, focus_report;
+
+    /* Teckentabeller (DEC specialgrafik) och senaste tecknet (REP) */
+    int g0_gfx, g1_gfx, gl;
+    uint32_t last_cp;
+    int cursor_style;            /* 0 standard, 1 block, 2 understrykning, 3 balk */
 
     /* Sparad markör (DECSC) */
     int s_cx, s_cy;
@@ -140,7 +153,7 @@ typedef struct Term {
     int nparams;
     int params[24];
     int cur_val, cur_digits;
-    char osc[2048];
+    char osc[8192];
     int osc_len;
     uint32_t utf8_cp;
     int utf8_need;
@@ -188,6 +201,11 @@ typedef struct Term {
     char osc_cwd[512];
     int progress;       /* 0-100 */
     int progress_state; /* 0 ingen, 1/3 pågår, 2 fel */
+
+    /* Urklippsförfrågan från OSC 52, töms av gränssnittet */
+    char *clip_req;
+    int clip_req_len;
+    int clip_req_sel;   /* 0 = CLIPBOARD, 1 = PRIMARY */
 } Term;
 
 /* Livscykel */
@@ -246,6 +264,9 @@ int term_cmd_output(Term *t, char **out);
 int lt_utf8_encode(uint32_t cp, char *out);
 int lt_char_width(uint32_t cp);
 void lt_utf8_decode(const char *s, uint32_t *cp, int *bytes);
+unsigned char *lt_b64_decode(const char *in, size_t len, int *out_len);
+int lt_text_has_newline(const char *s, size_t len);
+int lt_count_lines(const char *s, size_t len);
 
 /* ------------------------------------------------------------------------- */
 /* Gränssnitt (ui.c) och programstart (main.c)                               */
@@ -277,6 +298,7 @@ typedef struct App {
     char sock_path[256];
     int sig_pipe[2];
     struct { char *cwd; char **argv; } pending_init;
+    int session_loading, session_dirty;
     int running;
 } App;
 
@@ -286,5 +308,8 @@ int ui_init(App *app);
 Win *ui_window_new(App *app, const char *cwd, char **cmd);
 void ui_run(App *app);
 void ui_set_listen_fd(App *app, int fd, const char *path);
+int session_restore(App *app);
+void session_save(App *app);
+void session_clear(void);
 
 #endif /* LIGHTTERM_H */
