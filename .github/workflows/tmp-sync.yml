@@ -24,8 +24,8 @@ jobs:
           git config user.name "Freebuff"
           git config user.email "cloud@freebuff.local"
           git checkout -b "$BRANCH"
-          rm -f .github/workflows/tmp-sync.yml
           tar -xJf /tmp/lt.txz -C .
+          rm -f .github/workflows/ci.yml
           git add -A
           git commit -m "Lägg till Wayland-version, teman och säkerhetstester"
           git push origin "HEAD:refs/heads/$BRANCH"
