@@ -63,7 +63,10 @@ jobs:
       - name: Installera byggberoenden
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libx11-dev libxft-dev zlib1g-dev
+          sudo apt-get install -y build-essential pkg-config libx11-dev libxft-dev \
+            libfontconfig1-dev zlib1g-dev \
+            libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev \
+            libcairo2-dev libpango1.0-dev
 
       - name: Bygg deb-paket
         run: make deb
