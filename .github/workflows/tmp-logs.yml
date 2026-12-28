@@ -13,14 +13,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/felixarvid2/Lite-terminal/actions/jobs/161973831711/logs" -o /tmp/job.log
-          tail -n 250 /tmp/job.log > /tmp/tail.log
+          set -u
+          HTTP=$(curl -sS -L -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/felixarvid2/Lite-terminal/actions/jobs/161973831711/logs" -o /tmp/job.log 2>/tmp/curl.err || true)
+          {
+            echo "http=$HTTP"
+            echo "--- curl err"
+            cat /tmp/curl.err 2>/dev/null || true
+            echo "--- log head"
+            head -c 1000 /tmp/job.log 2>/dev/null || true
+            echo
+            echo "--- log tail"
+            tail -n 300 /tmp/job.log 2>/dev/null || true
+          } > /tmp/diag.log
           git config user.name "Freebuff"
           git config user.email "cloud@freebuff.local"
           git checkout -b ci-debug
-          cp /tmp/tail.log ci-smoke-debug.log
+          cp /tmp/diag.log ci-smoke-debug.log
           git add ci-smoke-debug.log
           git commit -m "Debug smoke log"
           git push origin HEAD:refs/heads/ci-debug
