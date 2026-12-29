@@ -47,6 +47,8 @@ struct Tab {
     Pane *root;
     Terminal *active;
     int activity;   /* 1 = ny utdata, 2 = klocka i en flik som inte syns */
+    char custom[128]; /* eget fliknamn, tomt = automatiskt */
+    Pane *max_pane;   /* maximerad panel, NULL = normal */
     Tab *prev, *next;
 };
 
@@ -72,6 +74,8 @@ enum {
     A_ZOOM_IN, A_ZOOM_OUT, A_ZOOM_RESET, A_FULLSCREEN, A_TAB_NEXT, A_TAB_PREV,
     A_FOCUS_L, A_FOCUS_R, A_FOCUS_U, A_FOCUS_D, A_SHORTCUTS, A_ABOUT,
     A_HINT, A_COPY_OUTPUT, A_PROMPT_PREV, A_PROMPT_NEXT, A_SYNC_INPUT,
+    A_RENAME_TAB, A_PANE_MAX, A_PANE_EQUAL, A_PANE_WIDER, A_PANE_NARROWER,
+    A_PANE_TALLER, A_PANE_SHORTER,
 };
 
 typedef struct {
@@ -80,8 +84,8 @@ typedef struct {
     int sep;
 } MenuItem;
 
-enum { OV_NONE = 0, OV_PREFS, OV_SHORTCUTS, OV_ABOUT, OV_PASTE_CONFIRM };
-enum { DRAG_NONE = 0, DRAG_SELECT, DRAG_DIVIDER, DRAG_SCROLL };
+enum { OV_NONE = 0, OV_PREFS, OV_SHORTCUTS, OV_ABOUT, OV_PASTE_CONFIRM, OV_RENAME, OV_CLOSE_CONFIRM };
+enum { DRAG_NONE = 0, DRAG_SELECT, DRAG_DIVIDER, DRAG_SCROLL, DRAG_TAB };
 
 typedef struct {
     uint32_t bg, fg, cursor, sel_bg, sel_fg;
@@ -105,6 +109,7 @@ struct Win {
     int hidden;           /* fönstret är dolt med --toggle */
     int sync_input;       /* skriv till alla paneler i fliken samtidigt */
     int dirty;
+    long long bell_until;   /* visuell klocka aktiv till denna tid (ms) */
     double zoom;
     LFont font, uifont;
     int cw, ch, asc;      /* cellmått för terminalteckensnittet */
@@ -118,6 +123,18 @@ struct Win {
     int search_selall, search_case, search_regex;
     char search_status[64];
     int search_err;
+    int search_view;             /* view_off innan sökningen öppnades */
+    int tab_scroll;              /* första synliga fliken vid fliköverflöd */
+    int tab_scroll_manual;       /* användaren har rullat flikraden */
+    char editor_edit[256];
+    int editor_len;
+    char rename_text[128];
+    int rename_len, rename_cur;
+    Tab *rename_tab;
+    int close_action;            /* åtgärd som väntar på stängningsbekräftelse */
+    int close_ok;                /* stängning bekräftad */
+    Tab *last_tab_click;
+    Time last_tab_time;
     long match_line;
     int match_col, match_len, match_valid;
 
@@ -157,6 +174,8 @@ struct Win {
     Pane *drag_pane;
     int drag_off;
     Terminal *drag_term;
+    Tab *drag_tab;
+    int drag_tab_x;
     int click_count;
     Time click_time;
     int click_x, click_y;
@@ -172,11 +191,15 @@ typedef struct {
     int size_minus_x, size_plus_x, size_y, size_val_x, size_val_w, size_btn;
     int cur_x, cur_y, cur_w, cur_h;
     int lang_x, lang_y, lang_w, lang_h;
-    int sw_x, sw_y[8], sw_w, sw_h;
+    int sw_x, sw_y[11], sw_w, sw_h;
     int sb_minus_x, sb_plus_x, sb_val_x, sb_val_w, sb_y, sb_btn;
     int shell_x, shell_y, shell_w, shell_h;
     int ok_x, ok_y, ok_w, ok_h;
     int cancel_x, cancel_y, cancel_w, cancel_h;
+    int ed_x, ed_y, ed_w, ed_h;
+    int osc_minus_x, osc_val_x, osc_val_w, osc_plus_x, osc_y;
+    int win_minus_x, win_plus_x, win_val_x, win_val_w, win_w_y, win_h_y;
+    int reset_x, reset_y, reset_w, reset_h;
 } PrefsLayout;
 
 typedef struct {

@@ -5,10 +5,12 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 /* Färgpaletterna är valda för att ge god kontrast och tydliga ANSI-färger. */
 static const Theme themes[] = {
@@ -430,10 +432,14 @@ config_set_defaults(Config *cfg)
     cfg->scroll_on_output = 0;
     cfg->scroll_on_keystroke = 1;
     cfg->shell[0] = '\0';
+    cfg->editor[0] = '\0';
     cfg->window_width = 980;
     cfg->window_height = 620;
     cfg->allow_osc52 = 0;
+    cfg->osc52_max = 65536;
     cfg->restore_session = 1;
+    cfg->notifications = 0;
+    cfg->visual_bell = 0;
     copy_string(cfg->language, sizeof(cfg->language), "auto");
 }
 
@@ -455,12 +461,14 @@ config_sanitize(Config *cfg)
     }
 
     trim(cfg->shell);
+    trim(cfg->editor);
     if (strcmp(cfg->language, "auto") != 0 && strcmp(cfg->language, "en") != 0 &&
         strcmp(cfg->language, "sv") != 0) {
         copy_string(cfg->language, sizeof(cfg->language), "auto");
     }
     cfg->window_width = clamp_int(cfg->window_width, 420, 10000);
     cfg->window_height = clamp_int(cfg->window_height, 280, 10000);
+    cfg->osc52_max = clamp_int(cfg->osc52_max, 1024, 16 * 1024 * 1024);
 }
 
 static int
@@ -475,6 +483,45 @@ parse_bool(const char *v, int *out)
         return 1;
     }
     return 0;
+}
+
+static int
+parse_int(const char *v, int *out)
+{
+    char *end = NULL;
+    errno = 0;
+    long x = strtol(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0' || x < -2147483647L || x > 2147483647L)
+        return 0;
+    *out = (int)x;
+    return 1;
+}
+
+static void
+config_line_warn(int lineno, const char *key, const char *val, const char *msg)
+{
+    fprintf(stderr, "%s: lightterm.ini:%d: %s=%s: %s\n", LIGHTTERM_NAME, lineno, key, val, msg);
+}
+
+static void
+load_bool(int lineno, const char *key, const char *val, int *dst)
+{
+    if (!parse_bool(val, dst))
+        config_line_warn(lineno, key, val, "invalid value, using default");
+}
+
+static void
+load_int(int lineno, const char *key, const char *val, int lo, int hi, int *dst)
+{
+    int iv = 0;
+    if (parse_int(val, &iv)) {
+        int c = clamp_int(iv, lo, hi);
+        if (c != iv)
+            config_line_warn(lineno, key, val, "out of range, clamped");
+        *dst = c;
+    } else {
+        config_line_warn(lineno, key, val, "invalid value, using default");
+    }
 }
 
 static void
@@ -496,6 +543,112 @@ config_path(char *buf, size_t size, int make_dirs)
     snprintf(buf, size, "%s/lightterm/lightterm.ini", base);
 }
 
+static int g_deprecations;
+
+/* Läser hela en fil. Returnerar 0 om filen saknas, är för stor eller inte kan läsas. */
+static int
+config_read_file(const char *path, char **out, size_t *len)
+{
+    *out = NULL;
+    *len = 0;
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL)
+        return 0;
+    int ok = 0;
+    if (fseek(fp, 0, SEEK_END) == 0) {
+        long sz = ftell(fp);
+        if (sz >= 0 && sz < 4 * 1024 * 1024) {
+            rewind(fp);
+            char *buf = calloc(1, (size_t)sz + 1);
+            if (buf != NULL && fread(buf, 1, (size_t)sz, fp) == (size_t)sz) {
+                *out = buf;
+                *len = (size_t)sz;
+                ok = 1;
+            } else {
+                free(buf);
+            }
+        }
+    }
+    fclose(fp);
+    return ok;
+}
+
+static int
+config_text_is_v2(const char *s)
+{
+    for (const char *p = s; *p != '\0';) {
+        if (strncmp(p, "version=2", 9) == 0 &&
+            (p[9] == '\0' || p[9] == '\n' || p[9] == '\r'))
+            return 1;
+        const char *nl = strchr(p, '\n');
+        if (nl == NULL)
+            break;
+        p = nl + 1;
+    }
+    return 0;
+}
+
+/* Skriver via en temporär fil och byter namn, så att filen aldrig blir halv. */
+static int
+config_write_atomic(const char *path, const char *data, size_t len, mode_t mode)
+{
+    char tmp[780];
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+        return 0;
+    FILE *fp = fopen(tmp, "w");
+    if (fp == NULL)
+        return 0;
+    int ok = fwrite(data, 1, len, fp) == len;
+    if (fclose(fp) != 0)
+        ok = 0;
+    if (!ok) {
+        remove(tmp);
+        return 0;
+    }
+    chmod(tmp, mode);
+    if (rename(tmp, path) != 0) {
+        remove(tmp);
+        return 0;
+    }
+    return 1;
+}
+
+/* Torrkörning av konfigmigreringen: skriver rapport till out men rör
+ * varken konfigurationsfilen eller säkerhetskopian. Returnerar 1 om filen
+ * skulle migreras, 0 om den redan är v2 och -1 vid saknad/oläsbar fil. */
+int
+config_migrate_dry_run(char *out, size_t outsz)
+{
+    if (out == NULL || outsz == 0)
+        return -1;
+    out[0] = '\0';
+    char path[700];
+    config_path(path, sizeof(path), 0);
+    char *orig = NULL;
+    size_t sz = 0;
+    if (!config_read_file(path, &orig, &sz)) {
+        if (access(path, F_OK) != 0)
+            snprintf(out, outsz, "Ingen konfigurationsfil hittades: %s\n", path);
+        else
+            snprintf(out, outsz, "Kunde inte läsa konfigurationsfilen: %s\n", path);
+        return -1;
+    }
+    if (config_text_is_v2(orig)) {
+        free(orig);
+        snprintf(out, outsz, "%s är redan version 2. Inget ändras.\n", path);
+        return 0;
+    }
+    char *nw = calloc(1, sz * 2 + 1024);
+    char report[4096];
+    report[0] = '\0';
+    if (nw != NULL)
+        lt_config_migrate_text(orig, nw, sz * 2 + 1024, report, sizeof(report));
+    free(orig);
+    free(nw);
+    snprintf(out, outsz, "%sDry run: %s ändras inte.\n", report, path);
+    return 1;
+}
+
 void
 config_load(Config *cfg)
 {
@@ -503,6 +656,34 @@ config_load(Config *cfg)
 
     char path[700];
     config_path(path, sizeof(path), 0);
+
+    /* Config v1 saknar version=2: säkerhetskopiera och migrera automatiskt.
+     * Migreringen avbryts om säkerhetskopian eller skrivningen misslyckas. */
+    char *orig = NULL;
+    size_t sz = 0;
+    if (config_read_file(path, &orig, &sz) && !config_text_is_v2(orig)) {
+        char *nw = calloc(1, sz * 2 + 1024);
+        if (nw != NULL) {
+            char report[4096];
+            report[0] = '\0';
+            lt_config_migrate_text(orig, nw, sz * 2 + 1024, report, sizeof(report));
+            char bak[760];
+            snprintf(bak, sizeof(bak), "%s.v1.bak", path);
+            struct stat st;
+            mode_t mode = stat(path, &st) == 0 ? (st.st_mode & 07777) : 0644;
+            if (config_write_atomic(bak, orig, sz, mode) &&
+                config_write_atomic(path, nw, strlen(nw), mode)) {
+                if (report[0] != '\0')
+                    fprintf(stderr, "%s: %s", LIGHTTERM_NAME, report);
+            } else {
+                fprintf(stderr, "%s: warning: could not migrate %s (backup or write failed), keeping the old file\n",
+                        LIGHTTERM_NAME, path);
+            }
+            free(nw);
+        }
+    }
+    free(orig);
+
     FILE *fp = fopen(path, "r");
     if (fp == NULL) {
         config_sanitize(cfg);
@@ -511,7 +692,9 @@ config_load(Config *cfg)
 
     char group[64] = "";
     char line[1024];
+    int lineno = 0;
     while (fgets(line, sizeof(line), fp) != NULL) {
+        lineno++;
         trim(line);
         if (line[0] == '\0' || line[0] == '#' || line[0] == ';')
             continue;
@@ -533,47 +716,93 @@ config_load(Config *cfg)
         trim(key);
         trim(val);
 
-        int iv = 0;
-        if (strcmp(group, "appearance") == 0) {
-            if (strcmp(key, "theme") == 0)
-                copy_string(cfg->theme, sizeof(cfg->theme), val);
-            else if (strcmp(key, "font") == 0)
+        int handled = 1;
+        if (strcmp(key, "version") == 0 && group[0] == '\0') {
+            /* metadata */
+        } else if (strcmp(group, "appearance") == 0) {
+            if (strcmp(key, "theme") == 0) {
+                const Theme *th = theme_get(val);
+                if (strcmp(th->id, val) == 0)
+                    copy_string(cfg->theme, sizeof(cfg->theme), val);
+                else
+                    config_line_warn(lineno, key, val, "unknown theme, using default");
+            } else if (strcmp(key, "font_family") == 0) {
                 copy_string(cfg->font_family, sizeof(cfg->font_family), val);
-            else if (strcmp(key, "font_size") == 0 && sscanf(val, "%d", &iv) == 1)
-                cfg->font_size = iv;
-            else if (strcmp(key, "cursor_shape") == 0)
-                copy_string(cfg->cursor_shape, sizeof(cfg->cursor_shape), val);
-            else if (strcmp(key, "cursor_blink") == 0)
-                parse_bool(val, &cfg->cursor_blink);
-            else if (strcmp(key, "bold_is_bright") == 0)
-                parse_bool(val, &cfg->bold_is_bright);
+            } else if (strcmp(key, "font") == 0) {
+                copy_string(cfg->font_family, sizeof(cfg->font_family), val);
+                g_deprecations++;
+                fprintf(stderr, "%s: warning: key 'font' is deprecated, use 'font_family'\n", LIGHTTERM_NAME);
+            } else if (strcmp(key, "font_size") == 0) {
+                load_int(lineno, key, val, 6, 48, &cfg->font_size);
+            } else if (strcmp(key, "cursor_shape") == 0) {
+                if (strcmp(val, "block") == 0 || strcmp(val, "ibeam") == 0 ||
+                    strcmp(val, "underline") == 0)
+                    copy_string(cfg->cursor_shape, sizeof(cfg->cursor_shape), val);
+                else
+                    config_line_warn(lineno, key, val, "invalid value, using default");
+            } else if (strcmp(key, "cursor_blink") == 0) {
+                load_bool(lineno, key, val, &cfg->cursor_blink);
+            } else if (strcmp(key, "bold_is_bright") == 0) {
+                load_bool(lineno, key, val, &cfg->bold_is_bright);
+            } else {
+                handled = 0;
+            }
         } else if (strcmp(group, "behavior") == 0) {
-            if (strcmp(key, "scrollback") == 0 && sscanf(val, "%d", &iv) == 1)
-                cfg->scrollback = iv;
-            else if (strcmp(key, "copy_on_select") == 0)
-                parse_bool(val, &cfg->copy_on_select);
-            else if (strcmp(key, "audible_bell") == 0)
-                parse_bool(val, &cfg->audible_bell);
-            else if (strcmp(key, "hyperlinks") == 0)
-                parse_bool(val, &cfg->hyperlinks);
-            else if (strcmp(key, "scroll_on_output") == 0)
-                parse_bool(val, &cfg->scroll_on_output);
-            else if (strcmp(key, "scroll_on_keystroke") == 0)
-                parse_bool(val, &cfg->scroll_on_keystroke);
-            else if (strcmp(key, "shell") == 0)
+            if (strcmp(key, "scrollback") == 0) {
+                load_int(lineno, key, val, 0, 200000, &cfg->scrollback);
+            } else if (strcmp(key, "copy_on_select") == 0) {
+                load_bool(lineno, key, val, &cfg->copy_on_select);
+            } else if (strcmp(key, "audible_bell") == 0) {
+                load_bool(lineno, key, val, &cfg->audible_bell);
+            } else if (strcmp(key, "hyperlinks") == 0) {
+                load_bool(lineno, key, val, &cfg->hyperlinks);
+            } else if (strcmp(key, "scroll_on_output") == 0) {
+                load_bool(lineno, key, val, &cfg->scroll_on_output);
+            } else if (strcmp(key, "scroll_on_keystroke") == 0) {
+                load_bool(lineno, key, val, &cfg->scroll_on_keystroke);
+            } else if (strcmp(key, "shell") == 0) {
                 copy_string(cfg->shell, sizeof(cfg->shell), val);
-            else if (strcmp(key, "allow_osc52") == 0)
-                parse_bool(val, &cfg->allow_osc52);
-            else if (strcmp(key, "restore_session") == 0)
-                parse_bool(val, &cfg->restore_session);
-            else if (strcmp(key, "language") == 0)
-                copy_string(cfg->language, sizeof(cfg->language), val);
+            } else if (strcmp(key, "editor") == 0) {
+                copy_string(cfg->editor, sizeof(cfg->editor), val);
+            } else if (strcmp(key, "allow_osc52") == 0) {
+                load_bool(lineno, key, val, &cfg->allow_osc52);
+            } else if (strcmp(key, "osc52_max") == 0) {
+                load_int(lineno, key, val, 1024, 16 * 1024 * 1024, &cfg->osc52_max);
+            } else if (strcmp(key, "restore_session") == 0) {
+                load_bool(lineno, key, val, &cfg->restore_session);
+            } else if (strcmp(key, "notifications") == 0) {
+                load_bool(lineno, key, val, &cfg->notifications);
+            } else if (strcmp(key, "visual_bell") == 0) {
+                load_bool(lineno, key, val, &cfg->visual_bell);
+            } else if (strcmp(key, "language") == 0) {
+                if (strcmp(val, "auto") == 0 || strcmp(val, "en") == 0 || strcmp(val, "sv") == 0)
+                    copy_string(cfg->language, sizeof(cfg->language), val);
+                else
+                    config_line_warn(lineno, key, val, "invalid value, using default");
+            } else {
+                handled = 0;
+            }
         } else if (strcmp(group, "window") == 0) {
-            if (strcmp(key, "width") == 0 && sscanf(val, "%d", &iv) == 1)
-                cfg->window_width = iv;
-            else if (strcmp(key, "height") == 0 && sscanf(val, "%d", &iv) == 1)
-                cfg->window_height = iv;
+            if (strcmp(key, "window_width") == 0) {
+                load_int(lineno, key, val, 420, 10000, &cfg->window_width);
+            } else if (strcmp(key, "window_height") == 0) {
+                load_int(lineno, key, val, 280, 10000, &cfg->window_height);
+            } else if (strcmp(key, "width") == 0) {
+                g_deprecations++;
+                fprintf(stderr, "%s: warning: key 'width' is deprecated, use 'window_width'\n", LIGHTTERM_NAME);
+                load_int(lineno, key, val, 420, 10000, &cfg->window_width);
+            } else if (strcmp(key, "height") == 0) {
+                g_deprecations++;
+                fprintf(stderr, "%s: warning: key 'height' is deprecated, use 'window_height'\n", LIGHTTERM_NAME);
+                load_int(lineno, key, val, 280, 10000, &cfg->window_height);
+            } else {
+                handled = 0;
+            }
+        } else {
+            handled = 0;
         }
+        if (!handled)
+            config_line_warn(lineno, key, val, "unknown key, skipped");
     }
     fclose(fp);
     config_sanitize(cfg);
@@ -598,11 +827,12 @@ config_save(const Config *cfg)
         return 0;
     }
     fprintf(fp,
+            "version=2\n"
             "%s\n%s\n%s\n"
             "\n"
             "[appearance]\n"
             "theme=%s\n"
-            "font=%s\n"
+            "font_family=%s\n"
             "font_size=%d\n"
             "cursor_shape=%s\n"
             "cursor_blink=%s\n"
@@ -616,13 +846,23 @@ config_save(const Config *cfg)
             "scroll_on_output=%s\n"
             "scroll_on_keystroke=%s\n"
             "shell=%s\n"
+            "editor=%s\n"
             "allow_osc52=%s\n"
+            "osc52_max=%d\n"
             "restore_session=%s\n"
+            "notifications=%s\n"
+            "visual_bell=%s\n"
             "language=%s\n"
             "\n"
             "[window]\n"
-            "width=%d\n"
-            "height=%d\n",
+            "window_width=%d\n"
+            "window_height=%d\n"
+            "\n"
+            "[keys]\n"
+            "# egna tangentbindningar (reserverat för 2.2)\n"
+            "\n"
+            "[themes]\n"
+            "# egna teman (reserverat för 2.2)\n",
             tr("# LightTerm – inställningar"),
             tr("# Filen skrivs av programmet. Du kan även redigera den för hand."),
             tr("# Minnesvänligt: håll scrollback måttligt, till exempel 5000 rader."),
@@ -636,8 +876,12 @@ config_save(const Config *cfg)
             clean.scroll_on_output ? "true" : "false",
             clean.scroll_on_keystroke ? "true" : "false",
             clean.shell,
+            clean.editor,
             clean.allow_osc52 ? "true" : "false",
+            clean.osc52_max,
             clean.restore_session ? "true" : "false",
+            clean.notifications ? "true" : "false",
+            clean.visual_bell ? "true" : "false",
             clean.language,
             clean.window_width, clean.window_height);
     if (fclose(fp) != 0 || rename(tmp, path) != 0) {
@@ -647,4 +891,297 @@ config_save(const Config *cfg)
         return 0;
     }
     return 1;
+}
+
+/* Varje nyckel i lightterm.ini har en rad i inställningsdialogen. */
+static const char *const prefs_key_names[] = {
+    "theme",
+    "font_family",
+    "font_size",
+    "scrollback",
+    "copy_on_select",
+    "audible_bell",
+    "cursor_blink",
+    "cursor_shape",
+    "bold_is_bright",
+    "hyperlinks",
+    "scroll_on_output",
+    "scroll_on_keystroke",
+    "shell",
+    "editor",
+    "window_width",
+    "window_height",
+    "allow_osc52",
+    "osc52_max",
+    "restore_session",
+    "notifications",
+    "visual_bell",
+    "language",
+};
+
+int
+lt_prefs_key_count(void)
+{
+    return (int)(sizeof(prefs_key_names) / sizeof(prefs_key_names[0]));
+}
+
+const char *
+lt_prefs_key_at(int i)
+{
+    if (i < 0 || i >= lt_prefs_key_count())
+        return NULL;
+    return prefs_key_names[i];
+}
+
+int
+config_deprecation_count(void)
+{
+    return g_deprecations;
+}
+
+static int
+mig_bool(const char *v, int *out)
+{
+    if (strcmp(v, "true") == 0 || strcmp(v, "1") == 0 || strcmp(v, "yes") == 0 || strcmp(v, "on") == 0) {
+        *out = 1;
+        return 1;
+    }
+    if (strcmp(v, "false") == 0 || strcmp(v, "0") == 0 || strcmp(v, "no") == 0 || strcmp(v, "off") == 0) {
+        *out = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int
+mig_int(const char *v, int lo, int hi, int *out)
+{
+    int x = 0;
+    if (!parse_int(v, &x))
+        return 0;
+    *out = clamp_int(x, lo, hi);
+    return 1;
+}
+
+/* Tolkar och normaliserar ett nyckel/värde-par. Returnerar 0 för okänd nyckel. */
+static int
+mig_clean(const char *key, const char *val, const Config *d, char *clean, size_t n, int *warn)
+{
+    int b = 0, iv = 0;
+    static const struct {
+        const char *name;
+        size_t off;
+    } bools[] = {
+        {"copy_on_select", offsetof(Config, copy_on_select)},
+        {"audible_bell", offsetof(Config, audible_bell)},
+        {"cursor_blink", offsetof(Config, cursor_blink)},
+        {"bold_is_bright", offsetof(Config, bold_is_bright)},
+        {"hyperlinks", offsetof(Config, hyperlinks)},
+        {"scroll_on_output", offsetof(Config, scroll_on_output)},
+        {"scroll_on_keystroke", offsetof(Config, scroll_on_keystroke)},
+        {"allow_osc52", offsetof(Config, allow_osc52)},
+        {"restore_session", offsetof(Config, restore_session)},
+        {"notifications", offsetof(Config, notifications)},
+        {"visual_bell", offsetof(Config, visual_bell)},
+    };
+    for (size_t i = 0; i < sizeof(bools) / sizeof(bools[0]); i++) {
+        if (strcmp(key, bools[i].name) == 0) {
+            if (mig_bool(val, &b)) {
+                snprintf(clean, n, "%s", b ? "true" : "false");
+            } else {
+                int defv = *(const int *)((const char *)d + bools[i].off);
+                *warn = 1;
+                snprintf(clean, n, "%s", defv ? "true" : "false");
+            }
+            return 1;
+        }
+    }
+    if (strcmp(key, "font_size") == 0) {
+        if (mig_int(val, 1, 999, &iv)) {
+            if (iv < 6) {
+                iv = 6;
+                *warn = 1;
+            }
+            if (iv > 48) {
+                iv = 48;
+                *warn = 1;
+            }
+            snprintf(clean, n, "%d", iv);
+        } else {
+            *warn = 1;
+            snprintf(clean, n, "%d", d->font_size);
+        }
+        return 1;
+    }
+    if (strcmp(key, "scrollback") == 0) {
+        if (mig_int(val, 0, 100000000, &iv)) {
+            if (iv > 200000) {
+                iv = 200000;
+                *warn = 1;
+            }
+            snprintf(clean, n, "%d", iv);
+        } else {
+            *warn = 1;
+            snprintf(clean, n, "%d", d->scrollback);
+        }
+        return 1;
+    }
+    if (strcmp(key, "osc52_max") == 0) {
+        if (mig_int(val, 1, 100000000, &iv)) {
+            if (iv < 1024) {
+                iv = 1024;
+                *warn = 1;
+            }
+            if (iv > 16 * 1024 * 1024) {
+                iv = 16 * 1024 * 1024;
+                *warn = 1;
+            }
+            snprintf(clean, n, "%d", iv);
+        } else {
+            *warn = 1;
+            snprintf(clean, n, "%d", d->osc52_max);
+        }
+        return 1;
+    }
+    if (strcmp(key, "window_width") == 0 || strcmp(key, "window_height") == 0) {
+        int lo = strcmp(key, "window_width") == 0 ? 420 : 280;
+        int def = strcmp(key, "window_width") == 0 ? d->window_width : d->window_height;
+        int raw = 0;
+        if (parse_int(val, &raw)) {
+            if (raw < lo || raw > 10000)
+                *warn = 1;
+            snprintf(clean, n, "%d", clamp_int(raw, lo, 10000));
+        } else {
+            *warn = 1;
+            snprintf(clean, n, "%d", def);
+        }
+        return 1;
+    }
+    if (strcmp(key, "theme") == 0) {
+        const Theme *th = theme_get(val);
+        if (th != NULL && strcmp(th->id, val) == 0)
+            snprintf(clean, n, "%s", val);
+        else {
+            *warn = 1;
+            snprintf(clean, n, "%s", d->theme);
+        }
+        return 1;
+    }
+    if (strcmp(key, "language") == 0) {
+        if (strcmp(val, "auto") == 0 || strcmp(val, "en") == 0 || strcmp(val, "sv") == 0)
+            snprintf(clean, n, "%s", val);
+        else {
+            *warn = 1;
+            snprintf(clean, n, "%s", d->language);
+        }
+        return 1;
+    }
+    if (strcmp(key, "cursor_shape") == 0) {
+        if (strcmp(val, "block") == 0 || strcmp(val, "ibeam") == 0 || strcmp(val, "underline") == 0)
+            snprintf(clean, n, "%s", val);
+        else {
+            *warn = 1;
+            snprintf(clean, n, "%s", d->cursor_shape);
+        }
+        return 1;
+    }
+    if (strcmp(key, "font_family") == 0 || strcmp(key, "shell") == 0 || strcmp(key, "editor") == 0) {
+        snprintf(clean, n, "%s", val);
+        return 1;
+    }
+    return 0;
+}
+
+/* Migrerar en v1-konfiguration till v2-text. Rapporten får en rad per
+ * ogiltigt värde med radnummer. Returnerar antalet varningar. */
+int
+lt_config_migrate_text(const char *v1, char *out, size_t outsz, char *report, size_t reportsz)
+{
+    Config def;
+    config_set_defaults(&def);
+    size_t o = 0, r = 0;
+    int warns = 0, lineno = 0, have_keys = 0, have_themes = 0;
+    if (outsz == 0)
+        return 0;
+    out[0] = '\0';
+    if (report != NULL && reportsz > 0)
+        report[0] = '\0';
+    snprintf(out, outsz, "version=2\n");
+    o = strlen(out);
+    const char *p = v1 != NULL ? v1 : "";
+    while (*p != '\0') {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl != NULL ? (size_t)(nl - p) : strlen(p);
+        lineno++;
+        char line[1024];
+        if (len >= sizeof(line))
+            len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = '\0';
+        if (line[len > 0 ? len - 1 : 0] == '\r' && len > 0)
+            line[len - 1] = '\0';
+        char trimmed[1024];
+        snprintf(trimmed, sizeof(trimmed), "%s", line);
+        trim(trimmed);
+        if (trimmed[0] == '\0' || trimmed[0] == '#' || trimmed[0] == ';') {
+            o += (size_t)snprintf(out + (o < outsz ? o : outsz - 1), o < outsz ? outsz - o : 0, "%s\n", line);
+        } else if (trimmed[0] == '[') {
+            char sec[64];
+            snprintf(sec, sizeof(sec), "%.63s", trimmed);
+            if (strstr(sec, "keys") != NULL)
+                have_keys = 1;
+            if (strstr(sec, "themes") != NULL)
+                have_themes = 1;
+            o += (size_t)snprintf(out + (o < outsz ? o : outsz - 1), o < outsz ? outsz - o : 0, "%s\n", line);
+        } else {
+            char *eq = strchr(trimmed, '=');
+            if (eq != NULL) {
+                *eq = '\0';
+                char *key = trimmed;
+                char *val = eq + 1;
+                trim(key);
+                trim(val);
+                if (strcmp(key, "version") == 0) {
+                    /* ersätts av version=2 överst */
+                } else {
+                    const char *canon = key;
+                    if (strcmp(key, "font") == 0)
+                        canon = "font_family";
+                    else if (strcmp(key, "width") == 0)
+                        canon = "window_width";
+                    else if (strcmp(key, "height") == 0)
+                        canon = "window_height";
+                    char clean[512] = "";
+                    int warn = 0;
+                    if (mig_clean(canon, val, &def, clean, sizeof(clean), &warn)) {
+                        o += (size_t)snprintf(out + (o < outsz ? o : outsz - 1), o < outsz ? outsz - o : 0,
+                                              "%s=%s\n", canon, clean);
+                        if (warn) {
+                            warns++;
+                            if (report != NULL && r < reportsz)
+                                r += (size_t)snprintf(report + r, reportsz - r,
+                                                      "lightterm.ini:%d: %s=%s: ogiltigt värde, använder %s\n",
+                                                      lineno, canon, val, clean);
+                        }
+                    } else {
+                        warns++;
+                        if (report != NULL && r < reportsz)
+                            r += (size_t)snprintf(report + r, reportsz - r,
+                                                  "lightterm.ini:%d: %s: okänd nyckel, hoppas över\n",
+                                                  lineno, key);
+                    }
+                }
+            }
+        }
+        p = nl != NULL ? nl + 1 : p + len;
+    }
+    if (!have_keys) {
+        o += (size_t)snprintf(out + (o < outsz ? o : outsz - 1), o < outsz ? outsz - o : 0,
+                              "\n[keys]\n# egna tangentbindningar (reserverat för 2.2)\n");
+    }
+    if (!have_themes) {
+        o += (size_t)snprintf(out + (o < outsz ? o : outsz - 1), o < outsz ? outsz - o : 0,
+                              "\n[themes]\n# egna teman (reserverat för 2.2)\n");
+    }
+    return warns;
 }

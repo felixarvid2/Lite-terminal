@@ -3,8 +3,14 @@
  */
 #include "wl.h"
 
+#include "fractional-scale-client-protocol.h"
+#include "primary-selection-client-protocol.h"
+#include "text-input-client-protocol.h"
+#include "viewporter-client-protocol.h"
 #include "xdg-decoration-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
+
+#include <math.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -42,8 +48,6 @@ buffer_release(void *data, struct wl_buffer *buffer)
     (void)buffer;
     WlShmBuf *b = data;
     b->busy = 0;
-    if (b->win != NULL)
-        b->win->dirty = 1;
 }
 
 static const struct {
@@ -85,6 +89,15 @@ wl_platform_get_buffer(WlWin *w)
     WlApp *app = w->app;
     if (app->shm == NULL || !w->configured || w->width < 1 || w->height < 1)
         return NULL;
+    double sc = w->scale > 0.0 ? w->scale : 1.0;
+    int pw = (int)(w->width * sc + 0.5);
+    int ph = (int)(w->height * sc + 0.5);
+    if (pw < 1)
+        pw = 1;
+    if (ph < 1)
+        ph = 1;
+    if (w->viewport != NULL)
+        wp_viewport_set_destination(w->viewport, w->width, w->height);
     int slot = -1;
     for (int i = 0; i < 4; i++) {
         WlShmBuf *b = w->bufs[i];
@@ -95,7 +108,7 @@ wl_platform_get_buffer(WlWin *w)
         }
         if (b->busy)
             continue;
-        if (b->w == w->width && b->h == w->height)
+        if (b->w == pw && b->h == ph)
             return b;
         buf_free(b);
         w->bufs[i] = NULL;
@@ -104,8 +117,8 @@ wl_platform_get_buffer(WlWin *w)
     }
     if (slot < 0)
         return NULL;
-    int stride = w->width * 4;
-    size_t size = (size_t)stride * (size_t)w->height;
+    int stride = pw * 4;
+    size_t size = (size_t)stride * (size_t)ph;
     int fd = create_anon_file(size);
     if (fd < 0)
         return NULL;
@@ -120,7 +133,7 @@ wl_platform_get_buffer(WlWin *w)
         close(fd);
         return NULL;
     }
-    struct wl_buffer *wb = wl_shm_pool_create_buffer(pool, 0, w->width, w->height, stride,
+    struct wl_buffer *wb = wl_shm_pool_create_buffer(pool, 0, pw, ph, stride,
                                                      WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);
     close(fd);
@@ -139,11 +152,10 @@ wl_platform_get_buffer(WlWin *w)
     b->data = data;
     b->size = size;
     b->pix = data;
-    b->w = w->width;
-    b->h = w->height;
+    b->w = pw;
+    b->h = ph;
     b->stride = stride;
-    b->surf = cairo_image_surface_create_for_data(data, CAIRO_FORMAT_ARGB32, w->width, w->height,
-                                                  stride);
+    b->surf = cairo_image_surface_create_for_data(data, CAIRO_FORMAT_ARGB32, pw, ph, stride);
     if (b->surf == NULL || cairo_surface_status(b->surf) != CAIRO_STATUS_SUCCESS) {
         if (b->surf != NULL)
             cairo_surface_destroy(b->surf);
@@ -163,6 +175,14 @@ wl_platform_window_destroy(WlWin *w)
 {
     if (w == NULL)
         return;
+    if (w->fscale != NULL) {
+        wp_fractional_scale_v1_destroy(w->fscale);
+        w->fscale = NULL;
+    }
+    if (w->viewport != NULL) {
+        wp_viewport_destroy(w->viewport);
+        w->viewport = NULL;
+    }
     if (w->decoration != NULL) {
         zxdg_toplevel_decoration_v1_destroy(w->decoration);
         w->decoration = NULL;
@@ -186,11 +206,16 @@ wl_platform_window_destroy(WlWin *w)
             w->bufs[i] = NULL;
         }
     }
+    wl_win_back_release(w);
     if (w->app != NULL) {
         if (w->app->pointer_win == w)
             w->app->pointer_win = NULL;
         if (w->app->focus_win == w)
             w->app->focus_win = NULL;
+        if (w->app->ti_win == w)
+            w->app->ti_win = NULL;
+        if (w->app->drag_win == w)
+            w->app->drag_win = NULL;
     }
 }
 
@@ -291,6 +316,26 @@ deco_configure(void *data, struct zxdg_toplevel_decoration_v1 *deco, uint32_t mo
 
 static const struct zxdg_toplevel_decoration_v1_listener deco_listener = {deco_configure};
 
+static void
+fscale_preferred(void *data, struct wp_fractional_scale_v1 *fs, uint32_t scale)
+{
+    (void)fs;
+    WlWin *w = data;
+    if (w == NULL || w->app == NULL || w->app->viewporter == NULL)
+        return;
+    double s = (double)scale / 120.0;
+    if (s < 1.0)
+        s = 1.0;
+    if (s > 4.0)
+        s = 4.0;
+    if (s != w->scale) {
+        w->scale = s;
+        w->dirty = 1;
+    }
+}
+
+static const struct wp_fractional_scale_v1_listener fscale_listener = {fscale_preferred};
+
 void
 wl_win_create_objects(WlWin *w)
 {
@@ -310,6 +355,19 @@ wl_win_create_objects(WlWin *w)
         zxdg_toplevel_decoration_v1_set_mode(w->decoration,
                                              ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     }
+    w->scale = 1.0;
+    if (app->viewporter != NULL) {
+        w->viewport = wp_viewporter_get_viewport(app->viewporter, w->surface);
+        if (w->viewport != NULL)
+            wp_viewport_set_destination(w->viewport, w->width, w->height);
+    }
+    if (app->frac_mgr != NULL && app->viewporter != NULL) {
+        w->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(app->frac_mgr,
+                                                                       w->surface);
+        if (w->fscale != NULL)
+            wp_fractional_scale_v1_add_listener(w->fscale, &fscale_listener, w);
+    }
+    wl_surface_set_buffer_scale(w->surface, 1);
     wl_surface_commit(w->surface);
 }
 
@@ -351,10 +409,10 @@ wl_platform_set_fullscreen(WlWin *w, int on)
     w->dirty = 1;
 }
 
-void
-wl_platform_open_uri(WlApp *app, const char *uri)
+static void
+wl_open_xdg(WlApp *app, const char *uri)
 {
-    if (app == NULL || uri == NULL || !app->config.hyperlinks)
+    if (app == NULL || uri == NULL)
         return;
     pid_t p = fork();
     if (p != 0)
@@ -381,6 +439,161 @@ wl_platform_open_uri(WlApp *app, const char *uri)
         close(app->sig_pipe[1]);
     execlp("xdg-open", "xdg-open", uri, (char *)NULL);
     _exit(127);
+}
+
+/* Öppnar en fillänk med radnummer i redigeraren, annars med xdg-open. */
+void
+wl_platform_open_uri(WlApp *app, const char *uri)
+{
+    if (app == NULL || uri == NULL || !app->config.hyperlinks)
+        return;
+    char path[1024];
+    char edbuf[512];
+    char plus1[32], plus2[32];
+    char *argv[24];
+    int line = 0, col = 0;
+    if (access(uri, F_OK) != 0 && lt_link_edit_target(uri, path, sizeof(path), &line, &col)) {
+        const char *ed = lt_editor_choice(app->config.editor);
+        if (ed != NULL && strlen(ed) < sizeof(edbuf)) {
+            memcpy(edbuf, ed, strlen(ed) + 1);
+            if (lt_editor_args(edbuf, path, line, col, plus1, sizeof(plus1), plus2,
+                               sizeof(plus2), argv, 24) > 0) {
+                pid_t p = fork();
+                if (p == 0) {
+                    setsid();
+                    int dn = open("/dev/null", O_RDWR);
+                    if (dn >= 0) {
+                        dup2(dn, 0);
+                        dup2(dn, 1);
+                        dup2(dn, 2);
+                        if (dn > 2)
+                            close(dn);
+                    }
+                    if (app->dpy != NULL) {
+                        int wfd = wl_display_get_fd(app->dpy);
+                        if (wfd > 2)
+                            close(wfd);
+                    }
+                    if (app->listen_fd > 2)
+                        close(app->listen_fd);
+                    if (app->sig_pipe[0] > 2)
+                        close(app->sig_pipe[0]);
+                    if (app->sig_pipe[1] > 2)
+                        close(app->sig_pipe[1]);
+                    execvp(argv[0], argv);
+                    _exit(127);
+                }
+                return;
+            }
+        }
+    }
+    wl_open_xdg(app, uri);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Inmatningsmetod via text-input-v3                                         */
+/* ------------------------------------------------------------------------- */
+
+static void
+ti_enter(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface)
+{
+    (void)ti;
+    WlApp *app = data;
+    WlWin *w = wl_find_win(app, surface);
+    app->ti_win = w;
+    if (w != NULL)
+        wl_text_input_sync(w);
+}
+
+static void
+ti_leave(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface)
+{
+    (void)ti;
+    (void)surface;
+    WlApp *app = data;
+    if (app->ti_win != NULL) {
+        app->ti_win = NULL;
+        wl_text_input_off(app);
+    }
+}
+
+static void
+ti_preedit(void *data, struct zwp_text_input_v3 *ti, const char *text, int32_t cb, int32_t ce)
+{
+    (void)data;
+    (void)ti;
+    (void)text;
+    (void)cb;
+    (void)ce;
+}
+
+static void
+ti_commit(void *data, struct zwp_text_input_v3 *ti, const char *text)
+{
+    (void)ti;
+    WlApp *app = data;
+    if (app->focus_win != NULL && text != NULL && text[0] != '\0')
+        wl_win_commit_text(app->focus_win, text);
+}
+
+static void
+ti_delete(void *data, struct zwp_text_input_v3 *ti, uint32_t before, uint32_t after)
+{
+    (void)data;
+    (void)ti;
+    (void)before;
+    (void)after;
+}
+
+static void
+ti_done(void *data, struct zwp_text_input_v3 *ti, uint32_t serial)
+{
+    (void)data;
+    (void)ti;
+    (void)serial;
+}
+
+static const struct zwp_text_input_v3_listener ti_listener = {
+    .enter = ti_enter,
+    .leave = ti_leave,
+    .preedit_string = ti_preedit,
+    .commit_string = ti_commit,
+    .delete_surrounding_text = ti_delete,
+    .done = ti_done,
+};
+
+void
+wl_text_input_sync(WlWin *w)
+{
+    if (w == NULL || w->app == NULL || w->app->text_input == NULL)
+        return;
+    WlApp *app = w->app;
+    int px = 0, py = 0, pw = 1, ph = w->ch > 0 ? w->ch : 16;
+    if (w->active != NULL && w->active_tab != NULL) {
+        Term *T = &w->active->term;
+        WlPane *p = w->active->pane;
+        if (p != NULL) {
+            px = p->gx + T->cx * w->cw;
+            py = p->gy + T->cy * w->ch;
+            pw = w->cw > 0 ? w->cw : 1;
+        }
+    }
+    zwp_text_input_v3_enable(app->text_input);
+    zwp_text_input_v3_set_content_type(app->text_input, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
+                                       ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_TERMINAL);
+    zwp_text_input_v3_set_cursor_rectangle(app->text_input, px, py, pw, ph);
+    zwp_text_input_v3_commit(app->text_input);
+    wl_display_flush(app->dpy);
+}
+
+void
+wl_text_input_off(WlApp *app)
+{
+    if (app == NULL || app->text_input == NULL)
+        return;
+    zwp_text_input_v3_disable(app->text_input);
+    zwp_text_input_v3_commit(app->text_input);
+    wl_display_flush(app->dpy);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -444,6 +657,8 @@ offer_offer(void *data, struct wl_data_offer *offer, const char *mime)
     if (strcmp(mime, "text/plain;charset=utf-8") == 0 || strcmp(mime, "UTF8_STRING") == 0 ||
         strcmp(mime, "text/plain") == 0 || strcmp(mime, "TEXT") == 0)
         o->utf8 = 1;
+    else if (strcmp(mime, "text/uri-list") == 0)
+        o->uris = 1;
 }
 
 static const struct wl_data_offer_listener offer_listener = {
@@ -451,15 +666,22 @@ static const struct wl_data_offer_listener offer_listener = {
 };
 
 static void
+offer_free(WlOffer *o)
+{
+    if (o == NULL)
+        return;
+    if (o->offer != NULL)
+        wl_data_offer_destroy(o->offer);
+    free(o);
+}
+
+static void
 dd_data_offer(void *data, struct wl_data_device *dd, struct wl_data_offer *offer)
 {
     (void)dd;
     WlApp *app = data;
-    if (app->offer != NULL) {
-        wl_data_offer_destroy(app->offer->offer);
-        free(app->offer);
-        app->offer = NULL;
-    }
+    offer_free(app->pending_offer);
+    app->pending_offer = NULL;
     WlOffer *o = calloc(1, sizeof(*o));
     if (o == NULL) {
         wl_data_offer_destroy(offer);
@@ -468,32 +690,53 @@ dd_data_offer(void *data, struct wl_data_device *dd, struct wl_data_offer *offer
     o->app = app;
     o->offer = offer;
     wl_data_offer_add_listener(offer, &offer_listener, o);
-    app->offer = o;
+    app->pending_offer = o;
 }
 
 static void
-dd_noop(void *data, struct wl_data_device *dd)
+dd_leave(void *data, struct wl_data_device *dd)
 {
-    (void)data;
     (void)dd;
+    WlApp *app = data;
+    offer_free(app->drag_offer);
+    app->drag_offer = NULL;
+    app->drag_win = NULL;
 }
 
 static void
-dd_noop_offer(void *data, struct wl_data_device *dd, uint32_t serial, struct wl_surface *s,
-               wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *offer)
+dd_enter(void *data, struct wl_data_device *dd, uint32_t serial, struct wl_surface *s,
+          wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *offer)
 {
-    (void)data;
     (void)dd;
-    (void)serial;
-    (void)s;
     (void)x;
     (void)y;
-    if (offer != NULL)
-        wl_data_offer_destroy(offer);
+    WlApp *app = data;
+    WlWin *w = s != NULL ? wl_find_win(app, s) : NULL;
+    offer_free(app->drag_offer);
+    app->drag_offer = NULL;
+    app->drag_win = w;
+    if (app->pending_offer != NULL && app->pending_offer->offer == offer) {
+        app->drag_offer = app->pending_offer;
+        app->pending_offer = NULL;
+    } else if (offer != NULL && app->pending_offer == NULL) {
+        WlOffer *o = calloc(1, sizeof(*o));
+        if (o != NULL) {
+            o->app = app;
+            o->offer = offer;
+            wl_data_offer_add_listener(offer, &offer_listener, o);
+            app->drag_offer = o;
+        }
+    }
+    if (app->drag_offer != NULL) {
+        const char *mime = app->drag_offer->uris ? "text/uri-list" :
+                           (app->drag_offer->utf8 ? "text/plain;charset=utf-8" : NULL);
+        if (mime != NULL)
+            wl_data_offer_accept(app->drag_offer->offer, serial, mime);
+    }
 }
 
 static void
-dd_noop_motion(void *data, struct wl_data_device *dd, uint32_t time, wl_fixed_t x, wl_fixed_t y)
+dd_motion(void *data, struct wl_data_device *dd, uint32_t time, wl_fixed_t x, wl_fixed_t y)
 {
     (void)data;
     (void)dd;
@@ -502,26 +745,118 @@ dd_noop_motion(void *data, struct wl_data_device *dd, uint32_t time, wl_fixed_t 
     (void)y;
 }
 
+static size_t
+read_pipe_all(int fd, char **out)
+{
+    size_t cap = 4096, len = 0;
+    char *buf = malloc(cap);
+    if (buf == NULL) {
+        *out = NULL;
+        return 0;
+    }
+    uint64_t deadline = now_ms() + 1500;
+    for (;;) {
+        uint64_t now = now_ms();
+        if (now >= deadline)
+            break;
+        struct pollfd pf = {fd, POLLIN, 0};
+        int pr = poll(&pf, 1, (int)(deadline - now));
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pr == 0)
+            break;
+        if (len + 4096 > cap) {
+            if (cap >= 8u * 1024u * 1024u)
+                break;
+            size_t ncap = cap * 2;
+            char *nb = realloc(buf, ncap);
+            if (nb == NULL)
+                break;
+            buf = nb;
+            cap = ncap;
+        }
+        ssize_t n = read(fd, buf + len, cap - len - 1);
+        if (n > 0) {
+            len += (size_t)n;
+            continue;
+        }
+        if (n == 0)
+            break;
+        if (errno == EINTR)
+            continue;
+        break;
+    }
+    buf[len] = '\0';
+    *out = buf;
+    return len;
+}
+
+static void
+dd_drop(void *data, struct wl_data_device *dd)
+{
+    (void)dd;
+    WlApp *app = data;
+    WlOffer *o = app->drag_offer;
+    WlWin *w = app->drag_win;
+    app->drag_offer = NULL;
+    app->drag_win = NULL;
+    if (o == NULL)
+        return;
+    const char *mime = o->uris ? "text/uri-list" :
+                       (o->utf8 ? "text/plain;charset=utf-8" : NULL);
+    int uris = o->uris;
+    int p[2];
+    if (mime == NULL || pipe(p) != 0) {
+        offer_free(o);
+        return;
+    }
+    wl_data_offer_accept(o->offer, app->input_serial, mime);
+    wl_data_offer_receive(o->offer, mime, p[1]);
+    wl_display_flush(app->dpy);
+    close(p[1]);
+    char *buf = NULL;
+    size_t len = read_pipe_all(p[0], &buf);
+    close(p[0]);
+    if (wl_proxy_get_version((struct wl_proxy *)o->offer) >= WL_DATA_OFFER_FINISH_SINCE_VERSION)
+        wl_data_offer_finish(o->offer);
+    offer_free(o);
+    if (len > 0 && buf != NULL && w != NULL) {
+        if (uris) {
+            int lines = 0;
+            char *txt = lt_uris_to_paste(buf, len, &lines);
+            if (txt != NULL && lines > 0)
+                wl_win_paste_text(w, txt, strlen(txt));
+            free(txt);
+        } else {
+            wl_win_paste_text(w, buf, len);
+        }
+    }
+    free(buf);
+}
+
 static void
 dd_selection(void *data, struct wl_data_device *dd, struct wl_data_offer *offer)
 {
     (void)dd;
     WlApp *app = data;
     if (offer == NULL) {
-        if (app->offer != NULL) {
-            wl_data_offer_destroy(app->offer->offer);
-            free(app->offer);
-            app->offer = NULL;
-        }
+        offer_free(app->offer);
+        app->offer = NULL;
         return;
     }
     if (app->offer != NULL && app->offer->offer == offer)
         return;
-    /* Oväntad erbjudande utan känd mime-lista: spara ändå. */
-    if (app->offer != NULL) {
-        wl_data_offer_destroy(app->offer->offer);
-        free(app->offer);
+    if (app->pending_offer != NULL && app->pending_offer->offer == offer) {
+        offer_free(app->offer);
+        app->offer = app->pending_offer;
+        app->pending_offer = NULL;
+        return;
     }
+    offer_free(app->offer);
+    app->offer = NULL;
     WlOffer *o = calloc(1, sizeof(*o));
     if (o == NULL) {
         wl_data_offer_destroy(offer);
@@ -536,10 +871,10 @@ dd_selection(void *data, struct wl_data_device *dd, struct wl_data_offer *offer)
 
 static const struct wl_data_device_listener dd_listener = {
     .data_offer = dd_data_offer,
-    .enter = dd_noop_offer,
-    .leave = dd_noop,
-    .motion = dd_noop_motion,
-    .drop = dd_noop,
+    .enter = dd_enter,
+    .leave = dd_leave,
+    .motion = dd_motion,
+    .drop = dd_drop,
     .selection = dd_selection,
 };
 
@@ -597,61 +932,192 @@ wl_clipboard_paste(WlWin *w)
         wl_data_offer_receive(o->offer, "text/plain;charset=utf-8", p[1]);
         wl_display_flush(app->dpy);
         close(p[1]);
-        size_t cap = 4096, len = 0;
-        char *buf = malloc(cap);
-        if (buf == NULL) {
-            close(p[0]);
-            wl_data_offer_destroy(o->offer);
-            free(o);
-            return;
-        }
-        uint64_t deadline = now_ms() + 1500;
-        for (;;) {
-            uint64_t now = now_ms();
-            if (now >= deadline)
-                break;
-            struct pollfd pf = {p[0], POLLIN, 0};
-            int pr = poll(&pf, 1, (int)(deadline - now));
-            if (pr < 0) {
-                if (errno == EINTR)
-                    continue;
-                break;
-            }
-            if (pr == 0)
-                break;
-            if (len + 4096 > cap) {
-                if (cap >= 8u * 1024u * 1024u)
-                    break;
-                size_t ncap = cap * 2;
-                char *nb = realloc(buf, ncap);
-                if (nb == NULL)
-                    break;
-                buf = nb;
-                cap = ncap;
-            }
-            ssize_t n = read(p[0], buf + len, cap - len - 1);
-            if (n > 0) {
-                len += (size_t)n;
-                continue;
-            }
-            if (n == 0)
-                break;
-            if (errno == EINTR)
-                continue;
-            break;
-        }
+        char *buf = NULL;
+        size_t len = read_pipe_all(p[0], &buf);
         close(p[0]);
         wl_data_offer_destroy(o->offer);
         free(o);
-        if (len > 0) {
-            buf[len] = '\0';
+        if (len > 0 && buf != NULL)
             wl_win_paste_text(w, buf, len);
-        }
         free(buf);
         return;
     }
     if (app->owns_clipboard && app->clip_text != NULL && app->clip_len > 0)
         wl_win_paste_text(w, app->clip_text, (size_t)app->clip_len);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Primärval via wp_primary_selection_unstable_v1                            */
+/* ------------------------------------------------------------------------- */
+
+static void
+pso_offer(void *data, struct zwp_primary_selection_offer_v1 *offer, const char *mime)
+{
+    (void)offer;
+    WlPrimOffer *o = data;
+    if (mime == NULL)
+        return;
+    if (strcmp(mime, "text/plain;charset=utf-8") == 0 || strcmp(mime, "UTF8_STRING") == 0 ||
+        strcmp(mime, "text/plain") == 0 || strcmp(mime, "TEXT") == 0)
+        o->utf8 = 1;
+}
+
+static const struct zwp_primary_selection_offer_v1_listener pso_listener = {
+    .offer = pso_offer,
+};
+
+static void
+ps_offer_free(WlPrimOffer *o)
+{
+    if (o == NULL)
+        return;
+    if (o->offer != NULL)
+        zwp_primary_selection_offer_v1_destroy(o->offer);
+    free(o);
+}
+
+static void
+psd_data_offer(void *data, struct zwp_primary_selection_device_v1 *dev,
+               struct zwp_primary_selection_offer_v1 *offer)
+{
+    (void)dev;
+    WlApp *app = data;
+    ps_offer_free(app->prim_offer);
+    app->prim_offer = NULL;
+    WlPrimOffer *o = calloc(1, sizeof(*o));
+    if (o == NULL) {
+        zwp_primary_selection_offer_v1_destroy(offer);
+        return;
+    }
+    o->app = app;
+    o->offer = offer;
+    zwp_primary_selection_offer_v1_add_listener(offer, &pso_listener, o);
+    app->prim_offer = o;
+}
+
+static void
+psd_selection(void *data, struct zwp_primary_selection_device_v1 *dev,
+              struct zwp_primary_selection_offer_v1 *offer)
+{
+    (void)dev;
+    WlApp *app = data;
+    if (offer == NULL) {
+        ps_offer_free(app->prim_offer);
+        app->prim_offer = NULL;
+        return;
+    }
+    if (app->prim_offer != NULL && app->prim_offer->offer == offer)
+        return;
+    /* Erbjudandet skapas i data_offer; okänt erbjudande ignoreras. */
+}
+
+static const struct zwp_primary_selection_device_v1_listener psd_listener = {
+    .data_offer = psd_data_offer,
+    .selection = psd_selection,
+};
+
+static void
+pss_send(void *data, struct zwp_primary_selection_source_v1 *src, const char *mime, int32_t fd)
+{
+    (void)src;
+    (void)mime;
+    WlApp *app = data;
+    const char *p = app->prim_text != NULL ? app->prim_text : "";
+    size_t len = app->prim_len > 0 ? (size_t)app->prim_len : 0;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, p + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        break;
+    }
+    close(fd);
+}
+
+static void
+pss_cancelled(void *data, struct zwp_primary_selection_source_v1 *src)
+{
+    WlApp *app = data;
+    if (app->prim_source == src) {
+        app->prim_source = NULL;
+        app->owns_prim = 0;
+    }
+    zwp_primary_selection_source_v1_destroy(src);
+}
+
+static const struct zwp_primary_selection_source_v1_listener pss_listener = {
+    .send = pss_send,
+    .cancelled = pss_cancelled,
+};
+
+void
+wl_primary_selection_set(WlApp *app, const char *txt, int len)
+{
+    if (app == NULL || app->prim_device == NULL || app->prim_mgr == NULL || txt == NULL ||
+        len <= 0)
+        return;
+    char *copy = malloc((size_t)len + 1);
+    if (copy == NULL)
+        return;
+    memcpy(copy, txt, (size_t)len);
+    copy[len] = '\0';
+    if (app->prim_source != NULL) {
+        zwp_primary_selection_source_v1_destroy(app->prim_source);
+        app->prim_source = NULL;
+    }
+    free(app->prim_text);
+    app->prim_text = copy;
+    app->prim_len = len;
+    ps_offer_free(app->prim_offer);
+    app->prim_offer = NULL;
+    struct zwp_primary_selection_source_v1 *src =
+        zwp_primary_selection_device_manager_v1_create_source(app->prim_mgr);
+    if (src == NULL)
+        return;
+    zwp_primary_selection_source_v1_add_listener(src, &pss_listener, app);
+    zwp_primary_selection_source_v1_offer(src, "text/plain;charset=utf-8");
+    zwp_primary_selection_source_v1_offer(src, "UTF8_STRING");
+    zwp_primary_selection_source_v1_offer(src, "text/plain");
+    app->prim_source = src;
+    app->owns_prim = 1;
+    zwp_primary_selection_device_v1_set_selection(app->prim_device, src, app->input_serial);
+    wl_display_flush(app->dpy);
+}
+
+void
+wl_primary_selection_paste(WlWin *w)
+{
+    if (w == NULL || w->active == NULL)
+        return;
+    WlApp *app = w->app;
+    if (app->prim_offer != NULL) {
+        int p[2];
+        if (pipe(p) != 0)
+            return;
+        WlPrimOffer *o = app->prim_offer;
+        app->prim_offer = NULL;
+        zwp_primary_selection_offer_v1_receive(o->offer, "text/plain;charset=utf-8", p[1]);
+        wl_display_flush(app->dpy);
+        close(p[1]);
+        char *buf = NULL;
+        size_t len = read_pipe_all(p[0], &buf);
+        close(p[0]);
+        zwp_primary_selection_offer_v1_destroy(o->offer);
+        free(o);
+        if (len > 0 && buf != NULL)
+            wl_win_paste_text(w, buf, len);
+        free(buf);
+        return;
+    }
+    if (app->owns_prim && app->prim_text != NULL && app->prim_len > 0) {
+        wl_win_paste_text(w, app->prim_text, (size_t)app->prim_len);
+        return;
+    }
+    wl_clipboard_paste(w);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -970,6 +1436,20 @@ registry_global(void *data, struct wl_registry *reg, uint32_t name, const char *
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         if (app->ddm == NULL)
             app->ddm = wl_registry_bind(reg, name, &wl_data_device_manager_interface, 1);
+    } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0) {
+        if (app->ti_mgr == NULL)
+            app->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
+    } else if (strcmp(iface, wp_viewporter_interface.name) == 0) {
+        if (app->viewporter == NULL)
+            app->viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface, 1);
+    } else if (strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0) {
+        if (app->frac_mgr == NULL)
+            app->frac_mgr = wl_registry_bind(reg, name,
+                                             &wp_fractional_scale_manager_v1_interface, 1);
+    } else if (strcmp(iface, zwp_primary_selection_device_manager_v1_interface.name) == 0) {
+        if (app->prim_mgr == NULL)
+            app->prim_mgr = wl_registry_bind(reg, name,
+                                             &zwp_primary_selection_device_manager_v1_interface, 1);
     }
 }
 
@@ -1244,6 +1724,7 @@ print_help(void)
                "  -d, --directory=KATALOG     Starta i den här katalogen\n"
                "  -e, --execute               Kör ett kommando i stället för skalet; resten av argumenten blir kommandot\n"
                "      --no-restore            Återställ inte föregående session\n"
+               "      --migrate-config        Visa hur konfigurationen skulle migreras (torrkörning)\n"
                "  -h, --help                  Visa den här hjälpen\n"
                "  -V, --version               Visa version och avsluta\n"
                "\n"
@@ -1263,6 +1744,7 @@ print_help(void)
                "  -d, --directory=DIR         Start in this directory\n"
                "  -e, --execute               Run a command instead of the shell; the rest of the arguments become the command\n"
                "      --no-restore            Do not restore the previous session\n"
+               "      --migrate-config        Show how the configuration would be migrated (dry run)\n"
                "  -h, --help                  Show this help\n"
                "  -V, --version               Show version and exit\n"
                "\n"
@@ -1284,6 +1766,19 @@ main(int argc, char **argv)
     if (slash != NULL && slash[1] != '\0')
         g_prog = slash + 1;
 
+    for (int i = 1; i < argc; i++) {
+        char *a = argv[i];
+        if (strcmp(a, "--migrate-config") == 0) {
+            char out[8192];
+            int r = config_migrate_dry_run(out, sizeof(out));
+            fputs(out, stdout);
+            return r < 0 ? 1 : 0;
+        }
+        if (strcmp(a, "--") == 0 || strcmp(a, "-e") == 0 || strcmp(a, "--execute") == 0)
+            break;
+        if ((strcmp(a, "-d") == 0 || strcmp(a, "--directory") == 0) && i + 1 < argc)
+            i++;
+    }
     Config bootcfg;
     config_load(&bootcfg);
     i18n_init(bootcfg.language);
@@ -1411,6 +1906,17 @@ main(int argc, char **argv)
         app.data_device = wl_data_device_manager_get_data_device(app.ddm, app.seat);
         wl_data_device_add_listener(app.data_device, &dd_listener, &app);
     }
+    if (app.ti_mgr != NULL && app.seat != NULL) {
+        app.text_input = zwp_text_input_manager_v3_get_text_input(app.ti_mgr, app.seat);
+        if (app.text_input != NULL)
+            zwp_text_input_v3_add_listener(app.text_input, &ti_listener, &app);
+    }
+    if (app.prim_mgr != NULL && app.seat != NULL) {
+        app.prim_device = zwp_primary_selection_device_manager_v1_get_device(app.prim_mgr,
+                                                                             app.seat);
+        if (app.prim_device != NULL)
+            zwp_primary_selection_device_v1_add_listener(app.prim_device, &psd_listener, &app);
+    }
     app.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     wl_gfx_init(&app);
     app.theme = theme_get(app.config.theme);
@@ -1522,8 +2028,11 @@ main(int argc, char **argv)
         /* Markörblinkning. */
         now = now_ms();
         int blink = !app.config.cursor_blink || ((now / 500) & 1) == 0;
-        for (WlWin *w = app.windows; w != NULL; w = w->next)
+        for (WlWin *w = app.windows; w != NULL; w = w->next) {
             wl_win_tick(w, blink);
+            if (lt_bell_tick(&w->bell_until, (long long)now) == 2)
+                w->dirty = 1;
+        }
 
         /* Rita om fönster som behöver det. */
         {
@@ -1532,7 +2041,13 @@ main(int argc, char **argv)
                 WlWin *next = w->next;
                 int shot_due = dump != NULL && dump[0] != '\0' && !w->shot_taken &&
                                nowp >= dump_at;
-                if ((w->dirty || shot_due) && w->configured && !w->closed) {
+                int sync_hold = w->active != NULL && term_sync_blocked(&w->active->term);
+                if (shot_due) {
+                    w->dirty = 1;
+                    w->dmg_w = 0;
+                }
+                if ((shot_due || ((w->dirty || w->dmg_w > 0) && !sync_hold)) &&
+                    w->configured && !w->closed) {
                     WlShmBuf *b = wl_platform_get_buffer(w);
                     if (b != NULL) {
                         wl_win_paint(w, b);
@@ -1543,7 +2058,8 @@ main(int argc, char **argv)
                                 app.running = 0;
                         }
                         wl_surface_attach(w->surface, b->buffer, 0, 0);
-                        wl_surface_damage(w->surface, 0, 0, w->width, w->height);
+                        wl_surface_damage(w->surface, w->last_lx, w->last_ly, w->last_lw,
+                                          w->last_lh);
                         wl_surface_commit(w->surface);
                         b->busy = 1;
                     }
@@ -1606,6 +2122,15 @@ main(int argc, char **argv)
             if (d < timeout)
                 timeout = (int)d;
         }
+        for (WlWin *w = app.windows; w != NULL; w = w->next) {
+            if (w->bell_until > (long long)now) {
+                int64_t d = w->bell_until - (long long)now;
+                if (d < 1)
+                    d = 1;
+                if (d < timeout)
+                    timeout = (int)d;
+            }
+        }
         int pr = poll(sp, (nfds_t)spn, timeout);
         if (pr < 0 && errno != EINTR)
             app.running = 0;
@@ -1627,6 +2152,30 @@ main(int argc, char **argv)
         free(app.offer);
         app.offer = NULL;
     }
+    offer_free(app.pending_offer);
+    offer_free(app.drag_offer);
+    app.pending_offer = NULL;
+    app.drag_offer = NULL;
+    if (app.text_input != NULL) {
+        zwp_text_input_v3_destroy(app.text_input);
+        app.text_input = NULL;
+    }
+    if (app.prim_source != NULL) {
+        zwp_primary_selection_source_v1_destroy(app.prim_source);
+        app.prim_source = NULL;
+    }
+    ps_offer_free(app.prim_offer);
+    app.prim_offer = NULL;
+    if (app.prim_device != NULL)
+        zwp_primary_selection_device_v1_destroy(app.prim_device);
+    if (app.ti_mgr != NULL)
+        zwp_text_input_manager_v3_destroy(app.ti_mgr);
+    if (app.prim_mgr != NULL)
+        zwp_primary_selection_device_manager_v1_destroy(app.prim_mgr);
+    if (app.viewporter != NULL)
+        wp_viewporter_destroy(app.viewporter);
+    if (app.frac_mgr != NULL)
+        wp_fractional_scale_manager_v1_destroy(app.frac_mgr);
     if (app.data_device != NULL)
         wl_data_device_destroy(app.data_device);
     if (app.keyboard != NULL)
@@ -1656,6 +2205,8 @@ main(int argc, char **argv)
         xkb_context_unref(app.xkb_ctx);
     free(app.clip_text);
     app.clip_text = NULL;
+    free(app.prim_text);
+    app.prim_text = NULL;
     wl_display_flush(app.dpy);
     wl_display_disconnect(app.dpy);
     if (app.sig_pipe[0] >= 0)

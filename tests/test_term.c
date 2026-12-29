@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
 
 static int g_fail = 0;
 static int g_run = 0;
@@ -327,7 +329,7 @@ test_scrollback_and_keys(void)
     term_key(&t, XK_Up, NULL, 0, 0);
     CHECK(t.out_len == 3 && memcmp(t.out, "\x1bOA", 3) == 0);
     t.out_len = 0;
-    feed(&t, "\x1b[>4;2m"); /* okänd modifierare ignoreras */
+    feed(&t, "\x1b[>4;9m"); /* okänd nivå ignoreras */
     term_key(&t, XK_a, "a", 1, TM_CTRL);
     CHECK(t.out_len == 1 && t.out[0] == 0x01);
     term_free(&t);
@@ -370,6 +372,503 @@ test_prompt_output(void)
     term_free(&t);
 }
 
+static int
+has_line(Term *t, const char *want)
+{
+    long n = term_line_count(t);
+    for (long L = 0; L < n; L++) {
+        if (line_is(t, L, want))
+            return 1;
+    }
+    return 0;
+}
+
+static void
+test_reflow(void)
+{
+    Term t;
+    term_init(&t, 10, 4, 20);
+    feed(&t, "abcdefghijklmno");
+    CHECK(line_is(&t, 0, "abcdefghij"));
+    CHECK(line_is(&t, 1, "klmno"));
+    CHECK(t.cx == 5 && t.cy == 1);
+    term_set_size(&t, 20, 4);
+    CHECK(line_is(&t, 0, "abcdefghijklmno"));
+    CHECK(t.cx == 15 && t.cy == 0);
+    term_set_size(&t, 10, 4);
+    CHECK(line_is(&t, 0, "abcdefghij"));
+    CHECK(line_is(&t, 1, "klmno"));
+    CHECK(t.cx == 5 && t.cy == 1);
+    term_free(&t);
+
+    /* En hård radbrytning slås inte ihop med nästa rad. */
+    term_init(&t, 10, 4, 20);
+    feed(&t, "abc\r\ndef");
+    term_set_size(&t, 20, 4);
+    CHECK(line_is(&t, 0, "abc"));
+    CHECK(line_is(&t, 1, "def"));
+    term_free(&t);
+
+    /* Breda tecken flyttas hela till nästa rad. */
+    term_init(&t, 7, 3, 10);
+    feed(&t, "abcd\xE4\xB8\xAD" "ef"); /* abcd, 中, ef */
+    term_set_size(&t, 4, 3);
+    CHECK(line_is(&t, 0, "abcd"));
+    CHECK(line_is(&t, 1, "中ef"));
+    term_set_size(&t, 7, 3);
+    CHECK(line_is(&t, 0, "abcd中e"));
+    CHECK(line_is(&t, 1, "f"));
+    term_free(&t);
+
+    /* Scrollback och komprimerade rader följer också med. */
+    term_init(&t, 8, 3, 40);
+    feed(&t, "0123456789ABCDEF\r\nsecond line\r\n");
+    term_compact(&t, 1000);
+    term_set_size(&t, 16, 3);
+    CHECK(has_line(&t, "0123456789ABCDEF"));
+    CHECK(has_line(&t, "second line"));
+    term_free(&t);
+
+    /* Markeringen följer texten vid reflow. */
+    term_init(&t, 10, 4, 10);
+    feed(&t, "abcdefghijklmno");
+    term_sel_start(&t, 1, 0, 0);
+    term_sel_update(&t, 1, 4);
+    term_set_size(&t, 20, 4);
+    char *txt = NULL;
+    int len = term_sel_text(&t, &txt);
+    CHECK(len == 5 && txt != NULL && memcmp(txt, "klmno", 5) == 0);
+    free(txt);
+    term_free(&t);
+}
+
+static void
+test_sync_output(void)
+{
+    Term t;
+    term_init(&t, 20, 5, 10);
+    feed(&t, "\x1b[?2026h");
+    CHECK(t.sync_output == 1);
+    CHECK(term_sync_blocked(&t));
+    t.out_len = 0;
+    feed(&t, "\x1b[?2026$p");
+    CHECK(t.out != NULL &&
+          memmem(t.out, (size_t)t.out_len, "\x1b[?2026;1$y", 11) != NULL);
+    feed(&t, "\x1b[?2026l");
+    CHECK(t.sync_output == 0 && !term_sync_blocked(&t));
+    term_free(&t);
+}
+
+static void
+test_drop_helpers(void)
+{
+    char *q = lt_shell_quote("/tmp/a.txt");
+    CHECK(q != NULL && strcmp(q, "/tmp/a.txt") == 0);
+    free(q);
+    q = lt_shell_quote("/tmp/my file.txt");
+    CHECK(q != NULL && strcmp(q, "'/tmp/my file.txt'") == 0);
+    free(q);
+    q = lt_shell_quote("it's");
+    CHECK(q != NULL && strcmp(q, "'it'\\''s'") == 0);
+    free(q);
+    q = lt_shell_quote("");
+    CHECK(q != NULL && strcmp(q, "''") == 0);
+    free(q);
+
+    const char *list =
+        "# kommentar\r\nfile:///tmp/my%20file.txt\r\nfile://localhost/tmp/b.txt\r\n";
+    int lines = 0;
+    char *txt = lt_uris_to_paste(list, strlen(list), &lines);
+    CHECK(lines == 2);
+    CHECK(txt != NULL && strcmp(txt, "'/tmp/my file.txt'\n/tmp/b.txt") == 0);
+    free(txt);
+    txt = lt_uris_to_paste("", 0, &lines);
+    CHECK(txt != NULL && lines == 0 && txt[0] == '\0');
+    free(txt);
+}
+
+static void
+test_key_protocols(void)
+{
+    Term t;
+    term_init(&t, 20, 4, 10);
+    t.out_len = 0;
+    term_key(&t, 'a', "a", 1, TM_CTRL);
+    CHECK(t.out != NULL && t.out_len == 1 && t.out[0] == 0x01);
+
+    feed(&t, "\x1b[>1u");
+    CHECK(t.kitty_flags == 1);
+    t.out_len = 0;
+    term_key(&t, 'a', "a", 1, TM_CTRL);
+    CHECK(t.out != NULL && memmem(t.out, (size_t)t.out_len, "\x1b[97;5u", 7) != NULL);
+    t.out_len = 0;
+    term_key(&t, 'a', "a", 1, 0);
+    CHECK(t.out != NULL && memmem(t.out, (size_t)t.out_len, "\x1b[97u", 5) != NULL);
+
+    feed(&t, "\x1b[>8;2u");
+    CHECK(t.kitty_flags == 9);
+    t.out_len = 0;
+    term_key(&t, 'b', "b", 1, 0);
+    CHECK(t.out != NULL && memmem(t.out, (size_t)t.out_len, "\x1b[98u", 5) != NULL);
+    t.out_len = 0;
+    feed(&t, "\x1b[?u");
+    CHECK(t.out != NULL && memmem(t.out, (size_t)t.out_len, "\x1b[?9u", 5) != NULL);
+    feed(&t, "\x1b[<1u");
+    CHECK(t.kitty_flags == 0);
+
+    feed(&t, "\x1b[>4;1m");
+    CHECK(t.modify_other_keys == 1);
+    t.out_len = 0;
+    term_key(&t, 'a', "a", 1, TM_CTRL);
+    CHECK(t.out != NULL && memmem(t.out, (size_t)t.out_len, "\x1b[27;5;97~", 10) != NULL);
+    t.out_len = 0;
+    feed(&t, "\x1b[?4m");
+    CHECK(t.out != NULL && memmem(t.out, (size_t)t.out_len, "\x1b[>4;1m", 7) != NULL);
+    feed(&t, "\x1b[>4;0m");
+    CHECK(t.modify_other_keys == 0);
+    t.out_len = 0;
+    term_key(&t, 'a', "a", 1, 0);
+    CHECK(t.out != NULL && t.out_len == 1 && t.out[0] == 'a');
+    term_free(&t);
+}
+
+static void
+test_osc52_stream(void)
+{
+    Term t;
+    term_init(&t, 20, 4, 10);
+    CHECK(t.osc52_max == 65536);
+    size_t blen = 9000;
+    char *b64 = malloc(blen + 1);
+    char *seq = malloc(blen + 32);
+    CHECK(b64 != NULL && seq != NULL);
+    for (size_t i = 0; i < blen; i++)
+        b64[i] = "QUJD"[i % 4];
+    b64[blen] = '\0';
+    snprintf(seq, blen + 32, "\x1b]52;c;%s\x1b\\", b64);
+    feed(&t, seq);
+    CHECK(t.clip_req != NULL && t.clip_req_len == 6750);
+    CHECK(t.clip_req != NULL && memcmp(t.clip_req, "AB", 2) == 0);
+
+    term_set_osc52_max(&t, 1024);
+    free(t.clip_req);
+    t.clip_req = NULL;
+    t.clip_req_len = 0;
+    feed(&t, seq);
+    CHECK(t.clip_req == NULL);
+
+    term_set_osc52_max(&t, 4096);
+    feed(&t, "\x1b]52;c;QUJD\x1b\\");
+    CHECK(t.clip_req != NULL && t.clip_req_len == 3);
+    free(b64);
+    free(seq);
+    term_free(&t);
+}
+
+static void
+test_emoji_art(void)
+{
+    const char *const *rows = NULL;
+    CHECK(lt_emoji_art(0x1F600, &rows) && rows != NULL && strlen(rows[0]) == 16);
+    CHECK(!lt_emoji_art('A', &rows));
+    CHECK(lt_emoji_pixel('Y') == 0xffcc33);
+    CHECK(lt_emoji_pixel('.') == 0);
+}
+
+
+static void
+test_block_selection(void)
+{
+    Term t;
+    term_init(&t, 10, 3, 10);
+    feed(&t, "AB\xe4\xb8\xad" "CD\r\nxy\r\n");
+    term_sel_start(&t, 0, 0, 3);
+    term_sel_update(&t, 1, 3);
+    char *out = NULL;
+    int n = term_sel_text(&t, &out);
+    CHECK(n > 0 && out != NULL);
+    if (out != NULL) {
+        CHECK(strcmp(out, "AB\xe4\xb8\xad" "\nxy  ") == 0);
+        free(out);
+        out = NULL;
+    }
+    /* Val på en kort rad och en tom rad padderas med blanksteg. */
+    term_sel_start(&t, 1, 0, 3);
+    term_sel_update(&t, 2, 2);
+    n = term_sel_text(&t, &out);
+    CHECK(n > 0 && out != NULL);
+    if (out != NULL) {
+        CHECK(strcmp(out, "xy \n   ") == 0);
+        free(out);
+        out = NULL;
+    }
+    /* Omvänd dragning (uppåt och vänster) ger samma rektangel. */
+    term_sel_start(&t, 1, 3, 3);
+    term_sel_update(&t, 0, 0);
+    n = term_sel_text(&t, &out);
+    CHECK(n > 0 && out != NULL);
+    if (out != NULL) {
+        CHECK(strcmp(out, "AB\xe4\xb8\xad" "\nxy  ") == 0);
+        free(out);
+        out = NULL;
+    }
+    /* Tom markering ger ingen text. */
+    term_sel_clear(&t);
+    out = NULL;
+    n = term_sel_text(&t, &out);
+    CHECK(n == 0 && out == NULL);
+    term_free(&t);
+}
+
+static void
+test_search_count(void)
+{
+    Term t;
+    term_init(&t, 20, 4, 10);
+    feed(&t, "foo one\r\nbar foo\r\nnone\r\nfoofoo\r\n");
+    int idx = 0;
+    int total = term_search_count(&t, "foo", 0, 0, 0, 0, &idx);
+    CHECK(total == 4 && idx == 1);
+    total = term_search_count(&t, "foo", 0, 0, 1, 4, &idx);
+    CHECK(total == 4 && idx == 2);
+    total = term_search_count(&t, "foo", 0, 0, 3, 3, &idx);
+    CHECK(total == 4 && idx == 4);
+    total = term_search_count(&t, "bar", 0, 0, 1, 0, &idx);
+    CHECK(total == 1 && idx == 1);
+    total = term_search_count(&t, "zzz", 0, 0, 0, 0, &idx);
+    CHECK(total == 0 && idx == 0);
+    total = term_search_count(&t, "f.o", 0, 1, 0, 0, &idx);
+    CHECK(total == 4 && idx == 1);
+    CHECK(term_search_count(&t, "(", 0, 1, 0, 0, &idx) == -1);
+    term_free(&t);
+}
+
+static void
+test_editor_links(void)
+{
+    char tmpl[] = "/tmp/lt-edit-XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd >= 0)
+        close(fd);
+    char uri[160], path[160];
+    int line = 0, col = 0;
+    snprintf(uri, sizeof(uri), "%s:12:4", tmpl);
+    CHECK(lt_link_edit_target(uri, path, sizeof(path), &line, &col) == 1);
+    CHECK(strcmp(path, tmpl) == 0 && line == 12 && col == 4);
+    snprintf(uri, sizeof(uri), "%s:7", tmpl);
+    CHECK(lt_link_edit_target(uri, path, sizeof(path), &line, &col) == 1);
+    CHECK(line == 7 && col == 0);
+    snprintf(uri, sizeof(uri), "file://%s:9:2", tmpl);
+    CHECK(lt_link_edit_target(uri, path, sizeof(path), &line, &col) == 1);
+    CHECK(line == 9 && col == 2);
+    snprintf(uri, sizeof(uri), "%s:0", tmpl);
+    CHECK(lt_link_edit_target(uri, path, sizeof(path), &line, &col) == 0);
+    snprintf(uri, sizeof(uri), "%s", tmpl);
+    CHECK(lt_link_edit_target(uri, path, sizeof(path), &line, &col) == 0);
+    CHECK(lt_link_edit_target("https://example.com:8080/a:3", path, sizeof(path), &line, &col) == 0);
+    CHECK(lt_link_edit_target("/tmp/no-such-file-lt:3", path, sizeof(path), &line, &col) == 0);
+
+    char ed[] = "code -w";
+    char p1[32], p2[32];
+    char *argv[16];
+    int argc = lt_editor_args(ed, "/tmp/x.c", 12, 4, p1, sizeof(p1), p2, sizeof(p2), argv, 16);
+    CHECK(argc == 5 && strcmp(argv[0], "code") == 0 && strcmp(argv[1], "-w") == 0 &&
+          strcmp(argv[2], "+12") == 0 && strcmp(argv[3], "+4") == 0 &&
+          strcmp(argv[4], "/tmp/x.c") == 0 && argv[5] == NULL);
+    char ed2[] = "vim";
+    argc = lt_editor_args(ed2, "/tmp/y.c", 3, 0, p1, sizeof(p1), p2, sizeof(p2), argv, 16);
+    CHECK(argc == 3 && strcmp(argv[0], "vim") == 0 && strcmp(argv[1], "+3") == 0 &&
+          strcmp(argv[2], "/tmp/y.c") == 0);
+    setenv("VISUAL", "vis", 1);
+    setenv("EDITOR", "ed", 1);
+    CHECK(strcmp(lt_editor_choice("cfg"), "vis") == 0);
+    unsetenv("VISUAL");
+    CHECK(strcmp(lt_editor_choice("cfg"), "ed") == 0);
+    unsetenv("EDITOR");
+    CHECK(strcmp(lt_editor_choice("cfg"), "cfg") == 0);
+    CHECK(lt_editor_choice("") == NULL);
+    unlink(tmpl);
+}
+
+
+static void
+test_tab_layout(void)
+{
+    int want[20], w[20], first = 0;
+    for (int i = 0; i < 20; i++)
+        want[i] = 180;
+    CHECK(lt_tab_layout(want, 1, 400, 0, &first, w) == 1 && w[0] >= 76 && first == 0);
+    int want5[5];
+    for (int i = 0; i < 5; i++)
+        want5[i] = 120;
+    first = 0;
+    int n = lt_tab_layout(want5, 5, 700, 2, &first, w);
+    CHECK(n == 5 && first == 0);
+    int sum = 0;
+    for (int i = 0; i < 5; i++) {
+        CHECK(w[i] >= 46);
+        sum += w[i] + 2;
+    }
+    CHECK(sum <= 700);
+    first = 0;
+    n = lt_tab_layout(want, 20, 400, 15, &first, w);
+    CHECK(n == 8 && first == 8);
+    for (int i = 0; i < n; i++)
+        CHECK(w[i] >= 46);
+    CHECK(15 >= first && 15 < first + n);
+    first = 0;
+    n = lt_tab_layout(want, 20, 400, 0, &first, w);
+    CHECK(n == 8 && first == 0);
+    first = 10;
+    n = lt_tab_layout(want, 20, 400, 2, &first, w);
+    CHECK(first == 2 && n == 8);
+    first = 5;
+    n = lt_tab_layout(want, 20, 400, -1, &first, w);
+    CHECK(first == 5 && n == 8);
+    first = 19;
+    n = lt_tab_layout(want, 20, 400, -1, &first, w);
+    CHECK(first == 12 && n == 8);
+    first = 3;
+    n = lt_tab_layout(want, 20, 400, 0, &first, w);
+    CHECK(first == 0 && n == 8);
+    CHECK(lt_tab_layout(want, 0, 400, 0, &first, w) == 0);
+
+    char enc[64], dec[64];
+    lt_pct_encode("min flik 100%", enc, sizeof(enc));
+    CHECK(strcmp(enc, "min%20flik%20100%25") == 0);
+    lt_pct_decode(enc, dec, sizeof(dec));
+    CHECK(strcmp(dec, "min flik 100%") == 0);
+    CHECK(lt_term_busy(NULL) == 0);
+}
+
+
+static void
+test_notifications(void)
+{
+    Term t;
+    term_init(&t, 20, 5, 10);
+    feed(&t, "\x1b]9;hello there\x07");
+    CHECK(t.notify_pending == 1);
+    CHECK(strcmp(t.notify_body, "hello there") == 0);
+    t.notify_pending = 0;
+    feed(&t, "\x1b]777;notify;Rubrik;Text här\x07");
+    CHECK(t.notify_pending == 1);
+    CHECK(strcmp(t.notify_title, "Rubrik") == 0);
+    CHECK(strcmp(t.notify_body, "Text här") == 0);
+    t.notify_pending = 0;
+    feed(&t, "\x1b]9;4;2;50\x1b\\");
+    CHECK(t.progress_state == 2 && t.progress == 50);
+    CHECK(t.notify_pending == 0);
+    feed(&t, "\x07");
+    CHECK(t.bell == 1);
+    long long flash = 1000 + 150;
+    CHECK(lt_bell_tick(&flash, 1000) == 1);
+    CHECK(lt_bell_tick(&flash, 1149) == 1);
+    CHECK(lt_bell_tick(&flash, 1150) == 2);
+    CHECK(flash == 0);
+    CHECK(lt_bell_tick(&flash, 1160) == 0);
+    CHECK(lt_bell_tick(NULL, 1) == 0);
+
+    char dir[] = "/tmp/lt-notify-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char script[512], logp[300];
+    snprintf(script, sizeof(script), "%s/notify-send", dir);
+    snprintf(logp, sizeof(logp), "%s/log.txt", dir);
+    FILE *f = fopen(script, "w");
+    CHECK(f != NULL);
+    if (f != NULL) {
+        fprintf(f, "#!/bin/sh\nprintf '%%s\\n' \"$@\" > '%s'\n", logp);
+        fclose(f);
+        chmod(script, 0755);
+    }
+    const char *oldpath = getenv("PATH");
+    char newpath[1200];
+    snprintf(newpath, sizeof(newpath), "%s:%s", dir, oldpath != NULL ? oldpath : "/usr/bin:/bin");
+    setenv("PATH", newpath, 1);
+    lt_notify("Titel", "Meddelande");
+    int got = 0;
+    for (int i = 0; i < 100 && !got; i++) {
+        FILE *lf = fopen(logp, "r");
+        if (lf != NULL) {
+            char buf[512] = "";
+            size_t n = fread(buf, 1, sizeof(buf) - 1, lf);
+            buf[n] = '\0';
+            fclose(lf);
+            if (strstr(buf, "Titel") != NULL && strstr(buf, "Meddelande") != NULL)
+                got = 1;
+        }
+        if (!got)
+            usleep(10000);
+    }
+    CHECK(got == 1);
+
+    /* Utan notify-send: gdbus med GVariant-argument som Notify kräver. */
+    unlink(script);
+    char dbus[512], log2[300];
+    snprintf(dbus, sizeof(dbus), "%s/gdbus", dir);
+    snprintf(log2, sizeof(log2), "%s/gdbus.txt", dir);
+    f = fopen(dbus, "w");
+    CHECK(f != NULL);
+    if (f != NULL) {
+        fprintf(f, "#!/bin/sh\nprintf '%%s\\n' \"$@\" > '%s'\n", log2);
+        fclose(f);
+        chmod(dbus, 0755);
+    }
+    lt_notify("Titel", "Meddelande");
+    got = 0;
+    for (int i = 0; i < 100 && !got; i++) {
+        FILE *lf = fopen(log2, "r");
+        if (lf != NULL) {
+            char buf[2048] = "";
+            size_t n = fread(buf, 1, sizeof(buf) - 1, lf);
+            buf[n] = '\0';
+            fclose(lf);
+            if (strstr(buf, "call\n") != NULL && strstr(buf, "--session\n") != NULL &&
+                strstr(buf, "--dest\norg.freedesktop.Notifications\n") != NULL &&
+                strstr(buf, "--object-path\n/org/freedesktop/Notifications\n") != NULL &&
+                strstr(buf, "--method\norg.freedesktop.Notifications.Notify\n") != NULL &&
+                strstr(buf, "'LightTerm'\nuint32 0\n''\n'Titel'\n'Meddelande'\n") != NULL &&
+                strstr(buf, "@as []\n@a{sv} {}\nint32 -1\n") != NULL &&
+                strstr(buf, "dict:string") == NULL)
+                got = 1;
+        }
+        if (!got)
+            usleep(10000);
+    }
+    CHECK(got == 1);
+    /* Citattecken och omvänt snedstreck escapas för GVariant-text. */
+    unlink(log2);
+    lt_notify("Tit'el", "a\\b");
+    got = 0;
+    for (int i = 0; i < 100 && !got; i++) {
+        FILE *lf = fopen(log2, "r");
+        if (lf != NULL) {
+            char buf[2048] = "";
+            size_t n = fread(buf, 1, sizeof(buf) - 1, lf);
+            buf[n] = '\0';
+            fclose(lf);
+            if (strstr(buf, "'Tit\\'el'\n'a\\\\b'\n") != NULL)
+                got = 1;
+        }
+        if (!got)
+            usleep(10000);
+    }
+    CHECK(got == 1);
+    if (oldpath != NULL)
+        setenv("PATH", oldpath, 1);
+    unlink(dbus);
+    unlink(log2);
+    char notifyp[512], log1[800];
+    snprintf(notifyp, sizeof(notifyp), "%s/notify-send", dir);
+    snprintf(log1, sizeof(log1), "%s/log.txt", dir);
+    unlink(notifyp);
+    unlink(log1);
+    unlink(script);
+    unlink(logp);
+    rmdir(dir);
+}
+
 int
 main(void)
 {
@@ -386,6 +885,17 @@ main(void)
     test_scrollback_and_keys();
     test_selection();
     test_prompt_output();
+    test_reflow();
+    test_sync_output();
+    test_drop_helpers();
+    test_key_protocols();
+    test_osc52_stream();
+    test_emoji_art();
+    test_block_selection();
+    test_search_count();
+    test_editor_links();
+    test_tab_layout();
+    test_notifications();
     if (g_fail > 0) {
         fprintf(stderr, "%d av %d kontroller misslyckades\n", g_fail, g_run);
         return 1;

@@ -23,6 +23,10 @@
 #include <wayland-server.h>
 #include <wayland-server-protocol.h>
 
+#include "fractional-scale-server-protocol.h"
+#include "primary-selection-server-protocol.h"
+#include "text-input-server-protocol.h"
+#include "viewporter-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
 
 #define BTN_LEFT 0x110
@@ -34,6 +38,7 @@ static uint32_t g_serial = 1;
 static uint32_t g_mods = 0;
 static uint32_t g_time = 1;
 static int g_width = 900, g_height = 600;
+static int g_dmg_x, g_dmg_y, g_dmg_w, g_dmg_h;
 static void flush_clients(void);
 static int g_configured = 0;
 static struct wl_resource *g_surface_res;
@@ -48,6 +53,19 @@ static char *g_ext_clip;
 static char g_title[512];
 static double g_px = 100.0, g_py = 100.0;
 static int g_entered = 0;
+
+/* Inmatningsmetod, primärval, viewporter och bråkdels-skalning */
+static struct wl_resource *g_ti_res;
+static int g_ti_enabled;
+static struct wl_resource *g_frac_res;
+static struct wl_resource *g_viewport_res;
+static int g_viewport_w, g_viewport_h;
+static struct wl_resource *g_prim_device_res;
+static struct wl_resource *g_prim_source_res;
+static struct wl_resource *g_prim_offer_res;
+static char *g_ext_prim;
+static char *g_drag_data;
+static struct wl_resource *g_drag_offer_res;
 
 static uint32_t
 now_ms(void)
@@ -203,10 +221,22 @@ surf_offset(struct wl_client *client, struct wl_resource *res, int32_t x, int32_
     (void)y;
 }
 
+static void
+surf_damage(struct wl_client *client, struct wl_resource *res, int32_t x, int32_t y, int32_t w,
+            int32_t h)
+{
+    (void)client;
+    (void)res;
+    g_dmg_x = x;
+    g_dmg_y = y;
+    g_dmg_w = w;
+    g_dmg_h = h;
+}
+
 static const struct wl_surface_interface surface_impl = {
     .destroy = surf_destroy,
     .attach = surf_attach,
-    .damage = surf_rect_noop,
+    .damage = surf_damage,
     .frame = surf_frame,
     .set_opaque_region = surf_region_noop,
     .set_input_region = surf_region_noop,
@@ -667,6 +697,8 @@ offer_destroy_cb(struct wl_resource *res)
 {
     if (g_offer_res == res)
         g_offer_res = NULL;
+    if (g_drag_offer_res == res)
+        g_drag_offer_res = NULL;
 }
 
 static void
@@ -683,9 +715,9 @@ static void
 offer_receive(struct wl_client *client, struct wl_resource *res, const char *mime, int32_t fd)
 {
     (void)client;
-    (void)res;
     (void)mime;
-    const char *t = g_ext_clip != NULL ? g_ext_clip : "";
+    const char *t = res == g_drag_offer_res ? (g_drag_data != NULL ? g_drag_data : "") :
+                                              (g_ext_clip != NULL ? g_ext_clip : "");
     size_t len = strlen(t), off = 0;
     while (off < len) {
         ssize_t n = write(fd, t + off, len - off);
@@ -832,6 +864,544 @@ bind_ddm(struct wl_client *client, void *data, uint32_t version, uint32_t id)
                                                  id);
     if (res != NULL)
         wl_resource_set_implementation(res, &ddm_impl, NULL, NULL);
+}
+
+/* ------------------------------------------------------------------------- */
+/* text-input-v3, primärval, viewporter och bråkdels-skalning                   */
+/* ------------------------------------------------------------------------- */
+
+static void
+generic_destroy(struct wl_client *client, struct wl_resource *res)
+{
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static void
+ti_destroy_cb(struct wl_resource *res)
+{
+    if (g_ti_res == res) {
+        g_ti_res = NULL;
+        g_ti_enabled = 0;
+    }
+}
+
+static void
+ti_enable(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c;
+    (void)r;
+    g_ti_enabled = 1;
+}
+
+static void
+ti_disable(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c;
+    (void)r;
+    g_ti_enabled = 0;
+}
+
+static void
+ti_noop2(struct wl_client *c, struct wl_resource *r, uint32_t a)
+{
+    (void)c;
+    (void)r;
+    (void)a;
+}
+
+static void
+ti_noop_hint(struct wl_client *c, struct wl_resource *r, uint32_t a, uint32_t b)
+{
+    (void)c;
+    (void)r;
+    (void)a;
+    (void)b;
+}
+
+static void
+ti_noop4(struct wl_client *c, struct wl_resource *r, int32_t a, int32_t b, int32_t d, int32_t e)
+{
+    (void)c;
+    (void)r;
+    (void)a;
+    (void)b;
+    (void)d;
+    (void)e;
+}
+
+static void
+ti_set_surrounding(struct wl_client *c, struct wl_resource *r, const char *text,
+                     int32_t cursor, int32_t anchor)
+{
+    (void)c;
+    (void)r;
+    (void)text;
+    (void)cursor;
+    (void)anchor;
+}
+
+static void
+ti_commit(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c;
+    (void)r;
+}
+
+static const struct zwp_text_input_v3_interface ti_impl = {
+    .destroy = generic_destroy,
+    .enable = ti_enable,
+    .disable = ti_disable,
+    .set_surrounding_text = ti_set_surrounding,
+    .set_text_change_cause = ti_noop2,
+    .set_content_type = ti_noop_hint,
+    .set_cursor_rectangle = ti_noop4,
+    .commit = ti_commit,
+};
+
+static void
+ti_mgr_get(struct wl_client *client, struct wl_resource *res, uint32_t id,
+            struct wl_resource *seat)
+{
+    (void)res;
+    (void)seat;
+    struct wl_resource *r = wl_resource_create(client, &zwp_text_input_v3_interface, 1, id);
+    if (r == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(r, &ti_impl, NULL, ti_destroy_cb);
+    g_ti_res = r;
+}
+
+static const struct zwp_text_input_manager_v3_interface ti_mgr_impl = {
+    .destroy = generic_destroy,
+    .get_text_input = ti_mgr_get,
+};
+
+static void
+bind_ti_mgr(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+    (void)data;
+    (void)version;
+    struct wl_resource *res = wl_resource_create(client, &zwp_text_input_manager_v3_interface,
+                                                 1, id);
+    if (res != NULL)
+        wl_resource_set_implementation(res, &ti_mgr_impl, NULL, NULL);
+}
+
+static void
+fscale_destroy_cb(struct wl_resource *res)
+{
+    if (g_frac_res == res)
+        g_frac_res = NULL;
+}
+
+static const struct wp_fractional_scale_v1_interface fscale_impl = {
+    .destroy = generic_destroy,
+};
+
+static void
+fscale_mgr_get(struct wl_client *client, struct wl_resource *res, uint32_t id,
+               struct wl_resource *surface)
+{
+    (void)res;
+    (void)surface;
+    struct wl_resource *r = wl_resource_create(client, &wp_fractional_scale_v1_interface, 1, id);
+    if (r == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(r, &fscale_impl, NULL, fscale_destroy_cb);
+    g_frac_res = r;
+}
+
+static const struct wp_fractional_scale_manager_v1_interface fscale_mgr_impl = {
+    .destroy = generic_destroy,
+    .get_fractional_scale = fscale_mgr_get,
+};
+
+static void
+bind_frac_mgr(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+    (void)data;
+    (void)version;
+    struct wl_resource *res = wl_resource_create(client,
+                                                 &wp_fractional_scale_manager_v1_interface, 1, id);
+    if (res != NULL)
+        wl_resource_set_implementation(res, &fscale_mgr_impl, NULL, NULL);
+}
+
+static void
+vp_destroy_cb(struct wl_resource *res)
+{
+    if (g_viewport_res == res)
+        g_viewport_res = NULL;
+}
+
+static void
+vp_set_destination(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h)
+{
+    (void)c;
+    (void)r;
+    g_viewport_w = w;
+    g_viewport_h = h;
+}
+
+static void
+vp_set_source(struct wl_client *c, struct wl_resource *r, wl_fixed_t x, wl_fixed_t y,
+              wl_fixed_t w, wl_fixed_t h)
+{
+    (void)c;
+    (void)r;
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+}
+
+static const struct wp_viewport_interface vp_impl = {
+    .destroy = generic_destroy,
+    .set_source = vp_set_source,
+    .set_destination = vp_set_destination,
+};
+
+static void
+vp_get_viewport(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                struct wl_resource *surface)
+{
+    (void)res;
+    (void)surface;
+    struct wl_resource *r = wl_resource_create(client, &wp_viewport_interface, 1, id);
+    if (r == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(r, &vp_impl, NULL, vp_destroy_cb);
+    g_viewport_res = r;
+}
+
+static const struct wp_viewporter_interface viewporter_impl = {
+    .destroy = generic_destroy,
+    .get_viewport = vp_get_viewport,
+};
+
+static void
+bind_viewporter(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+    (void)data;
+    (void)version;
+    struct wl_resource *res = wl_resource_create(client, &wp_viewporter_interface, 1, id);
+    if (res != NULL)
+        wl_resource_set_implementation(res, &viewporter_impl, NULL, NULL);
+}
+
+static void
+ps_offer_destroy_cb(struct wl_resource *res)
+{
+    if (g_prim_offer_res == res)
+        g_prim_offer_res = NULL;
+}
+
+static void
+ps_offer_receive(struct wl_client *c, struct wl_resource *r, const char *mime, int32_t fd)
+{
+    (void)c;
+    (void)r;
+    (void)mime;
+    const char *t = g_ext_prim != NULL ? g_ext_prim : "";
+    size_t len = strlen(t), off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, t + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        break;
+    }
+    close(fd);
+}
+
+static const struct zwp_primary_selection_offer_v1_interface ps_offer_impl = {
+    .receive = ps_offer_receive,
+    .destroy = generic_destroy,
+};
+
+static const struct zwp_primary_selection_device_v1_interface ps_device_impl;
+static void ps_mgr_create_source(struct wl_client *client, struct wl_resource *res, uint32_t id);
+
+static void
+ps_source_destroy_cb(struct wl_resource *res)
+{
+    if (g_prim_source_res == res)
+        g_prim_source_res = NULL;
+}
+
+static void
+ps_device_set_selection(struct wl_client *c, struct wl_resource *r, struct wl_resource *source,
+                        uint32_t serial)
+{
+    (void)c;
+    (void)r;
+    (void)serial;
+    g_prim_source_res = source;
+}
+
+static const struct zwp_primary_selection_device_v1_interface ps_device_impl = {
+    .set_selection = ps_device_set_selection,
+    .destroy = generic_destroy,
+};
+
+static void
+ps_mgr_get_device(struct wl_client *client, struct wl_resource *res, uint32_t id,
+                  struct wl_resource *seat)
+{
+    (void)res;
+    (void)seat;
+    struct wl_resource *r = wl_resource_create(client, &zwp_primary_selection_device_v1_interface,
+                                                1, id);
+    if (r == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(r, &ps_device_impl, NULL, NULL);
+    g_prim_device_res = r;
+}
+
+static const struct zwp_primary_selection_device_manager_v1_interface ps_mgr_impl = {
+    .destroy = generic_destroy,
+    .create_source = ps_mgr_create_source,
+    .get_device = ps_mgr_get_device,
+};
+
+static void
+ps_source_destroy(struct wl_client *client, struct wl_resource *res)
+{
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static void
+ps_source_offer(struct wl_client *client, struct wl_resource *res, const char *mime)
+{
+    (void)client;
+    (void)res;
+    (void)mime;
+}
+
+static const struct zwp_primary_selection_source_v1_interface ps_source_impl = {
+    .offer = ps_source_offer,
+    .destroy = ps_source_destroy,
+};
+
+static void
+ps_mgr_create_source(struct wl_client *client, struct wl_resource *res, uint32_t id)
+{
+    (void)res;
+    struct wl_resource *r = wl_resource_create(client, &zwp_primary_selection_source_v1_interface,
+                                                1, id);
+    if (r == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(r, &ps_source_impl, NULL, ps_source_destroy_cb);
+    g_prim_source_res = r;
+}
+
+static void
+bind_prim_mgr(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+    (void)data;
+    (void)version;
+    struct wl_resource *res = wl_resource_create(
+        client, &zwp_primary_selection_device_manager_v1_interface, 1, id);
+    if (res != NULL)
+        wl_resource_set_implementation(res, &ps_mgr_impl, NULL, NULL);
+}
+
+/* Kommandon för nya protokoll */
+static void
+do_imesend(const char *text)
+{
+    if (g_ti_res == NULL || !g_ti_enabled) {
+        printf("im:inactive\n");
+        fflush(stdout);
+        return;
+    }
+    zwp_text_input_v3_send_commit_string(g_ti_res, text);
+    zwp_text_input_v3_send_done(g_ti_res, next_serial());
+    flush_clients();
+    printf("im:sent\n");
+    fflush(stdout);
+}
+
+static void
+do_scale(int pct)
+{
+    if (pct < 100)
+        pct = 100;
+    if (pct > 400)
+        pct = 400;
+    if (g_frac_res == NULL) {
+        printf("scale:none\n");
+        fflush(stdout);
+        return;
+    }
+    wp_fractional_scale_v1_send_preferred_scale(g_frac_res, (uint32_t)(pct * 120 / 100));
+    flush_clients();
+    printf("scale:sent\n");
+    fflush(stdout);
+}
+
+static void
+do_pclip(const char *text)
+{
+    free(g_ext_prim);
+    size_t tl = text != NULL ? strlen(text) : 0;
+    g_ext_prim = malloc(tl + 1);
+    if (g_ext_prim == NULL)
+        return;
+    size_t o = 0;
+    for (size_t i = 0; i < tl; i++) {
+        if (text[i] == '\\' && i + 1 < tl && text[i + 1] == 'n') {
+            g_ext_prim[o++] = '\n';
+            i++;
+        } else {
+            g_ext_prim[o++] = text[i];
+        }
+    }
+    g_ext_prim[o] = '\0';
+    if (g_prim_device_res == NULL) {
+        printf("pclip-ready\n");
+        fflush(stdout);
+        return;
+    }
+    if (g_prim_offer_res != NULL) {
+        wl_resource_destroy(g_prim_offer_res);
+        g_prim_offer_res = NULL;
+    }
+    struct wl_client *client = wl_resource_get_client(g_prim_device_res);
+    struct wl_resource *offer = wl_resource_create(client,
+                                                   &zwp_primary_selection_offer_v1_interface,
+                                                   1, 0);
+    if (offer == NULL) {
+        printf("pclip-error\n");
+        fflush(stdout);
+        return;
+    }
+    wl_resource_set_implementation(offer, &ps_offer_impl, NULL, ps_offer_destroy_cb);
+    g_prim_offer_res = offer;
+    zwp_primary_selection_device_v1_send_data_offer(g_prim_device_res, offer);
+    zwp_primary_selection_offer_v1_send_offer(offer, "text/plain;charset=utf-8");
+    zwp_primary_selection_device_v1_send_selection(g_prim_device_res, offer);
+    flush_clients();
+    printf("pclip-ready\n");
+    fflush(stdout);
+}
+
+static void
+do_getprim(void)
+{
+    if (g_prim_source_res == NULL) {
+        printf("prim:none\n");
+        fflush(stdout);
+        return;
+    }
+    int p[2];
+    if (pipe(p) != 0) {
+        printf("prim:error\n");
+        fflush(stdout);
+        return;
+    }
+    /* Källans send skickar på fd; läs från röret efter sändning. */
+    zwp_primary_selection_source_v1_send_send(g_prim_source_res,
+                                              "text/plain;charset=utf-8", p[1]);
+    flush_clients();
+    close(p[1]);
+    char buf[4096];
+    size_t len = 0;
+    uint32_t deadline = now_ms() + 1500;
+    for (;;) {
+        uint32_t now = now_ms();
+        if (now >= deadline)
+            break;
+        struct pollfd pf = {p[0], POLLIN, 0};
+        int pr = poll(&pf, 1, (int)(deadline - now));
+        if (pr <= 0)
+            break;
+        ssize_t n = read(p[0], buf + len, sizeof(buf) - len);
+        if (n > 0) {
+            len += (size_t)n;
+            if (len >= sizeof(buf) - 1)
+                break;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        break;
+    }
+    close(p[0]);
+    buf[len] = '\0';
+    printf("prim:");
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] == '\n')
+            printf("\\n");
+        else
+            putchar(buf[i]);
+    }
+    printf("\n");
+    fflush(stdout);
+}
+
+static void
+do_drop(const char *text)
+{
+    free(g_drag_data);
+    g_drag_data = strdup(text != NULL ? text : "");
+    if (g_drag_data == NULL)
+        return;
+    for (char *p = g_drag_data; *p != '\0'; p++) {
+        if (p[0] == '\\' && p[1] == 'n') {
+            p[0] = '\n';
+            memmove(p + 1, p + 2, strlen(p + 2) + 1);
+        }
+    }
+    if (g_device_res == NULL || g_surface_res == NULL) {
+        printf("drop:error\n");
+        fflush(stdout);
+        return;
+    }
+    if (g_drag_offer_res != NULL) {
+        wl_resource_destroy(g_drag_offer_res);
+        g_drag_offer_res = NULL;
+    }
+    struct wl_client *client = wl_resource_get_client(g_device_res);
+    struct wl_resource *offer = wl_resource_create(client, &wl_data_offer_interface, 3, 0);
+    if (offer == NULL) {
+        printf("drop:error\n");
+        fflush(stdout);
+        return;
+    }
+    wl_resource_set_implementation(offer, &offer_impl, NULL, offer_destroy_cb);
+    g_drag_offer_res = offer;
+    wl_data_device_send_data_offer(g_device_res, offer);
+    wl_data_offer_send_offer(offer, "text/uri-list");
+    wl_data_offer_send_offer(offer, "text/plain;charset=utf-8");
+    wl_data_device_send_enter(g_device_res, next_serial(), g_surface_res,
+                              wl_fixed_from_double(g_px), wl_fixed_from_double(g_py), offer);
+    wl_data_device_send_drop(g_device_res);
+    flush_clients();
+    printf("drop:sent\n");
+    fflush(stdout);
+}
+
+static void
+do_info(void)
+{
+    printf("info:%dx%d ti=%d\n", g_viewport_w, g_viewport_h, g_ti_enabled);
+    fflush(stdout);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1035,7 +1605,7 @@ do_clip(const char *text)
         g_offer_res = NULL;
     }
     struct wl_client *client = wl_resource_get_client(g_device_res);
-    struct wl_resource *offer = wl_resource_create(client, &wl_data_offer_interface, 1, 0);
+    struct wl_resource *offer = wl_resource_create(client, &wl_data_offer_interface, 3, 0);
     if (offer == NULL) {
         printf("clip-error\n");
         fflush(stdout);
@@ -1180,6 +1750,37 @@ handle_line(char *line)
         }
         return;
     }
+    if (strncmp(line, "imesend ", 8) == 0) {
+        do_imesend(line + 8);
+        return;
+    }
+    if (strncmp(line, "scale ", 6) == 0) {
+        int pct = 0;
+        if (sscanf(line + 6, "%d", &pct) == 1)
+            do_scale(pct);
+        return;
+    }
+    if (strncmp(line, "pclip ", 6) == 0) {
+        do_pclip(line + 6);
+        return;
+    }
+    if (strcmp(line, "getprim") == 0) {
+        do_getprim();
+        return;
+    }
+    if (strncmp(line, "drop ", 5) == 0) {
+        do_drop(line + 5);
+        return;
+    }
+    if (strcmp(line, "info") == 0) {
+        do_info();
+        return;
+    }
+    if (strcmp(line, "dmg") == 0) {
+        printf("dmg:%d,%d,%d,%d\n", g_dmg_x, g_dmg_y, g_dmg_w, g_dmg_h);
+        fflush(stdout);
+        return;
+    }
     printf("unknown:%s\n", line);
     fflush(stdout);
 }
@@ -1245,6 +1846,11 @@ main(int argc, char **argv)
     wl_global_create(g_dpy, &xdg_wm_base_interface, 2, NULL, bind_wm_base);
     wl_global_create(g_dpy, &wl_seat_interface, 4, NULL, bind_seat);
     wl_global_create(g_dpy, &wl_data_device_manager_interface, 1, NULL, bind_ddm);
+    wl_global_create(g_dpy, &zwp_text_input_manager_v3_interface, 1, NULL, bind_ti_mgr);
+    wl_global_create(g_dpy, &wp_viewporter_interface, 1, NULL, bind_viewporter);
+    wl_global_create(g_dpy, &wp_fractional_scale_manager_v1_interface, 1, NULL, bind_frac_mgr);
+    wl_global_create(g_dpy, &zwp_primary_selection_device_manager_v1_interface, 1, NULL,
+                     bind_prim_mgr);
 
     struct CmdCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -1255,5 +1861,7 @@ main(int argc, char **argv)
     wl_display_run(g_dpy);
     wl_display_destroy(g_dpy);
     free(g_ext_clip);
+    free(g_ext_prim);
+    free(g_drag_data);
     return 0;
 }

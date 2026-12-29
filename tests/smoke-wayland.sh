@@ -204,6 +204,13 @@ case "$GOT" in
 clip:*ARKER*) ;;
 *) fail "select: kopierad markering saknar 'ARKER' ('$GOT')" ;;
 esac
+send getprim
+GOT=""
+read -r -t 3 GOT <&${H[0]} || true
+case "$GOT" in
+prim:*ARKER*) ;;
+*) fail "select: primärvalet saknar 'ARKER' ('$GOT')" ;;
+esac
 finish_case
 
 # 10. Dra i delningslinjen.
@@ -212,6 +219,17 @@ sleep 1.0
 send 'combo 5 19'
 sleep 0.3
 send 'move 450 250' 'press 1 450 250' 'move 420 250' 'move 370 250' 'release 1 370 250'
+finish_case
+
+# 10b. Dra en flik förbi de andra i sidhuvudet.
+start_case tabdrag 2600 -e sh
+sleep 1.0
+send 'combo 5 20'
+sleep 0.3
+send 'combo 5 20'
+sleep 0.3
+send 'move 90 17' 'press 1 90 17' 'move 160 17' 'move 250 17' 'release 1 250 17'
+sleep 0.3
 finish_case
 
 # 11. Nytt fönster i samma process.
@@ -226,6 +244,397 @@ case "$TITLE" in
 title:*) ;;
 *) fail "newwin: oväntad titel '$TITLE'" ;;
 esac
+finish_case
+
+# 12. Inmatningsmetod (text-input-v3): commit_string skriver i skalet.
+start_case ime 3400 -e sh
+sleep 1.0
+send info
+INFO=""
+read -r -t 3 INFO <&${H[0]} || true
+case "$INFO" in
+info:*ti=1) ;;
+*) fail "ime: inmatningsmetoden aktiverades inte ('$INFO')" ;;
+esac
+send 'imesend echo IMEOK'
+IMLINE=""
+read -r -t 3 IMLINE <&${H[0]} || true
+if [ "$IMLINE" != "im:sent" ]; then
+    fail "ime: imsend misslyckades ('$IMLINE')"
+fi
+sleep 0.3
+send 'key 28 1 0' 'key 28 0 0'
+sleep 0.3
+send 'combo 5 30' 'combo 5 46'
+sleep 0.4
+send getclip
+GOT=""
+read -r -t 3 GOT <&${H[0]} || true
+case "$GOT" in
+clip:*IMEOK*) ;;
+*) fail "ime: texten från inmatningsmetoden saknas ('$GOT')" ;;
+esac
+finish_case
+
+# 13. Bråkdels-skalning: 150 % ger en 1350x900-buffert.
+start_case fscale 3000 -e sh
+sleep 1.0
+send 'scale 150'
+SCL=""
+read -r -t 3 SCL <&${H[0]} || true
+if [ "$SCL" != "scale:sent" ]; then
+    fail "fscale: scale skickades inte ('$SCL')"
+fi
+sleep 0.5
+send info
+INFO=""
+read -r -t 3 INFO <&${H[0]} || true
+case "$INFO" in
+info:900x600*) ;;
+*) fail "fscale: viewportens storlek är fel ('$INFO')" ;;
+esac
+send 'type echo SCALE' 'key 28 1 0' 'key 28 0 0'
+finish_case
+if command -v od >/dev/null 2>&1 && [ -s "$WORK/fscale.png" ]; then
+    set -- $(od -An -tu1 -j16 -N8 "$WORK/fscale.png" 2>/dev/null)
+    if [ "$#" -eq 8 ]; then
+        PW=$(( $1 * 16777216 + $2 * 65536 + $3 * 256 + $4 ))
+        PH=$(( $5 * 16777216 + $6 * 65536 + $7 * 256 + $8 ))
+        if [ "$PW" != "1350" ] || [ "$PH" != "900" ]; then
+            fail "fscale: bilddumpen är ${PW}x${PH}, väntade 1350x900"
+        fi
+    fi
+fi
+
+# 14. Primärval: medelklick klistrar in från primärvalet.
+start_case primary 3400 -e sh
+sleep 1.0
+send 'pclip hi-from-primary'
+PR=""
+read -r -t 3 PR <&${H[0]} || true
+if [ "$PR" != "pclip-ready" ]; then
+    fail "primary: pclip startade inte ('$PR')"
+fi
+sleep 0.3
+send 'click 2 120 80'
+sleep 0.4
+send 'combo 5 30' 'combo 5 46'
+sleep 0.4
+send getclip
+GOT=""
+read -r -t 3 GOT <&${H[0]} || true
+case "$GOT" in
+clip:*hi-from-primary*) ;;
+*) fail "primary: medelklick klistrade inte in primärvalet ('$GOT')" ;;
+esac
+finish_case
+
+# 15. Släppt fil: sökvägen citeras för skalet.
+start_case drop 3400 -e sh
+sleep 1.0
+send 'drop file:///tmp/my%20file.txt'
+DR=""
+read -r -t 3 DR <&${H[0]} || true
+if [ "$DR" != "drop:sent" ]; then
+    fail "drop: släppet skickades inte ('$DR')"
+fi
+sleep 0.4
+send 'combo 5 30' 'combo 5 46'
+sleep 0.4
+send getclip
+GOT=""
+read -r -t 3 GOT <&${H[0]} || true
+case "$GOT" in
+clip:*"'/tmp/my file.txt'"*) ;;
+*) fail "drop: den citerade sökvägen saknas ('$GOT')" ;;
+esac
+finish_case
+
+# 16. Två släppta filer frågar först; Retur klistrar in dem.
+start_case drop2 3600 -e sh
+sleep 1.0
+send 'drop file:///tmp/a.txt\nfile:///tmp/b.txt'
+DR=""
+read -r -t 3 DR <&${H[0]} || true
+sleep 0.4
+send 'key 28 1 0' 'key 28 0 0'
+sleep 0.3
+send 'combo 5 30' 'combo 5 46'
+sleep 0.4
+send getclip
+GOT=""
+read -r -t 3 GOT <&${H[0]} || true
+case "$GOT" in
+clip:*"/tmp/a.txt"*"'/tmp/b.txt'"*) ;;
+clip:*"/tmp/a.txt"*b.txt*) ;;
+*) fail "drop2: de släppta filerna saknas ('$GOT')" ;;
+esac
+finish_case
+
+# Sant om PNG-filen innehåller en pixel nära färgen (r,g,b).
+png_has_color() {
+    python3 - "$1" "$2" "$3" "$4" "${5:-0}" "${6:-0}" "${7:-100000}" "${8:-100000}" <<'PY'
+import sys, zlib, struct
+path = sys.argv[1]
+tr, tg, tb = map(int, sys.argv[2:5])
+x0, y0, x1, y1 = map(int, sys.argv[5:9])
+d = open(path, 'rb').read()
+pos = 8
+idat = b''
+w = h = ct = 0
+while pos < len(d):
+    ln, typ = struct.unpack('>I4s', d[pos:pos + 8])
+    chunk = d[pos + 8:pos + 8 + ln]
+    pos += 12 + ln
+    if typ == b'IHDR':
+        w, h, bd, ct, _, _, il = struct.unpack('>IIBBBBB', chunk)
+    elif typ == b'IDAT':
+        idat += chunk
+    elif typ == b'IEND':
+        break
+raw = zlib.decompress(idat)
+bpp = {2: 3, 6: 4}[ct]
+stride = w * bpp
+prev = bytearray(stride)
+p = 0
+found = False
+for y in range(h):
+    f = raw[p]
+    p += 1
+    line = bytearray(raw[p:p + stride])
+    p += stride
+    for i in range(stride):
+        a = line[i - bpp] if i >= bpp else 0
+        b = prev[i]
+        c = prev[i - bpp] if i >= bpp else 0
+        if f == 1:
+            line[i] = (line[i] + a) & 255
+        elif f == 2:
+            line[i] = (line[i] + b) & 255
+        elif f == 3:
+            line[i] = (line[i] + ((a + b) >> 1)) & 255
+        elif f == 4:
+            pa = abs(b - c)
+            pb = abs(a - c)
+            pc = abs(a + b - 2 * c)
+            pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+            line[i] = (line[i] + pr) & 255
+    if not found:
+        for x in range(max(0, x0) * bpp, min(w, x1) * bpp, bpp):
+            if not (y0 <= y < y1):
+                break
+            r, g, bl = line[x], line[x + 1], line[x + 2]
+            if ct == 6:
+                al = line[x + 3]
+                r = (r * al) // 255
+                g = (g * al) // 255
+                bl = (bl * al) // 255
+            if abs(r - tr) <= 8 and abs(g - tg) <= 8 and abs(bl - tb) <= 8:
+                found = True
+                break
+    prev = line
+sys.exit(0 if found else 1)
+PY
+}
+
+# 20. Skadehantering: stilla fönster ritar bara markörens ruta.
+start_case damage 3200 -e sh
+sleep 1.4
+send dmg
+DMG=""
+read -r -t 3 DMG <&${H[0]} || true
+case "$DMG" in
+dmg:*) ;;
+*) fail "damage: inget svar ('$DMG')" ;;
+esac
+IFS=, read -r _dx _dy _dw _dh <<< "${DMG#dmg:}"
+if [ -z "${_dw:-}" ] || [ -z "${_dh:-}" ]; then
+    fail "damage: kunde inte läsa omfånget ('$DMG')"
+elif [ "$_dw" -le 0 ] || [ "$_dh" -le 0 ] || [ $((_dw * _dh)) -ge $((900 * 600 / 4)) ]; then
+    fail "damage: skadeområdet är för stort ('$DMG')"
+fi
+finish_case
+
+# 21. Emoji-reserv: bildbaserad glyf när teckensnittet saknar tecknet.
+printf '\360\237\230\200 \360\237\232\200\n' > "$WORK/em.txt"
+start_case emoji 3200 -e sh
+sleep 1.0
+send "type cat $WORK/em.txt" 'key 28 1 0' 'key 28 0 0'
+sleep 0.3
+finish_case
+if [ -s "$WORK/emoji.png" ] && ! png_has_color "$WORK/emoji.png" 230 57 70 0 40 120 110; then
+    fail "emoji: ingen raket-emoji i skärmdumpen"
+fi
+
+
+# 22. Sökräkning: fältet visar träffens nummer och antalet träffar.
+export LIGHTTERM_STATUS_FILE=$WORK/status.txt
+start_case searchcount 3200 -e sh
+sleep 1.0
+send 'type seq 9 3 20' 'key 28 1 0' 'key 28 0 0'
+sleep 0.4
+send 'combo 5 33'
+sleep 0.2
+send 'type 1'
+sleep 0.4
+ST=""
+[ -f "$WORK/status.txt" ] && ST=$(cat "$WORK/status.txt")
+case "$ST" in
+*" 3") ;;
+*) fail "searchcount: väntade en träffsiffra av 3, fick '$ST'" ;;
+esac
+FIRST=$ST
+send 'key 28 1 0' 'key 28 0 0'
+sleep 0.3
+ST=""
+[ -f "$WORK/status.txt" ] && ST=$(cat "$WORK/status.txt")
+case "$ST" in
+*" 3") ;;
+*) fail "searchcount: väntade en träffsiffra av 3, fick '$ST'" ;;
+esac
+if [ "$ST" = "$FIRST" ]; then
+    fail "searchcount: träffnumret ändrades inte ('$ST')"
+fi
+finish_case
+unset LIGHTTERM_STATUS_FILE
+
+# 23. Blockmarkering: Alt+drag kopierar en rektangel.
+start_case block 3200 -e sh
+sleep 1.0
+send 'type seq 90 5 95' 'key 28 1 0' 'key 28 0 0'
+sleep 0.4
+send 'key 56 1 8' 'move 12 70' 'press 1 12 70' 'move 20 88' 'release 1 20 88' 'key 56 0 0'
+sleep 0.3
+send 'combo 5 46'
+sleep 0.4
+send getclip
+GOT=""
+read -r -t 3 GOT <&${H[0]} || true
+case "$GOT" in
+clip:*"90"*"95"*) ;;
+*) fail "block: blockmarkeringen saknar '90' och '95' ('$GOT')" ;;
+esac
+finish_case
+
+# 24. Redigerarlänkar: fil:rad:kolumn öppnas med rad och kolumn som egna argument.
+cat > "$WORK/ed.sh" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$@" > "$(dirname "$0")/ed.args"
+EOS
+chmod +x "$WORK/ed.sh"
+: > "$WORK/t.txt"
+export VISUAL=$WORK/ed.sh
+start_case editor 3400 -e sh
+sleep 1.0
+send "type echo $WORK/t.txt:12:4" 'key 28 1 0' 'key 28 0 0'
+sleep 0.5
+send 'key 29 1 4' 'click 1 20 68' 'key 29 0 0'
+sleep 0.6
+finish_case
+unset VISUAL
+EA=""
+[ -f "$WORK/ed.args" ] && EA=$(tr '\n' '|' < "$WORK/ed.args")
+case "$EA" in
+*"+12|+4|$WORK/t.txt|"*) ;;
+*) fail "editor: fel argument till redigeraren ('$EA')" ;;
+esac
+
+
+# 25. Byt namn på flik: Alt+Shift+N, skriv nytt namn, spara i sessionen.
+export LIGHTTERM_STATUS_FILE=$WORK/rename.txt
+start_case rename 3200 -e sh
+sleep 1.0
+send 'key 49 1 9' 'key 49 0 9' 'key 0 0 0'
+sleep 0.3
+send 'combo 4 22'
+sleep 0.2
+send 'type min'
+sleep 0.2
+send 'key 28 1 0' 'key 28 0 0'
+sleep 0.3
+finish_case
+unset LIGHTTERM_STATUS_FILE
+RN=""
+[ -f "$WORK/rename.txt" ] && RN=$(cat "$WORK/rename.txt")
+if [ "$RN" != "min" ]; then
+    fail "rename: väntade fliknamnet 'min', fick '$RN'"
+fi
+
+# 26. Stängningsbekräftelse: Esc avbryter, Retur stänger.
+start_case closeconfirm 2600 -e sh
+sleep 1.0
+send 'type sleep 30' 'key 28 1 0' 'key 28 0 0'
+sleep 0.4
+send 'combo 5 17'
+sleep 0.4
+send 'key 1 1 0' 'key 1 0 0'
+sleep 0.3
+if ! kill -0 "$APP_PID" 2>/dev/null; then
+    fail "closeconfirm: fönstret stängdes trots Esc"
+fi
+finish_case
+
+# 26b. Stängningsbekräftelse: Retur stänger fönstret.
+start_case closeok 2800 -e sh
+sleep 1.0
+send 'type sleep 30' 'key 28 1 0' 'key 28 0 0'
+sleep 0.3
+send 'combo 5 19'
+sleep 0.2
+send 'key 105 1 8' 'key 105 0 8' 'key 0 0 0'
+sleep 0.2
+send 'combo 5 17'
+sleep 0.3
+send 'key 28 1 0' 'key 28 0 0'
+sleep 0.3
+finish_case
+
+# 26c. Stängningsbekräftelse: en upptagen bakgrundspanel stoppar stängning av fliken.
+start_case closetabbg 3200 -e sh
+sleep 1.0
+send 'type sleep 30' 'key 28 1 0' 'key 28 0 0'
+sleep 0.3
+send 'combo 5 19'
+sleep 0.4
+send 'combo 5 45'
+sleep 0.3
+if ! kill -0 "$APP_PID" 2>/dev/null; then
+    fail "closetabbg: fliken stängdes trots upptagen bakgrundspanel"
+fi
+send 'key 1 1 0' 'key 1 0 0'
+sleep 0.2
+if ! kill -0 "$APP_PID" 2>/dev/null; then
+    fail "closetabbg: fönstret stängdes trots Esc"
+fi
+finish_case
+
+# 27. Panelkontroll: dela, ändra storlek, maximera och jämna ut.
+start_case pane 3200 -e sh
+sleep 1.0
+send 'combo 5 19'
+sleep 0.3
+send 'key 106 1 9' 'key 106 0 9'
+sleep 0.2
+send 'key 108 1 9' 'key 108 0 9'
+sleep 0.2
+send 'key 44 1 9' 'key 44 0 9'
+sleep 0.3
+send 'key 44 1 9' 'key 44 0 9'
+sleep 0.2
+send 'key 18 1 9' 'key 18 0 9'
+sleep 0.3
+finish_case
+
+# 28. Fliköverflöd: många flikar rullar i flikraden.
+start_case tabsoverflow 5000 -e sh
+sleep 1.0
+for _ in $(seq 1 20); do
+    send 'combo 5 20'
+    sleep 0.1
+done
+sleep 0.3
+send 'move 300 15' 'scroll -2'
+sleep 0.3
 finish_case
 
 if [ "$FAILS" -gt 0 ]; then

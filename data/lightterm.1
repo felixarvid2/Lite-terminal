@@ -1,4 +1,4 @@
-.TH LIGHTTERM 1 "2026-12-28" "LightTerm 1.2.0" "User Commands"
+.TH LIGHTTERM 1 "2026-12-29" "LightTerm 2.0.0" "User Commands"
 .SH NAME
 lightterm \- lightweight terminal for Linux
 .SH SYNOPSIS
@@ -18,10 +18,14 @@ lightterm \- lightweight terminal for Linux
 .RB [ \-t | \-\-toggle ]
 .SH DESCRIPTION
 .B lightterm
-is a graphical terminal for Linux with its own terminal emulation built on
-Xlib and Xft. It has tabs, split panes, scrollback, search, copy and paste,
-clickable links, shell integration, themes, session restore and a settings
-dialog.
+is a graphical terminal for Linux with tabs, split panes, scrollback, search,
+copy and paste, clickable links, shell integration, themes, session restore and
+a settings dialog. It is a small launcher that starts the Wayland backend when
+.B WAYLAND_DISPLAY
+is set and the X11 backend otherwise. The installed backends are
+.B lightterm-x11
+and
+.BR lightterm-backend-wayland .
 .PP
 The program runs as a single process. A new tab, pane or window is therefore
 cheap in memory. Scrollback is limited to 5000 lines by default. History lines
@@ -44,6 +48,14 @@ drop-down terminal.
 .B \-\-no\-restore
 Do not restore the previous session. A fresh window is opened instead.
 .TP
+.BR \-\-backend =\fIx11\fR|\fIwayland\fR
+Force a backend instead of choosing from
+.BR WAYLAND_DISPLAY .
+.TP
+.B \-\-migrate\-config
+Show how an old version 1 configuration would be migrated, with line numbers
+for warnings. The configuration file and any backup file are left unchanged.
+.TP
 .BR \-h ", " \-\-help
 Show help and exit.
 .TP
@@ -57,8 +69,9 @@ before the text is sent to the terminal.
 Programs can request clipboard writes with OSC 52. Such requests are ignored
 unless
 .I allow_osc52=true
-is set in the settings. Requests are limited to the OSC buffer (about 6 kB of
-decoded text).
+is set in the settings. Requests are limited to
+.I osc52_max
+bytes of decoded text (default 65536).
 .SH LINKS
 Web addresses and existing file paths are opened with Ctrl+click. Programs can
 also send OSC 8 hyperlinks. Ctrl+Shift+U shows link hints: every visible link
@@ -108,10 +121,28 @@ and
 a value starting with \(lqsv\(rq selects the Swedish interface when
 .I language=auto
 is used. English is the default.
-.SH SEE ALSO
+.SH CONFIGURATION
 Settings can be changed in the program with Ctrl+, or in the configuration
-file. The interface language is selected with
+file. The file starts with
+.I version=2
+and uses
+.IR font_family ,
+.I window_width
+and
+.IR window_height .
+The old keys
+.IR font ,
+.I width
+and
+.I height
+still work but print a deprecation warning. Old version 1 files are migrated at
+startup, and the original is saved as
+.IR lightterm.ini.v1.bak .
+Invalid values and unknown keys are reported with their line number. The
+interface language is selected with
 .I language=auto|en|sv
 .
+.SH SEE ALSO
+.BR lightterm-wayland (1)
 .SH AUTHOR
 LightTerm contributors.

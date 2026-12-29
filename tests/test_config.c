@@ -110,6 +110,7 @@ test_load_save(void)
                      "scroll_on_output=true\n"
                      "scroll_on_keystroke=false\n"
                      "shell=  /bin/dash  \n"
+                     "editor=  /usr/bin/vim -f  \n"
                      "allow_osc52=true\n"
                      "restore_session=false\n"
                      "language=sv\n"
@@ -126,6 +127,7 @@ test_load_save(void)
     CHECK(c.copy_on_select == 0 && c.audible_bell == 1 && c.hyperlinks == 0);
     CHECK(c.scroll_on_output == 1 && c.scroll_on_keystroke == 0);
     CHECK(strcmp(c.shell, "/bin/dash") == 0);
+    CHECK(strcmp(c.editor, "/usr/bin/vim -f") == 0);
     CHECK(c.allow_osc52 == 1 && c.restore_session == 0);
     CHECK(strcmp(c.language, "sv") == 0);
     CHECK(c.window_width == 420 && c.window_height == 10000);
@@ -197,6 +199,226 @@ test_i18n(void)
     CHECK(i18n_is_sv() == 0);
 }
 
+
+static void
+test_prefs_keys(void)
+{
+    CHECK(lt_prefs_key_count() == 22);
+    CHECK(strcmp(lt_prefs_key_at(0), "theme") == 0);
+    CHECK(lt_prefs_key_at(21) != NULL);
+    CHECK(lt_prefs_key_at(22) == NULL);
+
+    char dir[] = "/tmp/lt-cfgkeys-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    setenv("XDG_CONFIG_HOME", dir, 1);
+    Config c;
+    config_set_defaults(&c);
+    CHECK(config_save(&c) == 1);
+    char path[600];
+    snprintf(path, sizeof(path), "%s/lightterm/lightterm.ini", dir);
+    FILE *fp = fopen(path, "r");
+    CHECK(fp != NULL);
+    if (fp != NULL) {
+        char line[512];
+        int found = 0;
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            if (line[0] == '[' || line[0] == '#' || line[0] == '\n')
+                continue;
+            if (strncmp(line, "version=", 8) == 0)
+                continue;
+            char *eq = strchr(line, '=');
+            if (eq == NULL)
+                continue;
+            *eq = '\0';
+            const char *key = line;
+            if (strcmp(key, "font") == 0)
+                key = "font_family";
+            else if (strcmp(key, "width") == 0)
+                key = "window_width";
+            else if (strcmp(key, "height") == 0)
+                key = "window_height";
+            int ok = 0;
+            for (int i = 0; i < lt_prefs_key_count(); i++) {
+                if (strcmp(lt_prefs_key_at(i), key) == 0)
+                    ok = 1;
+            }
+            CHECK(ok == 1);
+            found++;
+        }
+        fclose(fp);
+        CHECK(found == lt_prefs_key_count());
+    }
+}
+
+
+static void
+test_migration_and_deprecation(void)
+{
+    const char *v1 =
+        "# min gamla konfiguration\n"
+        "[appearance]\n"
+        "theme=gruvbox-dark\n"
+        "font=Hack\n"
+        "font_size=99\n"
+        "cursor_shape=block\n"
+        "cursor_blink=yes\n"
+        "\n"
+        "[behavior]\n"
+        "scrollback=1234\n"
+        "audible_bell=off\n"
+        "notifications=maybe\n"
+        "shell=/bin/sh\n"
+        "\n"
+        "[window]\n"
+        "width=800\n"
+        "height=abc\n"
+        "\n"
+        "[unknown]\n"
+        "foo=bar\n";
+    char out[8192], report[2048];
+    int w = lt_config_migrate_text(v1, out, sizeof(out), report, sizeof(report));
+    CHECK(w == 4);
+    CHECK(strncmp(out, "version=2\n", 10) == 0);
+    CHECK(strstr(out, "font_family=Hack") != NULL);
+    CHECK(strstr(out, "window_width=800") != NULL);
+    CHECK(strstr(out, "window_height=620") != NULL);
+    CHECK(strstr(out, "font_size=48") != NULL);
+    CHECK(strstr(out, "notifications=false") != NULL);
+    CHECK(strstr(out, "cursor_blink=true") != NULL);
+    CHECK(strstr(out, "scrollback=1234") != NULL);
+    CHECK(strstr(out, "shell=/bin/sh") != NULL);
+    CHECK(strstr(out, "[keys]") != NULL);
+    CHECK(strstr(out, "[themes]") != NULL);
+    CHECK(strstr(out, "# min gamla konfiguration") != NULL);
+    CHECK(strstr(report, "lightterm.ini:5:") != NULL);
+    CHECK(strstr(report, "lightterm.ini:12:") != NULL);
+    CHECK(strstr(report, "lightterm.ini:17:") != NULL);
+    CHECK(strstr(report, "lightterm.ini:20:") != NULL);
+    CHECK(strstr(out, "foo=bar") == NULL);
+
+    /* Automatisk migrering med säkerhetskopia */
+    char dir[] = "/tmp/lt-mig-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    setenv("XDG_CONFIG_HOME", dir, 1);
+    char ldir[600], path[640], bak[700];
+    snprintf(ldir, sizeof(ldir), "%s/lightterm", dir);
+    mkdir(ldir, 0700);
+    snprintf(path, sizeof(path), "%s/lightterm.ini", ldir);
+    snprintf(bak, sizeof(bak), "%s.v1.bak", path);
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL);
+    if (f != NULL) {
+        fputs(v1, f);
+        fclose(f);
+    }
+    Config c;
+    config_load(&c);
+    CHECK(strcmp(c.font_family, "Hack") == 0);
+    CHECK(c.window_width == 800);
+    CHECK(c.scrollback == 1234);
+    CHECK(c.font_size == 48);
+    CHECK(c.notifications == 0);
+    FILE *nf = fopen(path, "r");
+    CHECK(nf != NULL);
+    if (nf != NULL) {
+        char buf[8192] = "";
+        size_t n = fread(buf, 1, sizeof(buf) - 1, nf);
+        buf[n] = '\0';
+        fclose(nf);
+        CHECK(strncmp(buf, "version=2\n", 10) == 0);
+        CHECK(strstr(buf, "[keys]") != NULL);
+    }
+    FILE *bf = fopen(bak, "r");
+    CHECK(bf != NULL);
+    if (bf != NULL) {
+        char buf[4096] = "";
+        size_t n = fread(buf, 1, sizeof(buf) - 1, bf);
+        buf[n] = '\0';
+        fclose(bf);
+        CHECK(strncmp(buf, "# min gamla konfiguration", 25) == 0);
+    }
+
+    /* Gammal nyckel i en v2-fil varnar men fungerar */
+    Config d;
+    config_load(&d);
+    CHECK(config_deprecation_count() == 0);
+    f = fopen(path, "w");
+    if (f != NULL) {
+        fputs("version=2\n[appearance]\nfont=Legacy\n", f);
+        fclose(f);
+    }
+    config_load(&d);
+    CHECK(config_deprecation_count() == 1);
+    CHECK(strcmp(d.font_family, "Legacy") == 0);
+
+    /* Ogiltiga värden och okända nycklar i en v2-fil rapporteras med radnummer. */
+    f = fopen(path, "w");
+    if (f != NULL) {
+        fputs("version=2\n[appearance]\nfont_size=99\n[behavior]\nnotifications=maybe\nhello=1\n", f);
+        fclose(f);
+    }
+    fflush(stderr);
+    int saved = dup(2);
+    FILE *cap = tmpfile();
+    CHECK(saved >= 0 && cap != NULL);
+    if (saved >= 0 && cap != NULL) {
+        dup2(fileno(cap), 2);
+        config_load(&d);
+        fflush(stderr);
+        dup2(saved, 2);
+        close(saved);
+        rewind(cap);
+        char err[4096] = "";
+        size_t en = fread(err, 1, sizeof(err) - 1, cap);
+        err[en] = '\0';
+        fclose(cap);
+        CHECK(strstr(err, "lightterm.ini:3: font_size=99: out of range, clamped") != NULL);
+        CHECK(strstr(err, "lightterm.ini:5: notifications=maybe: invalid value, using default") != NULL);
+        CHECK(strstr(err, "lightterm.ini:6: hello=1: unknown key, skipped") != NULL);
+    }
+    CHECK(d.font_size == 48 && d.notifications == 0);
+
+    /* --migrate-config: torrkörning ändrar varken fil eller säkerhetskopia */
+    char dir2[] = "/tmp/lt-dry-XXXXXX";
+    CHECK(mkdtemp(dir2) != NULL);
+    setenv("XDG_CONFIG_HOME", dir2, 1);
+    char ldir2[600], path2[640], bak2[700], dry[16384];
+    snprintf(ldir2, sizeof(ldir2), "%s/lightterm", dir2);
+    mkdir(ldir2, 0700);
+    snprintf(path2, sizeof(path2), "%s/lightterm.ini", ldir2);
+    snprintf(bak2, sizeof(bak2), "%s.v1.bak", path2);
+    f = fopen(path2, "w");
+    CHECK(f != NULL);
+    if (f != NULL) {
+        fputs(v1, f);
+        fclose(f);
+    }
+    CHECK(config_migrate_dry_run(dry, sizeof(dry)) == 1);
+    CHECK(strstr(dry, "Dry run:") != NULL);
+    CHECK(strstr(dry, "lightterm.ini:5:") != NULL);
+    nf = fopen(path2, "r");
+    CHECK(nf != NULL);
+    if (nf != NULL) {
+        char buf[8192] = "";
+        size_t n = fread(buf, 1, sizeof(buf) - 1, nf);
+        buf[n] = '\0';
+        fclose(nf);
+        CHECK(strcmp(buf, v1) == 0);
+    }
+    CHECK(access(bak2, F_OK) != 0);
+    f = fopen(path2, "w");
+    CHECK(f != NULL);
+    if (f != NULL) {
+        fputs("version=2\n[appearance]\nfont_size=12\n", f);
+        fclose(f);
+    }
+    CHECK(config_migrate_dry_run(dry, sizeof(dry)) == 0);
+    CHECK(strstr(dry, "redan version 2") != NULL);
+    unlink(path2);
+    CHECK(config_migrate_dry_run(dry, sizeof(dry)) == -1);
+    CHECK(strstr(dry, "Ingen konfigurationsfil") != NULL);
+}
+
 int
 main(void)
 {
@@ -204,6 +426,8 @@ main(void)
     test_themes();
     test_load_save();
     test_i18n();
+    test_prefs_keys();
+    test_migration_and_deprecation();
     if (g_fail > 0) {
         fprintf(stderr, "%d av %d kontroller misslyckades\n", g_fail, g_run);
         return 1;

@@ -1,69 +1,86 @@
-.TH LIGHTTERM-WAYLAND 1 "2026-12-28" "LightTerm 1.2.0" "User Commands"
+.TH LIGHTTERM-WAYLAND 1 "2026-12-29" "LightTerm 2.0.0" "User Commands"
 .SH NAME
-lightterm-wayland \\- lightweight terminal for Wayland
+lightterm-wayland \- launcher alias for the Wayland backend of LightTerm
 .SH SYNOPSIS
 .B lightterm-wayland
-.RB [ \\-d
+.RB [ \-d
 .IR DIRECTORY ]
-.RB [ \\-e
+.RB [ \-e
 .IR COMMAND
 .RI [ ARG ...]]
 .br
 .B lightterm-wayland
-.RB [ \\-\\- ]
+.RB [ \-\- ]
 .IR COMMAND
 .RI [ ARG ...]
 .br
 .B lightterm-wayland
 .SH DESCRIPTION
 .B lightterm-wayland
-is the Wayland build of LightTerm, a graphical terminal for Linux with its own
-terminal emulation. It has the same features as
-.BR lightterm (1):
-tabs, split panes, scrollback, search, copy and paste, clickable links, shell
-integration, themes, session restore and a settings dialog.
+is a launcher alias that always starts the Wayland backend of
+.BR lightterm (1),
+even when
+.B WAYLAND_DISPLAY
+is not set. The backend is installed as
+.BR lightterm-backend-wayland .
 .PP
-The program uses the Wayland client library together with Cairo and Pango on
-software buffers from
+It is a graphical terminal for Linux with tabs, split panes, scrollback, search,
+copy and paste, clickable links, shell integration, themes, session restore and
+a settings dialog. Settings and the session file are shared with the X11
+backend.
+.PP
+The Wayland backend uses the Wayland client library together with Cairo and
+Pango on software buffers from
 .BR wl_shm .
 It needs a compositor that supports
 .B xdg_wm_base
 and
 .BR wl_shm .
-Settings and the session file are shared with
-.BR lightterm .
-Like the X11 version, it runs as a single process; new tabs, panes and windows
+Like the X11 backend, it runs as a single process; new tabs, panes and windows
 start only a new terminal and shell.
 .SH OPTIONS
 .TP
-.BR \\-d ", " \\-\\-directory =\\fIDIRECTORY\\fR
+.BR \-d ", " \-\-directory =\fIDIRECTORY\fR
 Start the terminal in the given directory.
 .TP
-.BR \\-e ", " \\-\\-execute
+.BR \-e ", " \-\-execute
 Run the given command instead of the shell. The rest of the command line are
 the arguments of the command.
 .TP
-.B \\-\\-no\\-restore
+.B \-\-backend=\fIx11\fR|\fIwayland\fR
+Handled by the launcher. With
+.B lightterm-wayland
+only
+.I wayland
+is accepted.
+.TP
+.B \-\-no\-restore
 Do not restore the previous session. A fresh window is opened instead.
 .TP
-.BR \\-h ", " \\-\\-help
+.B \-\-migrate\-config
+Show how an old version 1 configuration would be migrated, with line numbers
+for warnings. The configuration file and any backup file are left unchanged.
+.TP
+.BR \-h ", " \-\-help
 Show help and exit.
 .TP
-.BR \\-V ", " \\-\\-version
+.BR \-V ", " \-\-version
 Show version and exit.
 .SH WAYLAND NOTES
 .TP
-.B Clipboard
+.B Clipboard and input
 Copy and paste use the regular clipboard
 .RB ( CLIPBOARD )
 through
-.BR wl_data_device .
-The primary selection is not implemented; middle-click pastes the regular
-clipboard. Offered MIME types are
-.IR text/plain;charset=utf-8 ,
-.I UTF8_STRING
-and
-.IR text/plain .
+.BR wl_data_device ;
+middle-click pastes the primary selection when the compositor supports
+.BR wp_primary_selection_unstable_v1 .
+Input methods use
+.B text-input-v3
+when the compositor advertises it. Without it, typing still works through
+.BR wl_keyboard .
+File drop uses
+.IR text/uri-list .
 .TP
 .B Window management
 The window uses its own header bar and requests client-side decoration with
@@ -76,7 +93,7 @@ requests.
 .TP
 .B Toggle
 The X11 flag
-.BR \\-t / \\-\\-toggle
+.BR \-t / \-\-toggle
 is accepted but has no effect, because Wayland has no portable way to hide or
 show a window from another process. A normal window opens in the running
 instance. The option is not listed in the help text.
@@ -84,9 +101,13 @@ instance. The option is not listed in the help text.
 .B Rendering and scaling
 All drawing goes through Cairo and Pango into
 .B wl_shm
-buffers; there is no EGL or OpenGL path. Buffers are rendered at scale 1, so
-HiDPI and fractional scaling depend on the compositor stretching the surface.
-Input methods (IME) are not supported.
+buffers; there is no EGL or OpenGL path. HiDPI and fractional scaling use
+.B wp_viewporter
+and
+.B wp_fractional_scale_v1
+when the compositor advertises them. Without
+.B wp_viewporter
+the window is rendered at scale 1.
 .TP
 .B Single instance
 One instance runs per Wayland display. Further invocations send their
@@ -100,7 +121,9 @@ and Esc cancels. Control characters other than tab and line breaks are removed
 before the text is sent to the terminal. OSC 52 clipboard writes are ignored
 unless
 .I allow_osc52=true
-is set in the settings; they use the regular clipboard.
+is set in the settings; they use the regular clipboard and are limited to
+.I osc52_max
+bytes of decoded text (default 65536).
 .SH ENVIRONMENT
 .TP
 .B WAYLAND_DISPLAY
@@ -123,28 +146,28 @@ Together with
 .B LC_ALL
 and
 .BR LC_MESSAGES ,
-a value starting with \\(lqsv\\(rq selects the Swedish interface when
+a value starting with \(lqsv\(rq selects the Swedish interface when
 .I language=auto
 is used. English is the default.
 .SH FILES
 .TP
 .I $XDG_CONFIG_HOME/lightterm/lightterm.ini
-Settings, shared with the X11 version.
+Settings, shared with the X11 backend.
 .TP
 .I $XDG_CONFIG_HOME/lightterm/session
 Saved window, tab, pane layout and working directories for session restore,
-shared with the X11 version.
+shared with the X11 backend.
 .TP
 .I $(PREFIX)/share/lightterm/lightterm-integration.bash
 .TQ
 .I $(PREFIX)/share/lightterm/lightterm-integration.zsh
 .TQ
 .I $(PREFIX)/share/lightterm/lightterm-integration.fish
-Shell integration for bash, zsh and fish, shared with the X11 version.
+Shell integration for bash, zsh and fish, shared with the X11 backend.
 .SH SEE ALSO
 .BR lightterm (1)
 .PP
-The Wayland build was tested with a headless Weston compositor and with a
+The Wayland backend was tested with a headless Weston compositor and with a
 small test compositor in
 .IR tests/smoke-wayland.sh .
 It has not yet been verified on a full desktop compositor.

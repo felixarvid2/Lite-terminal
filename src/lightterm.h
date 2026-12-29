@@ -10,12 +10,14 @@
 
 #include <X11/Xlib.h>
 #include <X11/Xft/Xft.h>
+#include <regex.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <time.h>
 
 #define LIGHTTERM_NAME "LightTerm"
-#define LIGHTTERM_VERSION "1.2.0"
+#define LIGHTTERM_VERSION "2.0.0"
 #define LIGHTTERM_APP_ID "se.lightterm.LightTerm"
 
 /* En färgpalett för terminalen. Alla färger är strängar i formatet #rrggbb. */
@@ -46,10 +48,14 @@ typedef struct {
     int scroll_on_output;
     int scroll_on_keystroke;
     char shell[512];
+    char editor[256];   /* redigerare för länkar med radnummer */
     int window_width;
     int window_height;
     int allow_osc52;      /* tillåt program att sätta urklipp via OSC 52 */
+    int osc52_max;        /* största urklipp via OSC 52 i byte */
     int restore_session;  /* återställ flikar och paneler vid start */
+    int notifications;    /* skicka OSC 9/777 till skrivbordet när fönstret inte har fokus */
+    int visual_bell;      /* visuell klocka i stället för ljud */
     char language[8];     /* auto, en eller sv */
 } Config;
 
@@ -60,6 +66,14 @@ int i18n_is_sv(void);
 
 /* config.c */
 void config_set_defaults(Config *cfg);
+int lt_prefs_key_count(void);
+const char *lt_prefs_key_at(int i);
+long long lt_now_ms(void);
+int lt_bell_tick(long long *until, long long now);
+int config_migrate_dry_run(char *out, size_t outsz);
+void lt_notify(const char *title, const char *body);
+int config_deprecation_count(void);
+int lt_config_migrate_text(const char *v1, char *out, size_t outsz, char *report, size_t reportsz);
 void config_load(Config *cfg);
 int config_save(const Config *cfg);
 const Theme *theme_get(const char *id);
@@ -131,6 +145,12 @@ typedef struct Term {
     int cursor_visible, app_cursor, app_keypad;
     int mouse_mode;              /* 0, 1000, 1002 eller 1003 */
     int mouse_sgr, bracketed_paste, focus_report;
+    int sync_output;             /* DEC 2026: skjut upp ritning tills läget stängs */
+    time_t sync_since;           /* när synkroniserad utdata slogs på */
+    int kitty_flags;             /* tangentbordsprotokoll (kitty), 0 = av */
+    int kitty_stack[8];
+    int kitty_depth;
+    int modify_other_keys;       /* xterm modifyOtherKeys, 0 = av */
 
     /* Teckentabeller (DEC specialgrafik) och senaste tecknet (REP) */
     int g0_gfx, g1_gfx, gl;
@@ -153,8 +173,10 @@ typedef struct Term {
     int nparams;
     int params[24];
     int cur_val, cur_digits;
-    char osc[8192];
+    char *osc;
     int osc_len;
+    int osc_cap;
+    size_t osc52_max;            /* största OSC 52-urklipp i byte */
     uint32_t utf8_cp;
     int utf8_need;
 
@@ -168,7 +190,8 @@ typedef struct Term {
 
     /* Markering: [start, slut) i logiska radnummer */
     int sel_active;
-    int sel_mode;                /* 0 tecken, 1 ord, 2 rad */
+    int sel_mode;                /* 0 tecken, 1 ord, 2 rad, 3 block */
+    int sel_block;               /* rektangulär blockmarkering */
     long sel_aline; int sel_acol; /* ankare */
     long sel_line0, sel_line1;
     int sel_col0, sel_col1;
@@ -182,6 +205,9 @@ typedef struct Term {
     int dirty;
     int title_dirty;
     int bell;
+    int notify_pending;
+    char notify_title[128];
+    char notify_body[256];
     int exited;
     int closing;
     int fd;
@@ -211,6 +237,7 @@ typedef struct Term {
 /* Livscykel */
 void term_init(Term *t, int cols, int rows, int scrollback);
 void term_free(Term *t);
+void term_set_osc52_max(Term *t, size_t max);
 void term_set_theme(Term *t, const Theme *th);
 void term_set_size(Term *t, int cols, int rows);
 void term_set_scrollback(Term *t, int lines);
@@ -225,6 +252,7 @@ void term_queue(Term *t, const char *data, size_t len);
 int term_flush(Term *t);
 void term_write_str(Term *t, const char *s);
 int term_has_output(const Term *t);
+int term_sync_blocked(const Term *t);
 
 /* Tangentbord och mus */
 void term_key(Term *t, KeySym ks, const char *utf8, int ulen, unsigned mods);
@@ -267,6 +295,35 @@ void lt_utf8_decode(const char *s, uint32_t *cp, int *bytes);
 unsigned char *lt_b64_decode(const char *in, size_t len, int *out_len);
 int lt_text_has_newline(const char *s, size_t len);
 int lt_count_lines(const char *s, size_t len);
+char *lt_shell_quote(const char *s);
+char *lt_uris_to_paste(const char *list, size_t len, int *lines);
+
+/* Sökning och redigerarlänkar (term.c) */
+typedef struct {
+    const char *needle;
+    int nlen;
+    char *nlow;
+    regex_t *re;
+    int regex;
+} LtPat;
+int lt_pat_prepare(LtPat *pt, const char *needle, int case_sens, int regex);
+void lt_pat_free(LtPat *pt);
+int lt_search_find(Term *T, const LtPat *pt, long start_line, int start_col, int dir, long *ol,
+                   int *oc, int *olen);
+int term_search_count(Term *T, const char *needle, int case_sens, int regex, long hl_line,
+                      int hl_col, int *index);
+int lt_link_edit_target(const char *uri, char *path, size_t psz, int *line, int *col);
+const char *lt_editor_choice(const char *setting);
+int lt_editor_args(char *editor, const char *path, int line, int col, char *plus1, size_t p1sz,
+                   char *plus2, size_t p2sz, char **argv, int max);
+int lt_tab_layout(const int *want, int n, int avail, int active, int *first, int *widths);
+int lt_term_busy(Term *t);
+void lt_pct_encode(const char *s, char *out, size_t outsz);
+void lt_pct_decode(const char *s, char *out, size_t outsz);
+
+/* Inbyggda emoji-bilder (emoji.c) */
+int lt_emoji_art(uint32_t cp, const char *const **rows);
+uint32_t lt_emoji_pixel(char c);
 
 /* ------------------------------------------------------------------------- */
 /* Gränssnitt (ui.c) och programstart (main.c)                               */
@@ -283,6 +340,11 @@ typedef struct App {
     Colormap cmap;
     Atom utf8_string, clipboard, targets, text_atom, wm_protocols, wm_delete;
     Atom net_wm_name, net_wm_pid, net_wm_state, net_wm_state_fs, paste_prop;
+    Atom xdnd_aware, xdnd_enter, xdnd_position, xdnd_status, xdnd_drop, xdnd_finished, xdnd_leave;
+    Atom xdnd_selection, uri_list, drop_prop, xdnd_copy;
+    Window xdnd_src;
+    Win *xdnd_win;
+    int xdnd_fallback;
     XIM im;
     Config config;
     const Theme *theme;

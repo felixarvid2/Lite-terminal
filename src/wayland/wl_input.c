@@ -11,168 +11,19 @@
 /* Sökning                                                                   */
 /* ------------------------------------------------------------------------- */
 
-typedef struct {
-    const char *needle;
-    int nlen;
-    char *nlow;
-    regex_t *re;
-    int regex;
-} Pat;
 
-static int
-pat_prepare(Pat *pt, const char *needle, int case_sens, int regex)
-{
-    memset(pt, 0, sizeof(*pt));
-    pt->needle = needle;
-    pt->nlen = (int)strlen(needle);
-    pt->regex = regex;
-    if (regex) {
-        pt->re = malloc(sizeof(regex_t));
-        if (pt->re == NULL)
-            return -1;
-        int flags = REG_EXTENDED;
-        if (!case_sens)
-            flags |= REG_ICASE;
-        if (regcomp(pt->re, needle, flags) != 0) {
-            free(pt->re);
-            pt->re = NULL;
-            return -1;
-        }
-    } else {
-        pt->nlow = malloc((size_t)pt->nlen + 1);
-        if (pt->nlow == NULL)
-            return -1;
-        for (int i = 0; i <= pt->nlen; i++) {
-            unsigned char c = (unsigned char)needle[i];
-            pt->nlow[i] = (char)(case_sens ? c : tolower(c));
-        }
-    }
-    return 0;
-}
-
+/* Skriver sökstatus till LIGHTTERM_STATUS_FILE (för röktester). */
 static void
-pat_free(Pat *pt)
+search_status_debug(const char *status)
 {
-    if (pt->re != NULL) {
-        regfree(pt->re);
-        free(pt->re);
-    }
-    free(pt->nlow);
-}
-
-static int
-search_find(Term *T, const Pat *pt, long start_line, int start_col, int dir, long *ol, int *oc,
-            int *olen)
-{
-    long n = term_line_count(T);
-    if (n <= 0)
-        return 0;
-    int bufsz = T->cols * 4 + 8;
-    char *text = malloc((size_t)bufsz);
-    char *low = malloc((size_t)bufsz);
-    int *colmap = malloc(sizeof(int) * (size_t)(bufsz + 1));
-    if (text == NULL || low == NULL || colmap == NULL) {
-        free(text);
-        free(low);
-        free(colmap);
-        return 0;
-    }
-    int found = 0;
-    long fl = 0;
-    int fc = 0, fw = 0;
-    long l = start_line;
-    if (l < 0)
-        l = dir > 0 ? 0 : n - 1;
-    if (l >= n)
-        l = n - 1;
-
-    for (long step = 0; step < n && !found; step++) {
-        int len = term_line_text(T, l, text, bufsz, colmap, bufsz);
-        int mincol = (l == start_line && dir > 0) ? start_col : 0;
-        int maxcol = (l == start_line && dir < 0) ? start_col : INT_MAX;
-        if (len > 0) {
-            if (pt->regex) {
-                int off = 0;
-                regmatch_t pm;
-                while (off <= len && regexec(pt->re, text + off, 1, &pm, 0) == 0) {
-                    int s = off + (int)pm.rm_so;
-                    int e = off + (int)pm.rm_eo;
-                    if (e > s) {
-                        int c0 = colmap[s];
-                        int c1 = colmap[e];
-                        if (dir > 0) {
-                            if (c0 >= mincol) {
-                                found = 1;
-                                fl = l;
-                                fc = c0;
-                                fw = c1 - c0;
-                                break;
-                            }
-                        } else if (c1 <= maxcol) {
-                            found = 1;
-                            fl = l;
-                            fc = c0;
-                            fw = c1 - c0;
-                        }
-                    }
-                    if (pm.rm_eo == 0)
-                        off++;
-                    else
-                        off = e;
-                }
-            } else if (pt->nlen <= len) {
-                int cs = (pt->nlow[0] == pt->needle[0]);
-                if (cs) {
-                    memcpy(low, text, (size_t)len + 1);
-                } else {
-                    for (int i = 0; i <= len; i++)
-                        low[i] = (char)tolower((unsigned char)text[i]);
-                }
-                const char *p = low;
-                while ((p = strstr(p, pt->nlow)) != NULL) {
-                    int s = (int)(p - low);
-                    int e = s + pt->nlen;
-                    int c0 = colmap[s];
-                    int c1 = colmap[e];
-                    if (dir > 0) {
-                        if (c0 >= mincol) {
-                            found = 1;
-                            fl = l;
-                            fc = c0;
-                            fw = c1 - c0;
-                            break;
-                        }
-                    } else if (c1 <= maxcol) {
-                        found = 1;
-                        fl = l;
-                        fc = c0;
-                        fw = c1 - c0;
-                    }
-                    p++;
-                }
-            }
-        }
-        if (found)
-            break;
-        if (dir > 0) {
-            l++;
-            if (l >= n)
-                l = 0;
-        } else {
-            l--;
-            if (l < 0)
-                l = n - 1;
-        }
-    }
-    free(text);
-    free(low);
-    free(colmap);
-    if (found) {
-        *ol = fl;
-        *oc = fc;
-        *olen = fw;
-    }
-    return found;
+    const char *p = getenv("LIGHTTERM_STATUS_FILE");
+    if (p == NULL || p[0] == '\0')
+        return;
+    FILE *f = fopen(p, "w");
+    if (f == NULL)
+        return;
+    fprintf(f, "%s\n", status != NULL ? status : "");
+    fclose(f);
 }
 
 void
@@ -186,17 +37,19 @@ wl_search_step(WlWin *w, int backward)
         w->match_valid = 0;
         if (T != NULL)
             term_hl_clear(T);
+        search_status_debug(w->search_status);
         w->dirty = 1;
         return;
     }
     if (T == NULL)
         return;
-    Pat pt;
-    if (pat_prepare(&pt, w->search_text, w->search_case, w->search_regex) != 0) {
+    LtPat pt;
+    if (lt_pat_prepare(&pt, w->search_text, w->search_case, w->search_regex) != 0) {
         snprintf(w->search_status, sizeof(w->search_status), "%s", tr("Ogiltigt uttryck"));
         w->search_err = 1;
         w->match_valid = 0;
         term_hl_clear(T);
+        search_status_debug(w->search_status);
         w->dirty = 1;
         return;
     }
@@ -217,7 +70,7 @@ wl_search_step(WlWin *w, int backward)
     }
     long fl = 0;
     int fc = 0, fw = 0;
-    if (search_find(T, &pt, sl, sc, backward ? -1 : 1, &fl, &fc, &fw)) {
+    if (lt_search_find(T, &pt, sl, sc, backward ? -1 : 1, &fl, &fc, &fw)) {
         w->match_line = fl;
         w->match_col = fc;
         w->match_len = fw;
@@ -226,13 +79,20 @@ wl_search_step(WlWin *w, int backward)
         w->search_err = 0;
         term_hl_set(T, fl, fc, fc + fw);
         term_ensure_visible(T, fl);
+        int idx = 0;
+        int total = term_search_count(T, w->search_text, w->search_case, w->search_regex, fl,
+                                      fc, &idx);
+        if (idx > 0 && total > 0)
+            snprintf(w->search_status, sizeof(w->search_status), "%d %s %d", idx, tr("av"),
+                     total);
     } else {
         w->match_valid = 0;
         snprintf(w->search_status, sizeof(w->search_status), "%s", tr("Inga träffar"));
         w->search_err = 1;
         term_hl_clear(T);
     }
-    pat_free(&pt);
+    lt_pat_free(&pt);
+    search_status_debug(w->search_status);
     w->dirty = 1;
 }
 
@@ -256,6 +116,8 @@ wl_search_show(WlWin *w)
 {
     if (w == NULL)
         return;
+    if (!w->search_visible && w->active != NULL)
+        w->search_view = w->active->term.view_off;
     w->search_visible = 1;
     w->search_focus = 1;
     w->search_selall = 1;
@@ -270,14 +132,24 @@ wl_search_hide(WlWin *w)
 {
     if (w == NULL || !w->search_visible)
         return;
-    if (w->active != NULL)
-        term_hl_clear(&w->active->term);
+    if (w->active != NULL) {
+        Term *T = &w->active->term;
+        term_hl_clear(T);
+        int hist = term_hist_lines(T);
+        T->view_off = w->search_view;
+        if (T->view_off > hist)
+            T->view_off = hist;
+        if (T->view_off < 0)
+            T->view_off = 0;
+        T->dirty = 1;
+    }
     w->match_valid = 0;
     w->search_visible = 0;
     w->search_focus = 0;
     w->search_selall = 0;
     w->search_status[0] = '\0';
     w->search_err = 0;
+    search_status_debug(w->search_status);
     wl_layout(w);
     w->dirty = 1;
 }
@@ -338,21 +210,30 @@ path_token_uri(const char *tok)
         return NULL;
     if (access(p, F_OK) == 0)
         return p;
-    char *c = strrchr(p, ':');
-    while (c != NULL) {
-        if (c[1] == '\0')
+    char *orig = strdup(p);
+    if (orig == NULL) {
+        free(p);
+        return NULL;
+    }
+    int ok = 0;
+    for (int pass = 0; pass < 2 && !ok; pass++) {
+        char *c = strrchr(p, ':');
+        if (c == NULL || c[1] == '\0')
             break;
         char *end = NULL;
-        (void)strtol(c + 1, &end, 10);
-        if (end == NULL || *end != '\0')
+        long v = strtol(c + 1, &end, 10);
+        if (end == NULL || *end != '\0' || v <= 0)
             break;
         *c = '\0';
         if (access(p, F_OK) == 0)
-            return p;
-        c = strrchr(p, ':');
+            ok = 1;
     }
     free(p);
-    return NULL;
+    if (!ok) {
+        free(orig);
+        return NULL;
+    }
+    return orig;
 }
 
 static int
@@ -465,6 +346,37 @@ row_links(Term *T, long line, WlLinkHint *arr, int *n, int max)
     }
     free(text);
     free(cmap);
+}
+
+static void
+wl_pane_equal(WlPane *p)
+{
+    if (p == NULL || !p->split)
+        return;
+    p->ratio = 0.5;
+    wl_pane_equal(p->a);
+    wl_pane_equal(p->b);
+}
+
+static void
+wl_pane_adjust(WlWin *w, int dir, double delta)
+{
+    if (w->active == NULL || w->active->pane == NULL)
+        return;
+    WlPane *p = w->active->pane;
+    while (p->parent != NULL && p->parent->dir != dir)
+        p = p->parent;
+    if (p->parent == NULL)
+        return;
+    WlPane *par = p->parent;
+    double r = par->ratio + (par->a == p ? delta : -delta);
+    if (r < 0.05)
+        r = 0.05;
+    if (r > 0.95)
+        r = 0.95;
+    par->ratio = r;
+    wl_layout(w);
+    w->dirty = 1;
 }
 
 void
@@ -621,6 +533,13 @@ static const MenuItem main_items[] = {
     {"Dela höger", A_SPLIT_R, 0},
     {"Dela nedåt", A_SPLIT_D, 0},
     {"Synkronisera skrivning", A_SYNC_INPUT, 0},
+    {"Byt namn på flik", A_RENAME_TAB, 0},
+    {"Maximera panel", A_PANE_MAX, 0},
+    {"Lika stora paneler", A_PANE_EQUAL, 0},
+    {"Bredare panel", A_PANE_WIDER, 0},
+    {"Smalare panel", A_PANE_NARROWER, 0},
+    {"Högre panel", A_PANE_TALLER, 0},
+    {"Kortare panel", A_PANE_SHORTER, 0},
     {"Stäng panel", A_CLOSE_PANE, 0},
     {"Stäng flik", A_CLOSE_TAB, 0},
     {"Stäng fönster", A_CLOSE_WIN, 0},
@@ -805,6 +724,8 @@ prefs_open(WlWin *w)
     w->draft = w->app->config;
     snprintf(w->shell_edit, sizeof(w->shell_edit), "%s", w->draft.shell);
     w->shell_len = (int)strlen(w->shell_edit);
+    snprintf(w->editor_edit, sizeof(w->editor_edit), "%s", w->draft.editor);
+    w->editor_len = (int)strlen(w->editor_edit);
     w->prefs_dd = -1;
     w->prefs_focus = 0;
     w->popup = 0;
@@ -835,12 +756,21 @@ prefs_commit(WlWin *w)
     w->shell_edit[w->shell_len] = '\0';
     trim_in_place(w->shell_edit);
     snprintf(w->draft.shell, sizeof(w->draft.shell), "%s", w->shell_edit);
+    if (w->editor_len < 0)
+        w->editor_len = 0;
+    if (w->editor_len >= (int)sizeof(w->editor_edit))
+        w->editor_len = (int)sizeof(w->editor_edit) - 1;
+    w->editor_edit[w->editor_len] = '\0';
+    trim_in_place(w->editor_edit);
+    snprintf(w->draft.editor, sizeof(w->draft.editor), "%s", w->editor_edit);
     w->app->config = w->draft;
     config_save(&w->app->config);
     i18n_init(w->app->config.language);
     w->overlay = OV_NONE;
     w->prefs_dd = -1;
     w->prefs_focus = 0;
+    w->rename_tab = NULL;
+    w->close_action = 0;
     wl_app_apply_settings(w->app);
 }
 
@@ -854,12 +784,26 @@ overlay_close(WlWin *w)
     w->overlay = OV_NONE;
     w->prefs_dd = -1;
     w->prefs_focus = 0;
+    w->rename_tab = NULL;
+    w->close_action = 0;
     w->dirty = 1;
+}
+
+static int
+wl_pane_tree_busy(WlPane *p)
+{
+    if (p == NULL)
+        return 0;
+    if (p->split)
+        return wl_pane_tree_busy(p->a) || wl_pane_tree_busy(p->b);
+    return p->term != NULL && lt_term_busy(&p->term->term);
 }
 
 static void
 wl_do_action(WlWin *w, int action)
 {
+    int force_close = w->close_ok;
+    w->close_ok = 0;
     WlApp *app = w->app;
     switch (action) {
     case A_NEW_TAB:
@@ -909,15 +853,75 @@ wl_do_action(WlWin *w, int action)
         wl_split(w, 1);
         break;
     case A_CLOSE_PANE:
+        if (!force_close && w->active != NULL && lt_term_busy(&w->active->term)) {
+            w->close_action = A_CLOSE_PANE;
+            w->overlay = OV_CLOSE_CONFIRM;
+            w->dirty = 1;
+            break;
+        }
+        if (w->active_tab != NULL && w->active != NULL && w->active_tab->max_pane == w->active->pane)
+            w->active_tab->max_pane = NULL;
         if (w->active != NULL)
             wl_terminal_close(w->active);
         break;
     case A_CLOSE_TAB:
+        if (!force_close && w->active_tab != NULL && wl_pane_tree_busy(w->active_tab->root)) {
+            w->close_action = A_CLOSE_TAB;
+            w->overlay = OV_CLOSE_CONFIRM;
+            w->dirty = 1;
+            break;
+        }
         wl_close_tab(w, w->active_tab);
         break;
     case A_CLOSE_WIN:
+        if (!force_close) {
+            int busy = 0;
+            for (WlTab *t = w->tabs; t != NULL; t = t->next) {
+                if (wl_pane_tree_busy(t->root))
+                    busy = 1;
+            }
+            if (busy) {
+                w->close_action = A_CLOSE_WIN;
+                w->overlay = OV_CLOSE_CONFIRM;
+                w->dirty = 1;
+                break;
+            }
+        }
         wl_win_close(w);
         break;
+    case A_RENAME_TAB:
+        if (w->active_tab != NULL) {
+            w->rename_tab = w->active_tab;
+            if (w->active_tab->custom[0] != '\0')
+                snprintf(w->rename_text, sizeof(w->rename_text), "%s", w->active_tab->custom);
+            else
+                snprintf(w->rename_text, sizeof(w->rename_text), "%.120s",
+                         w->active_tab->active != NULL && w->active_tab->active->term.title[0] != '\0'
+                             ? w->active_tab->active->term.title : "Terminal");
+            w->rename_len = (int)strlen(w->rename_text);
+            w->rename_cur = w->rename_len;
+            w->overlay = OV_RENAME;
+            w->dirty = 1;
+        }
+        break;
+    case A_PANE_MAX:
+        if (w->active_tab != NULL && w->active != NULL) {
+            w->active_tab->max_pane = w->active_tab->max_pane == NULL ? w->active->pane : NULL;
+            wl_layout(w);
+            w->dirty = 1;
+        }
+        break;
+    case A_PANE_EQUAL:
+        if (w->active_tab != NULL) {
+            wl_pane_equal(w->active_tab->root);
+            wl_layout(w);
+            w->dirty = 1;
+        }
+        break;
+    case A_PANE_WIDER: wl_pane_adjust(w, 0, 0.05); break;
+    case A_PANE_NARROWER: wl_pane_adjust(w, 0, -0.05); break;
+    case A_PANE_TALLER: wl_pane_adjust(w, 1, 0.05); break;
+    case A_PANE_SHORTER: wl_pane_adjust(w, 1, -0.05); break;
     case A_ZOOM_IN:
         wl_zoom_step(w, 1);
         break;
@@ -1065,12 +1069,14 @@ prefs_click(WlWin *w, int x, int y)
         w->dirty = 1;
         return;
     }
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 11; i++) {
         if (hit_rect(x, y, L.sw_x, L.sw_y[i], L.sw_w + 6, 18)) {
             int *flag = i == 0 ? &d->cursor_blink : i == 1 ? &d->bold_is_bright :
                         i == 2 ? &d->copy_on_select : i == 3 ? &d->audible_bell :
                         i == 4 ? &d->hyperlinks : i == 5 ? &d->scroll_on_output :
-                        i == 6 ? &d->scroll_on_keystroke : &d->allow_osc52;
+                        i == 6 ? &d->scroll_on_keystroke : i == 7 ? &d->allow_osc52 :
+                        i == 8 ? &d->notifications : i == 9 ? &d->visual_bell :
+                        &d->restore_session;
             *flag = !*flag;
             w->dirty = 1;
             return;
@@ -1087,6 +1093,63 @@ prefs_click(WlWin *w, int x, int y)
         d->scrollback += 500;
         if (d->scrollback > 200000)
             d->scrollback = 200000;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.reset_x, L.reset_y, L.reset_w, L.reset_h)) {
+        config_set_defaults(d);
+        snprintf(w->shell_edit, sizeof(w->shell_edit), "%s", d->shell);
+        w->shell_len = (int)strlen(w->shell_edit);
+        snprintf(w->editor_edit, sizeof(w->editor_edit), "%s", d->editor);
+        w->editor_len = (int)strlen(w->editor_edit);
+        w->prefs_focus = 0;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.ed_x, L.ed_y, L.ed_w, L.ed_h)) {
+        w->prefs_focus = 2;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.osc_minus_x, L.osc_y, 24, 24)) {
+        d->osc52_max -= 65536;
+        if (d->osc52_max < 1024)
+            d->osc52_max = 1024;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.osc_plus_x, L.osc_y, 24, 24)) {
+        d->osc52_max += 65536;
+        if (d->osc52_max > 16 * 1024 * 1024)
+            d->osc52_max = 16 * 1024 * 1024;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.win_minus_x, L.win_w_y, 24, 24)) {
+        d->window_width -= 40;
+        if (d->window_width < 420)
+            d->window_width = 420;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.win_plus_x, L.win_w_y, 24, 24)) {
+        d->window_width += 40;
+        if (d->window_width > 10000)
+            d->window_width = 10000;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.win_minus_x, L.win_h_y, 24, 24)) {
+        d->window_height -= 40;
+        if (d->window_height < 280)
+            d->window_height = 280;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.win_plus_x, L.win_h_y, 24, 24)) {
+        d->window_height += 40;
+        if (d->window_height > 10000)
+            d->window_height = 10000;
         w->dirty = 1;
         return;
     }
@@ -1140,6 +1203,68 @@ overlay_key(WlWin *w, KeySym ks, const char *buf, int ulen, int shift, int ctrl,
             wl_win_paste_confirm(w, 0);
         return;
     }
+    if (w->overlay == OV_RENAME) {
+        if (ks == XK_Escape) {
+            overlay_close(w);
+            return;
+        }
+        if (ks == XK_Return || ks == XK_KP_Enter) {
+            if (w->rename_tab != NULL) {
+                snprintf(w->rename_tab->custom, sizeof(w->rename_tab->custom), "%s", w->rename_text);
+                search_status_debug(w->rename_tab->custom);
+            }
+            w->rename_tab = NULL;
+            w->overlay = OV_NONE;
+            w->dirty = 1;
+            return;
+        }
+        if (ks == XK_BackSpace) {
+            if (w->rename_len > 0) {
+                w->rename_len--;
+                while (w->rename_len > 0 && ((unsigned char)w->rename_text[w->rename_len] & 0xC0) == 0x80)
+                    w->rename_len--;
+                w->rename_text[w->rename_len] = '\0';
+                w->dirty = 1;
+            }
+            return;
+        }
+        if (ctrl && (ks == XK_u || ks == XK_U)) {
+            w->rename_len = 0;
+            w->rename_text[0] = '\0';
+            w->dirty = 1;
+            return;
+        }
+        if (!ctrl && !alt && ulen > 0) {
+            for (int i = 0; i < ulen; i++) {
+                unsigned char ch = (unsigned char)buf[i];
+                if (ch < 0x20 || ch == 0x7f)
+                    continue;
+                if (w->rename_len + 1 < (int)sizeof(w->rename_text)) {
+                    w->rename_text[w->rename_len++] = (char)ch;
+                    w->rename_text[w->rename_len] = '\0';
+                }
+            }
+            w->dirty = 1;
+        }
+        return;
+    }
+    if (w->overlay == OV_CLOSE_CONFIRM) {
+        if (ks == XK_Return || ks == XK_KP_Enter || ks == XK_y || ks == XK_Y) {
+            int act = w->close_action;
+            w->close_action = 0;
+            w->close_ok = 1;
+            w->overlay = OV_NONE;
+            if (act != 0)
+                wl_do_action(w, act);
+            else
+                w->dirty = 1;
+        } else if (ks == XK_Escape || ks == XK_n || ks == XK_N) {
+            w->overlay = OV_NONE;
+            w->close_action = 0;
+            w->dirty = 1;
+        }
+        return;
+    }
     if (w->overlay == OV_PREFS) {
         if (ks == XK_Escape) {
             overlay_close(w);
@@ -1150,7 +1275,7 @@ overlay_key(WlWin *w, KeySym ks, const char *buf, int ulen, int shift, int ctrl,
             return;
         }
         if (ks == XK_Tab) {
-            w->prefs_focus = w->prefs_focus == 1 ? 0 : 1;
+            w->prefs_focus = w->prefs_focus == 0 ? 1 : w->prefs_focus == 1 ? 2 : 0;
             w->prefs_dd = -1;
             w->dirty = 1;
             return;
@@ -1182,6 +1307,36 @@ overlay_key(WlWin *w, KeySym ks, const char *buf, int ulen, int shift, int ctrl,
                     w->shell_edit[w->shell_len] = '\0';
                     w->dirty = 1;
                 }
+            }
+        }
+        return;
+    }
+    if (w->prefs_focus == 2) {
+        if (ks == XK_BackSpace) {
+            if (w->editor_len > 0) {
+                w->editor_len--;
+                while (w->editor_len > 0 &&
+                       ((unsigned char)w->editor_edit[w->editor_len] & 0xC0) == 0x80)
+                    w->editor_len--;
+                w->editor_edit[w->editor_len] = '\0';
+                w->dirty = 1;
+            }
+            return;
+        }
+        if (ctrl && (ks == XK_a || ks == XK_A || ks == XK_u || ks == XK_U)) {
+            w->editor_len = 0;
+            w->editor_edit[0] = '\0';
+            w->dirty = 1;
+            return;
+        }
+        if (ctrl || alt)
+            return;
+        if (ulen > 0) {
+            if (w->editor_len + ulen < (int)sizeof(w->editor_edit)) {
+                memcpy(w->editor_edit + w->editor_len, buf, (size_t)ulen);
+                w->editor_len += ulen;
+                w->editor_edit[w->editor_len] = '\0';
+                w->dirty = 1;
             }
         }
         return;
@@ -1229,6 +1384,18 @@ wl_shortcut(WlWin *w, KeySym ks, int shift, int ctrl, int alt)
         case XK_0: wl_do_action(w, A_ZOOM_RESET); return 1;
         case XK_Page_Down: wl_do_action(w, A_TAB_NEXT); return 1;
         case XK_Page_Up: wl_do_action(w, A_TAB_PREV); return 1;
+        default: break;
+        }
+    }
+    if (alt && shift && !ctrl) {
+        switch (ks) {
+        case XK_Left: wl_do_action(w, A_PANE_NARROWER); return 1;
+        case XK_Right: wl_do_action(w, A_PANE_WIDER); return 1;
+        case XK_Up: wl_do_action(w, A_PANE_SHORTER); return 1;
+        case XK_Down: wl_do_action(w, A_PANE_TALLER); return 1;
+        case XK_z: case XK_Z: wl_do_action(w, A_PANE_MAX); return 1;
+        case XK_e: case XK_E: wl_do_action(w, A_PANE_EQUAL); return 1;
+        case XK_n: case XK_N: wl_do_action(w, A_RENAME_TAB); return 1;
         default: break;
         }
     }
@@ -1452,7 +1619,36 @@ wl_win_key(WlWin *w, KeySym ks, const char *buf, int ulen, int shift, int ctrl, 
             term_sel_clear(T);
         w->blink_on = 1;
         w->dirty = 1;
+        wl_text_input_sync(w);
     }
+}
+
+/* Text från en inmatningsmetod (text-input-v3): skicka som vanlig text. */
+void
+wl_win_commit_text(WlWin *w, const char *text)
+{
+    if (w == NULL || text == NULL || w->active == NULL || w->overlay != OV_NONE || w->popup)
+        return;
+    Term *T = &w->active->term;
+    const char *p = text;
+    while (*p != '\0') {
+        uint32_t cp = 0;
+        int nb = 0;
+        lt_utf8_decode(p, &cp, &nb);
+        if (nb < 1)
+            nb = 1;
+        if (cp >= 0x20 || cp == '\t') {
+            if (w->app->config.scroll_on_keystroke && T->view_off > 0)
+                term_scroll_to(T, 0);
+            term_key(T, NoSymbol, p, nb, 0);
+        }
+        p += nb;
+    }
+    if (T->sel_active)
+        term_sel_clear(T);
+    w->blink_on = 1;
+    w->dirty = 1;
+    wl_text_input_sync(w);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1600,8 +1796,56 @@ header_click(WlWin *w, int button, int x, int y)
             return;
         }
         wl_make_active(w, tabs[i]->active);
+        w->drag = DRAG_TAB;
+        w->drag_tab = tabs[i];
+        w->drag_tab_x = x;
+        w->dirty = 1;
         return;
     }
+}
+
+/* Flyttar en flik till en ny plats i fliklistan (drag omlott i sidhuvudet). */
+static void
+wl_tab_reorder(WlWin *w, WlTab *tab, int target)
+{
+    WlTab *tabs[32];
+    int xs[32], ws[32], cxs[32], plus_x;
+    int n = wl_header_tabs_layout(w, tabs, xs, ws, cxs, &plus_x);
+    int cur = -1;
+    for (int i = 0; i < n; i++) {
+        if (tabs[i] == tab)
+            cur = i;
+    }
+    if (cur < 0 || target < 0 || target >= n || target == cur)
+        return;
+    WlTab *rest[32];
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        if (tabs[i] != tab)
+            rest[m++] = tabs[i];
+    }
+    if (tab->prev != NULL)
+        tab->prev->next = tab->next;
+    else
+        w->tabs = tab->next;
+    if (tab->next != NULL)
+        tab->next->prev = tab->prev;
+    else
+        w->last_tab = tab->prev;
+    WlTab *before = target < m ? rest[target] : NULL;
+    tab->prev = before != NULL ? before->prev : w->last_tab;
+    tab->next = before;
+    if (before != NULL)
+        before->prev = tab;
+    else
+        w->last_tab = tab;
+    if (tab->prev != NULL)
+        tab->prev->next = tab;
+    else
+        w->tabs = tab;
+    w->dirty = 1;
+    if (w->app != NULL)
+        w->app->session_dirty = 1;
 }
 
 static int
@@ -1714,6 +1958,25 @@ wl_win_pointer_motion(WlWin *w, double dx, double dy, unsigned mods)
         }
         return;
     }
+    if (w->drag == DRAG_TAB && w->drag_tab != NULL) {
+        WlTab *tabs[32];
+        int xs[32], ws[32], cxs[32], plus_x;
+        int n = wl_header_tabs_layout(w, tabs, xs, ws, cxs, &plus_x);
+        for (int i = 0; i < n; i++) {
+            if (tabs[i] != w->drag_tab)
+                continue;
+            if (x > xs[i] + ws[i] && i + 1 < n) {
+                wl_tab_reorder(w, w->drag_tab, i + 1);
+                return;
+            }
+            if (x < xs[i] && i > 0) {
+                wl_tab_reorder(w, w->drag_tab, i - 1);
+                return;
+            }
+            break;
+        }
+        return;
+    }
     if (w->drag == DRAG_SELECT && w->drag_term != NULL) {
         WlTerm *t = w->drag_term;
         if (t->term.closing)
@@ -1785,6 +2048,7 @@ wl_win_pointer_button(WlWin *w, int button, int pressed, double dx, double dy, u
         w->drag = DRAG_NONE;
         w->drag_term = NULL;
         w->drag_pane = NULL;
+        w->drag_tab = NULL;
         w->dirty = 1;
         return;
     }
@@ -1863,12 +2127,14 @@ wl_win_pointer_button(WlWin *w, int button, int pressed, double dx, double dy, u
             w->click_count = 1;
             mode = 0;
         }
+        if (mods & TM_ALT)
+            mode = 3;
         term_sel_start(T, logical, col, mode);
         w->drag = DRAG_SELECT;
         w->drag_term = t;
         w->dirty = 1;
     } else if (button == 2) {
-        wl_clipboard_paste(w);
+        wl_primary_selection_paste(w);
     } else if (button == 3) {
         menu_open(w, x, y, 1);
     }
@@ -1882,8 +2148,15 @@ wl_win_pointer_axis(WlWin *w, double dx, double dy, int dir)
         return;
     int x = (int)dx, y = (int)dy;
     int top = W_HDR_H + (w->search_visible ? W_SEARCH_H : 0);
-    if (y >= top)
+    if (y < W_HDR_H) {
+        w->tab_scroll += dir > 0 ? 1 : -1;
+        if (w->tab_scroll < 0)
+            w->tab_scroll = 0;
+        w->tab_scroll_manual = 1;
+        w->dirty = 1;
+    } else if (y >= top) {
         wheel_at(w, x, y, dir);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1922,8 +2195,18 @@ wl_pty_read(WlApp *app, WlTerm *t)
                 else if (t->tab->activity == 0)
                     t->tab->activity = 1;
             }
-            if (t->term.bell)
+            if (t->term.notify_pending) {
+                t->term.notify_pending = 0;
+                if (app->config.notifications && !visible)
+                    lt_notify(t->term.notify_title, t->term.notify_body);
+            }
+            if (t->term.bell) {
+                if (app->config.visual_bell) {
+                    w->bell_until = (long long)lt_now_ms() + 150;
+                    w->dirty = 1;
+                }
                 t->term.bell = 0;
+            }
             if (t->term.title_dirty) {
                 t->term.title_dirty = 0;
                 if (w->active == t)

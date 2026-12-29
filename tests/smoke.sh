@@ -4,7 +4,7 @@
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BIN=${BIN:-$ROOT/build/lightterm}
+BIN=${BIN:-$ROOT/build/lightterm-x11}
 ASAN_BIN=${ASAN_BIN:-$ROOT/build/lightterm-asan}
 FAILS=0
 
@@ -178,6 +178,81 @@ if WID=$(wait_window 40); then
     sleep 0.8
     LINE=$(grep -c '^T ' "$SESSION" 2>/dev/null || echo 0)
     [ "$LINE" -eq 1 ] && pass "--no-restore ignorerar gammal session" || fail "--no-restore gav $LINE flikar"
+fi
+kill -9 "$PID" 2>/dev/null
+wait "$PID" 2>/dev/null
+
+
+# 6. Fliknamn, stängningsbekräftelse och panelkontroll (X11)
+export LIGHTTERM_STATUS_FILE=$TMP/rename.txt
+"$BIN" --no-restore -e sh >/dev/null 2>&1 &
+PID=$!
+if WID=$(wait_window 40); then
+    sleep 0.8
+    xdotool windowfocus --sync "$WID" 2>/dev/null || true
+    xdotool key --clearmodifiers alt+shift+n
+    sleep 0.3
+    xdotool key --clearmodifiers ctrl+u
+    sleep 0.2
+    xdotool type --delay 20 "min"
+    sleep 0.2
+    xdotool key Return
+    sleep 0.4
+    RN=$(cat "$TMP/rename.txt" 2>/dev/null || true)
+    [ "$RN" = "min" ] && pass "X11: fliknamn" || fail "X11: fliknamn blev '$RN'"
+    xdotool key --clearmodifiers ctrl+shift+q
+    for _ in $(seq 1 30); do kill -0 "$PID" 2>/dev/null || break; sleep 0.1; done
+fi
+kill -9 "$PID" 2>/dev/null
+wait "$PID" 2>/dev/null
+unset LIGHTTERM_STATUS_FILE
+
+"$BIN" --no-restore -e sh >/dev/null 2>&1 &
+PID=$!
+if WID=$(wait_window 40); then
+    sleep 0.8
+    xdotool windowfocus --sync "$WID" 2>/dev/null || true
+    xdotool type --delay 20 "sleep 30"
+    xdotool key Return
+    sleep 0.4
+    xdotool key --clearmodifiers ctrl+shift+w
+    sleep 0.4
+    if kill -0 "$PID" 2>/dev/null; then pass "X11: stängningsfråga"; else fail "X11: stängde trots barnprocess"; fi
+    xdotool key Escape
+    sleep 0.3
+    if kill -0 "$PID" 2>/dev/null; then pass "X11: Esc avbryter stängning"; else fail "X11: Esc stängde fönstret"; fi
+    xdotool key --clearmodifiers ctrl+shift+w
+    sleep 0.3
+    xdotool key Return
+    for _ in $(seq 1 30); do kill -0 "$PID" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$PID" 2>/dev/null; then fail "X11: Retur stängde inte"; fi
+fi
+kill -9 "$PID" 2>/dev/null
+wait "$PID" 2>/dev/null
+
+"$BIN" --no-restore -e sh >/dev/null 2>&1 &
+PID=$!
+if WID=$(wait_window 40); then
+    sleep 0.8
+    xdotool windowfocus --sync "$WID" 2>/dev/null || true
+    xdotool key --clearmodifiers ctrl+shift+r
+    sleep 0.3
+    xdotool key --clearmodifiers alt+shift+Right
+    sleep 0.2
+    xdotool key --clearmodifiers alt+shift+z
+    sleep 0.2
+    xdotool key --clearmodifiers alt+shift+z
+    sleep 0.2
+    xdotool key --clearmodifiers alt+shift+e
+    sleep 0.2
+    if kill -0 "$PID" 2>/dev/null; then pass "X11: panelkontroll"; else fail "X11: panelkontroll kraschade"; fi
+    xdotool key --clearmodifiers ctrl+shift+q
+    for _ in $(seq 1 30); do kill -0 "$PID" 2>/dev/null || break; sleep 0.1; done
+    if [ -f "$SESSION" ] && grep -q '^S 0 ' "$SESSION"; then
+        pass "X11: delningsförhållande sparat"
+    else
+        fail "X11: delningsförhållande saknas i sessionen"
+    fi
 fi
 kill -9 "$PID" 2>/dev/null
 wait "$PID" 2>/dev/null

@@ -1,0 +1,108 @@
+/* LightTerm 2.0 – en ingång som väljer Wayland eller X11.
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static const char *
+base_name(const char *p)
+{
+    const char *s = strrchr(p, '/');
+    return s != NULL ? s + 1 : p;
+}
+
+static int
+try_exec(const char *dir, const char *name, char **argv)
+{
+    char path[2048];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    execv(path, argv);
+    return errno;
+}
+
+int
+main(int argc, char **argv)
+{
+    const char *force = NULL;
+    const char *me = base_name(argv[0]);
+    if (strstr(me, "wayland") != NULL)
+        force = "wayland";
+    char **nargv = calloc((size_t)argc + 2, sizeof(char *));
+    if (nargv == NULL)
+        return 1;
+    int n = 0;
+    nargv[n++] = argv[0];
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0 || strcmp(argv[i], "-e") == 0 ||
+            strcmp(argv[i], "--execute") == 0) {
+            while (i < argc)
+                nargv[n++] = argv[i++];
+            break;
+        }
+        if (strncmp(argv[i], "--backend=", 10) == 0) {
+            force = argv[i] + 10;
+            continue;
+        }
+        if (strcmp(argv[i], "--backend") == 0) {
+            if (i + 1 >= argc || strcmp(argv[i + 1], "--") == 0) {
+                fprintf(stderr, "%s: --backend needs a value (x11 or wayland)\n", "LightTerm");
+                free(nargv);
+                return 2;
+            }
+            force = argv[++i];
+            continue;
+        }
+        nargv[n++] = argv[i];
+    }
+    nargv[n] = NULL;
+    if (force != NULL && strcmp(force, "x11") != 0 && strcmp(force, "wayland") != 0) {
+        fprintf(stderr, "%s: ogiltig bakände '%s' (använd x11 eller wayland)\n",
+                "LightTerm", force);
+        free(nargv);
+        return 2;
+    }
+
+    char exe[1024];
+    ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (len <= 0) {
+        fprintf(stderr, "%s: kan inte hitta programmets sökväg\n", "LightTerm");
+        free(nargv);
+        return 127;
+    }
+    exe[len] = '\0';
+    char *slash = strrchr(exe, '/');
+    if (slash != NULL)
+        *slash = '\0';
+
+    int want_wl;
+    if (force != NULL)
+        want_wl = strcmp(force, "wayland") == 0;
+    else {
+        const char *wd = getenv("WAYLAND_DISPLAY");
+        want_wl = wd != NULL && wd[0] != '\0';
+    }
+    static const char *const wl_names[] = {"lightterm-backend-wayland", "lightterm-wayland", NULL};
+    static const char *const x11_names[] = {"lightterm-x11", NULL};
+    int last = 0;
+    int passes = force != NULL ? 1 : 2;
+    for (int pass = 0; pass < passes; pass++) {
+        int use_wl = pass == 0 ? want_wl : !want_wl;
+        const char *const *names = use_wl ? wl_names : x11_names;
+        for (int i = 0; names[i] != NULL; i++) {
+            int e = try_exec(exe, names[i], nargv);
+            if (e != 0)
+                last = e;
+        }
+    }
+    fprintf(stderr, "%s: kunde inte starta någon bakände: %s\n",
+            "LightTerm", strerror(last != 0 ? last : ENOENT));
+    free(nargv);
+    return 127;
+}

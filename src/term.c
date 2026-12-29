@@ -6,6 +6,7 @@
 #include "lightterm.h"
 
 #include <X11/keysym.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -195,6 +196,143 @@ lt_text_has_newline(const char *s, size_t len)
     return 0;
 }
 
+/* Citerar en filsökväg för ett skal. Enkla ord lämnas orörda. */
+char *
+lt_shell_quote(const char *s)
+{
+    if (s == NULL)
+        s = "";
+    int safe = s[0] != '\0';
+    for (const char *p = s; *p != '\0' && safe; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || strchr("_./:@%+=-,", (char)c) != NULL))
+            safe = 0;
+    }
+    if (safe) {
+        size_t n = strlen(s);
+        char *r = malloc(n + 1);
+        if (r != NULL)
+            memcpy(r, s, n + 1);
+        return r;
+    }
+    size_t n = strlen(s);
+    char *out = malloc(n * 4 + 3);
+    if (out == NULL)
+        return NULL;
+    size_t o = 0;
+    out[o++] = '\'';
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '\'') {
+            memcpy(out + o, "'\\''", 4);
+            o += 4;
+        } else {
+            out[o++] = s[i];
+        }
+    }
+    out[o++] = '\'';
+    out[o] = '\0';
+    return out;
+}
+
+static int
+uri_hex(int c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* Gör en text/uri-list till skal-citerade sökvägar, en per rad. */
+char *
+lt_uris_to_paste(const char *list, size_t len, int *lines)
+{
+    char *out = NULL;
+    size_t out_len = 0, out_cap = 0;
+    int nlines = 0;
+    size_t i = 0;
+    while (i < len) {
+        size_t start = i;
+        while (i < len && list[i] != '\n' && list[i] != '\r')
+            i++;
+        size_t end = i;
+        while (i < len && (list[i] == '\n' || list[i] == '\r'))
+            i++;
+        if (end <= start || list[start] == '#')
+            continue;
+        size_t ulen = end - start;
+        const char *uri = list + start;
+        int is_file = ulen >= 7 && strncmp(uri, "file://", 7) == 0;
+        char *path = NULL;
+        if (is_file) {
+            size_t p = start + 7;
+            while (p < end && list[p] != '/')
+                p++;
+            /* file:///sökväg eller file://localhost/sökväg */
+            char *dec = malloc(end - p + 1);
+            if (dec == NULL)
+                continue;
+            size_t d = 0;
+            for (; p < end; p++) {
+                if (list[p] == '%' && p + 2 < end && uri_hex(list[p + 1]) >= 0 &&
+                    uri_hex(list[p + 2]) >= 0) {
+                    dec[d++] = (char)(uri_hex(list[p + 1]) * 16 + uri_hex(list[p + 2]));
+                    p += 2;
+                } else {
+                    dec[d++] = list[p];
+                }
+            }
+            dec[d] = '\0';
+            path = dec;
+        } else {
+            path = malloc(ulen + 1);
+            if (path == NULL)
+                continue;
+            memcpy(path, uri, ulen);
+            path[ulen] = '\0';
+        }
+        char *q = is_file ? lt_shell_quote(path) : NULL;
+        if (!is_file && q == NULL) {
+            size_t qn = strlen(path);
+            q = malloc(qn + 1);
+            if (q != NULL)
+                memcpy(q, path, qn + 1);
+        }
+        free(path);
+        if (q == NULL)
+            continue;
+        size_t ql = strlen(q);
+        if (out_len + ql + 2 > out_cap) {
+            size_t ncap = out_cap == 0 ? 256 : out_cap * 2;
+            while (ncap < out_len + ql + 2)
+                ncap *= 2;
+            char *nb = realloc(out, ncap);
+            if (nb == NULL) {
+                free(q);
+                break;
+            }
+            out = nb;
+            out_cap = ncap;
+        }
+        if (nlines > 0)
+            out[out_len++] = '\n';
+        memcpy(out + out_len, q, ql);
+        out_len += ql;
+        nlines++;
+        free(q);
+    }
+    if (out != NULL)
+        out[out_len] = '\0';
+    else
+        out = calloc(1, 1);
+    if (lines != NULL)
+        *lines = nlines;
+    return out;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Cellrader och ringbuffertar                                               */
 /* ------------------------------------------------------------------------- */
@@ -278,18 +416,21 @@ slab_release(Slab *s)
     munmap(s, SLAB_SIZE);
 }
 
-/* Radflaggor: skalintegrationens markeringar sparas på raden. */
+/* Radflaggor: skalintegrationens markeringar och mjuk radbrytning sparas
+ * på raden. */
 enum {
     ROW_MARK_PROMPT = 1,   /* OSC 133;A: kommandopromptens första rad */
     ROW_MARK_CMD = 2,      /* OSC 133;C: kommandots utdata börjar */
     ROW_MARK_CMD_END = 4,  /* OSC 133;D: kommandot är klart */
+    ROW_WRAP = 8,          /* raden fortsätter på nästa rad (mjuk brytning) */
 };
 
 typedef struct {
     int len;   /* antal celler i raden (payload) */
     int clen;  /* > 0: payload är zlib-komprimerad, annars len Cell */
     Slab *slab; /* NULL: mallocerad hel rad */
-    uint8_t flags; /* ROW_MARK_* */
+    uint8_t flags; /* ROW_MARK_* och ROW_WRAP */
+    uint16_t w;    /* kolumnantal när raden bröts mjukt */
 } RowHdr;
 
 #define ROWHDR(l) (((RowHdr *)(l)) - 1)
@@ -305,6 +446,7 @@ row_alloc_raw(int len)
     h->clen = 0;
     h->slab = NULL;
     h->flags = 0;
+    h->w = 0;
     l = (Cell *)(h + 1);
     return l;
 }
@@ -318,6 +460,7 @@ row_alloc_small(int len, int clen, size_t payload)
     h->clen = clen;
     h->slab = slab_cur;
     h->flags = 0;
+    h->w = 0;
     return (Cell *)(h + 1);
 }
 
@@ -369,8 +512,10 @@ row_trim(Cell *l, int len)
     if (h->clen != 0 || h->len <= len)
         return l;
     uint8_t flags = h->flags;
+    uint16_t width = h->w;
     Cell *nl = row_alloc_small(len, 0, sizeof(Cell) * (size_t)len);
     ROWHDR(nl)->flags = flags;
+    ROWHDR(nl)->w = width;
     memcpy(nl, l, sizeof(Cell) * (size_t)len);
     free(h);
     return nl;
@@ -411,9 +556,11 @@ row_make_full(Cell *l, int cols)
     if (h->clen == 0 && h->len >= cols)
         return l;
     uint8_t flags = h->flags;
+    uint16_t width = h->w;
     nl = line_alloc(cols, default_cell());
     row_expand(l, nl, cols);
     ROWHDR(nl)->flags = flags;
+    ROWHDR(nl)->w = width;
     row_free(l);
     return nl;
 }
@@ -440,6 +587,7 @@ row_compress(Cell *l)
     }
     Cell *nl = row_alloc_small(h->len, (int)dst, (size_t)dst);
     ROWHDR(nl)->flags = h->flags;
+    ROWHDR(nl)->w = h->w;
     memcpy(nl, tmp, (size_t)dst);
     free(tmp);
     row_free(l);
@@ -589,6 +737,13 @@ term_init(Term *t, int cols, int rows, int scrollback)
     t->fd = -1;
     t->hl_line = -1;
     t->compact_cursor = 0;
+    t->osc_cap = 8192;
+    t->osc = malloc((size_t)t->osc_cap);
+    if (t->osc != NULL)
+        t->osc[0] = '\0';
+    else
+        t->osc_cap = 0;
+    t->osc52_max = 65536;
     t->top = 0;
     t->bottom = rows - 1;
     t->fg = COLOR_DEF_FG;
@@ -630,7 +785,20 @@ term_free(Term *t)
     free(t->clip_req);
     t->clip_req = NULL;
     t->clip_req_len = 0;
+    free(t->osc);
+    t->osc = NULL;
+    t->osc_cap = 0;
     term_clear_hyperlinks(t);
+}
+
+void
+term_set_osc52_max(Term *t, size_t max)
+{
+    if (max < 1024)
+        max = 1024;
+    if (max > 16u * 1024u * 1024u)
+        max = 16u * 1024u * 1024u;
+    t->osc52_max = max;
 }
 
 void
@@ -687,6 +855,8 @@ term_reset(Term *t)
     t->progress_state = 0;
     t->compact_cursor = 0;
     t->focus_report = 0;
+    t->sync_output = 0;
+    t->sync_since = 0;
     t->g0_gfx = 0;
     t->g1_gfx = 0;
     t->gl = 0;
@@ -747,6 +917,17 @@ int
 term_has_output(const Term *t)
 {
     return t->out_len > 0;
+}
+
+/* Sant medan programmet håller synkroniserad utdata (DEC 2026) på. En
+ * säkerhetsgräns på två sekunder hindrar att fönstret fryser för alltid om
+ * programmet glömmer att stänga läget. */
+int
+term_sync_blocked(const Term *t)
+{
+    if (!t->sync_output)
+        return 0;
+    return time(NULL) - t->sync_since < 2;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -915,6 +1096,7 @@ void
 term_sel_clear(Term *t)
 {
     t->sel_active = 0;
+    t->sel_block = 0;
     t->dirty = 1;
 }
 
@@ -945,10 +1127,16 @@ term_sel_start(Term *t, long line, int col, int mode)
     line = clamp_sel_line(t, line);
     col = clamp_col(t, col);
     t->sel_mode = mode;
+    t->sel_block = (mode == 3);
     t->sel_aline = line;
     t->sel_acol = col;
     t->sel_active = 1;
-    if (mode == 1) {
+    if (mode == 3) {
+        t->sel_line0 = line;
+        t->sel_col0 = col;
+        t->sel_line1 = line + 1;
+        t->sel_col1 = col + 1;
+    } else if (mode == 1) {
         Cell *l = term_line(t, line);
         long w0 = term_word_start(l, t->cols, col);
         long w1 = term_word_end(l, t->cols, col);
@@ -979,7 +1167,26 @@ term_sel_update(Term *t, long line, int col)
         return;
     line = clamp_sel_line(t, line);
     col = clamp_col(t, col);
-    if (t->sel_mode == 2) {
+    if (t->sel_mode == 3) {
+        long a = t->sel_aline;
+        int ca = t->sel_acol;
+        if (line < a) {
+            t->sel_line0 = line;
+            t->sel_line1 = a + 1;
+        } else {
+            t->sel_line0 = a;
+            t->sel_line1 = line + 1;
+        }
+        if (col < ca) {
+            t->sel_col0 = col;
+            t->sel_col1 = ca + 1;
+        } else {
+            t->sel_col0 = ca;
+            t->sel_col1 = col + 1;
+        }
+        if (t->sel_col1 > t->cols)
+            t->sel_col1 = t->cols;
+    } else if (t->sel_mode == 2) {
         if (line < t->sel_aline) {
             t->sel_line0 = line;
             t->sel_col0 = 0;
@@ -1044,6 +1251,7 @@ term_sel_all(Term *t)
         last--;
     }
     t->sel_mode = 0;
+    t->sel_block = 0;
     t->sel_active = 1;
     t->sel_line0 = 0;
     t->sel_col0 = 0;
@@ -1054,6 +1262,217 @@ term_sel_all(Term *t)
     t->dirty = 1;
 }
 
+
+int
+lt_pat_prepare(LtPat *pt, const char *needle, int case_sens, int regex)
+{
+    memset(pt, 0, sizeof(*pt));
+    pt->needle = needle;
+    pt->nlen = (int)strlen(needle);
+    pt->regex = regex;
+    if (regex) {
+        pt->re = malloc(sizeof(regex_t));
+        if (pt->re == NULL)
+            return -1;
+        int flags = REG_EXTENDED;
+        if (!case_sens)
+            flags |= REG_ICASE;
+        if (regcomp(pt->re, needle, flags) != 0) {
+            free(pt->re);
+            pt->re = NULL;
+            return -1;
+        }
+    } else {
+        pt->nlow = malloc((size_t)pt->nlen + 1);
+        if (pt->nlow == NULL)
+            return -1;
+        for (int i = 0; i <= pt->nlen; i++) {
+            unsigned char c = (unsigned char)needle[i];
+            pt->nlow[i] = (char)(case_sens ? c : tolower(c));
+        }
+    }
+    return 0;
+}
+
+void
+lt_pat_free(LtPat *pt)
+{
+    if (pt->re != NULL) {
+        regfree(pt->re);
+        free(pt->re);
+    }
+    free(pt->nlow);
+}
+
+/* Hittar nästa (dir > 0) eller föregående (dir < 0) träff. */
+int
+lt_search_find(Term *T, const LtPat *pt, long start_line, int start_col, int dir, long *ol, int *oc,
+            int *olen)
+{
+    long n = term_line_count(T);
+    if (n <= 0)
+        return 0;
+    int bufsz = T->cols * 4 + 8;
+    char *text = malloc((size_t)bufsz);
+    char *low = malloc((size_t)bufsz);
+    int *colmap = malloc(sizeof(int) * (size_t)(bufsz + 1));
+    if (text == NULL || low == NULL || colmap == NULL) {
+        free(text);
+        free(low);
+        free(colmap);
+        return 0;
+    }
+    int found = 0;
+    long fl = 0;
+    int fc = 0, fw = 0;
+    long l = start_line;
+    if (l < 0)
+        l = dir > 0 ? 0 : n - 1;
+    if (l >= n)
+        l = n - 1;
+
+    for (long step = 0; step < n && !found; step++) {
+        int len = term_line_text(T, l, text, bufsz, colmap, bufsz);
+        int mincol = (l == start_line && dir > 0) ? start_col : 0;
+        int maxcol = (l == start_line && dir < 0) ? start_col : INT_MAX;
+        if (len > 0) {
+            if (pt->regex) {
+                int off = 0;
+                regmatch_t pm;
+                while (off <= len && regexec(pt->re, text + off, 1, &pm, 0) == 0) {
+                    int s = off + (int)pm.rm_so;
+                    int e = off + (int)pm.rm_eo;
+                    if (e > s) {
+                        int c0 = colmap[s];
+                        int c1 = colmap[e];
+                        if (dir > 0) {
+                            if (c0 >= mincol) {
+                                found = 1;
+                                fl = l;
+                                fc = c0;
+                                fw = c1 - c0;
+                                break;
+                            }
+                        } else if (c1 <= maxcol) {
+                            found = 1;
+                            fl = l;
+                            fc = c0;
+                            fw = c1 - c0;
+                        }
+                    }
+                    if (pm.rm_eo == 0)
+                        off++;
+                    else
+                        off = e;
+                }
+            } else {
+                if (pt->nlen <= len) {
+                    if (!pt->nlow[0] && pt->nlen == 0) {
+                        /* tom sökning hanteras aldrig här */
+                    }
+                    int cs = (pt->nlow[0] == pt->needle[0]);
+                    if (cs) {
+                        memcpy(low, text, (size_t)len + 1);
+                    } else {
+                        for (int i = 0; i <= len; i++)
+                            low[i] = (char)tolower((unsigned char)text[i]);
+                    }
+                    const char *p = low;
+                    while ((p = strstr(p, pt->nlow)) != NULL) {
+                        int s = (int)(p - low);
+                        int e = s + pt->nlen;
+                        int c0 = colmap[s];
+                        int c1 = colmap[e];
+                        if (dir > 0) {
+                            if (c0 >= mincol) {
+                                found = 1;
+                                fl = l;
+                                fc = c0;
+                                fw = c1 - c0;
+                                break;
+                            }
+                        } else if (c1 <= maxcol) {
+                            found = 1;
+                            fl = l;
+                            fc = c0;
+                            fw = c1 - c0;
+                        }
+                        p++;
+                    }
+                }
+            }
+        }
+        if (found)
+            break;
+        if (dir > 0) {
+            l++;
+            if (l >= n)
+                l = 0;
+        } else {
+            l--;
+            if (l < 0)
+                l = n - 1;
+        }
+    }
+    free(text);
+    free(low);
+    free(colmap);
+    if (found) {
+        *ol = fl;
+        *oc = fc;
+        *olen = fw;
+    }
+    return found;
+}
+
+
+/* Räknar alla träffar och numret på träffen vid (hl_line, hl_col). */
+int
+term_search_count(Term *T, const char *needle, int case_sens, int regex, long hl_line, int hl_col,
+                  int *index)
+{
+    if (index != NULL)
+        *index = 0;
+    if (T == NULL || needle == NULL || needle[0] == '\0')
+        return 0;
+    LtPat pt;
+    if (lt_pat_prepare(&pt, needle, case_sens, regex) != 0)
+        return -1;
+    int total = 0, cur = 0;
+    long fl0 = -1;
+    int fc0 = -1;
+    long sl = 0;
+    int sc = 0;
+    long nlines = term_line_count(T);
+    while (total < 100000 && nlines > 0) {
+        long fl = 0;
+        int fc = 0, fw = 0;
+        if (!lt_search_find(T, &pt, sl, sc, 1, &fl, &fc, &fw))
+            break;
+        if (fl == fl0 && fc == fc0)
+            break;
+        if (fl0 < 0) {
+            fl0 = fl;
+            fc0 = fc;
+        }
+        total++;
+        if (fl == hl_line && fc == hl_col)
+            cur = total;
+        sl = fl;
+        sc = fc + (fw > 0 ? fw : 1);
+        if (sc >= T->cols) {
+            sl = fl + 1;
+            sc = 0;
+            if (sl >= nlines)
+                sl = 0;
+        }
+    }
+    lt_pat_free(&pt);
+    if (index != NULL)
+        *index = cur;
+    return total;
+}
+
 /* Lägger till texten i markeringen i en dynamisk sträng. */
 int
 term_sel_text(Term *t, char **out)
@@ -1061,7 +1480,9 @@ term_sel_text(Term *t, char **out)
     *out = NULL;
     if (!t->sel_active)
         return 0;
-    long last = (t->sel_col1 == 0) ? t->sel_line1 - 1 : t->sel_line1;
+    int block = t->sel_block;
+    long last = block ? t->sel_line1 - 1
+                      : ((t->sel_col1 == 0) ? t->sel_line1 - 1 : t->sel_line1);
     if (last < t->sel_line0)
         return 0;
     size_t cap = 256;
@@ -1072,8 +1493,52 @@ term_sel_text(Term *t, char **out)
 
     for (long L = t->sel_line0; L <= last; L++) {
         Cell *l = term_line(t, L);
-        if (l == NULL)
+        if (l == NULL && !block)
             continue;
+        if (block) {
+            int bx0 = t->sel_col0 < 0 ? 0 : t->sel_col0;
+            int bx1 = t->sel_col1 > t->cols ? t->cols : t->sel_col1;
+            for (int x = bx0; x < bx1; x++) {
+                uint32_t ch = ' ';
+                int skip = 0;
+                if (l != NULL && x < t->cols) {
+                    if (l[x].flags & F_CONT) {
+                        if (x != bx0)
+                            skip = 1;
+                    } else {
+                        ch = l[x].ch != 0 ? l[x].ch : ' ';
+                    }
+                }
+                if (skip)
+                    continue;
+                char tmp[4];
+                int k = lt_utf8_encode(ch, tmp);
+                if (len + (size_t)k + 2 > cap) {
+                    cap = cap * 2 + (size_t)k;
+                    char *n = realloc(buf, cap);
+                    if (n == NULL) {
+                        free(buf);
+                        return 0;
+                    }
+                    buf = n;
+                }
+                memcpy(buf + len, tmp, (size_t)k);
+                len += (size_t)k;
+            }
+            if (L < last) {
+                if (len + 2 > cap) {
+                    cap = cap * 2 + 2;
+                    char *n = realloc(buf, cap);
+                    if (n == NULL) {
+                        free(buf);
+                        return 0;
+                    }
+                    buf = n;
+                }
+                buf[len++] = '\n';
+            }
+            continue;
+        }
         int x0 = (L == t->sel_line0) ? t->sel_col0 : 0;
         int x1 = (L == last) ? (t->sel_col1 == 0 ? 0 : t->sel_col1) : t->cols;
         if (x1 > t->cols)
@@ -1675,6 +2140,19 @@ dec_gfx(uint32_t cp)
     return cp;
 }
 
+/* Markerar skärmraden som mjukt bruten före en automatisk radväxling. */
+static void
+wrap_mark(Term *t)
+{
+    if (t->in_alt)
+        return;
+    if (t->cy < 0 || t->cy >= t->rows)
+        return;
+    Cell *l = srow(t, t->cy);
+    ROWHDR(l)->flags |= ROW_WRAP;
+    ROWHDR(l)->w = (uint16_t)(t->cols > 65535 ? 65535 : t->cols);
+}
+
 static void
 term_putc(Term *t, uint32_t cp)
 {
@@ -1691,6 +2169,7 @@ term_putc(Term *t, uint32_t cp)
     if (t->wrap_pending) {
         t->wrap_pending = 0;
         if (t->autowrap) {
+            wrap_mark(t);
             t->cx = 0;
             do_lf(t);
         }
@@ -1698,6 +2177,7 @@ term_putc(Term *t, uint32_t cp)
     if (w == 2 && t->cx == t->cols - 1) {
         if (t->autowrap) {
             erase_cells(t, t->cy, t->cx, t->cx);
+            wrap_mark(t);
             t->cx = 0;
             do_lf(t);
         } else {
@@ -1915,6 +2395,220 @@ term_set_scrollback(Term *t, int lines)
     t->dirty = 1;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Reflow: radbryter om texten när kolumnantalet ändras                     */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    Cell **rows;
+    int n, cap;
+} ReflowVec;
+
+static void
+rv_push(ReflowVec *v, Cell *l)
+{
+    if (v->n == v->cap) {
+        int nc = v->cap ? v->cap * 2 : 32;
+        Cell **nr = realloc(v->rows, sizeof(Cell *) * (size_t)nc);
+        if (nr == NULL)
+            abort();
+        v->rows = nr;
+        v->cap = nc;
+    }
+    v->rows[v->n++] = l;
+}
+
+/* Översätter en gammal (rad, kolumn) till nya koordinater med hjälp av
+ * mappningen som reflow_main byggde. */
+static void
+reflow_map(const long *ml, const int *mo, int n, int new_cols, long *line, int *col)
+{
+    long L = *line;
+    if (L < 0)
+        L = 0;
+    if (L >= n)
+        L = n - 1;
+    long nl = ml[L];
+    int c = mo[L] + *col;
+    if (nl < 0) {
+        nl = 0;
+        c = 0;
+    }
+    nl += c / new_cols;
+    c %= new_cols;
+    *line = nl;
+    *col = c;
+}
+
+/* Bygger om huvudbuffertens rader för ett nytt kolumnantal. Mjuka
+ * radbrytningar (ROW_WRAP) löses upp och radbryts på nytt mot new_cols.
+ * Markör, markering, sökträff och vy följer med. Returnerar markörens nya
+ * rad relativt skärmens överkant och sätter *out_col till ny kolumn. */
+static long
+reflow_main(Term *t, int new_cols, long cur_line, int cur_col, int *out_col)
+{
+    Buf *b = &t->main_buf;
+    int old_cols = t->cols;
+    int n = b->count;
+    int new_rows = t->rows;
+    long old_top = (long)n - new_rows - t->view_off;
+    int had_view = t->view_off > 0;
+    long *map_line = n > 0 ? malloc(sizeof(long) * (size_t)n) : NULL;
+    int *map_off = n > 0 ? malloc(sizeof(int) * (size_t)n) : NULL;
+    if (n > 0 && (map_line == NULL || map_off == NULL))
+        abort();
+
+    /* Tomma rader längst ned är skärmutfyllnad, inte innehåll. De tas bort
+     * före ombrytningen och fylls på igen efteråt. */
+    int n_eff = n;
+    while (n_eff > 0) {
+        Cell *l = *lptr(b, n_eff - 1);
+        RowHdr *h = ROWHDR(l);
+        if ((h->flags & (ROW_WRAP | 7)) != 0)
+            break;
+        if (n_eff >= 2 && (ROWHDR(*lptr(b, n_eff - 2))->flags & ROW_WRAP))
+            break;
+        Cell *src = row_expand(l, term_scratch(t), old_cols);
+        if (row_used(src, old_cols) != 0)
+            break;
+        n_eff--;
+    }
+
+    ReflowVec v = {0};
+    int i = 0;
+    while (i < n_eff) {
+        int j = i;
+        while (j + 1 < n_eff && (ROWHDR(*lptr(b, j))->flags & ROW_WRAP))
+            j++;
+        uint8_t marks = 0;
+        for (int r = i; r <= j; r++)
+            marks |= (uint8_t)(ROWHDR(*lptr(b, r))->flags & 7);
+        int first_out = v.n;
+        Cell *cur = NULL;
+        int col = 0;
+        for (int r = i; r <= j; r++) {
+            Cell *src = row_expand(*lptr(b, r), term_scratch(t), old_cols);
+            int lim = (r < j) ? old_cols : row_used(src, old_cols);
+            if (cur == NULL)
+                cur = line_alloc(new_cols, default_cell());
+            map_line[r] = v.n;
+            map_off[r] = col;
+            for (int x = 0; x < lim; x++) {
+                Cell *c = &src[x];
+                if (c->flags & F_CONT)
+                    continue;
+                int w = (c->flags & F_WIDE) ? 2 : 1;
+                if (col + w > new_cols) {
+                    while (col < new_cols)
+                        cur[col++] = default_cell();
+                    ROWHDR(cur)->flags = (uint8_t)((v.n == first_out ? marks : 0) | ROW_WRAP);
+                    ROWHDR(cur)->w = (uint16_t)(new_cols > 65535 ? 65535 : new_cols);
+                    rv_push(&v, cur);
+                    cur = line_alloc(new_cols, default_cell());
+                    col = 0;
+                }
+                cur[col] = *c;
+                cur[col].flags &= (uint8_t)~F_CONT;
+                if (w == 2 && col + 1 < new_cols) {
+                    cur[col + 1] = *c;
+                    cur[col + 1].ch = 0;
+                    cur[col + 1].flags = F_CONT;
+                }
+                col += w;
+            }
+        }
+        if (cur != NULL) {
+            ROWHDR(cur)->flags = (uint8_t)(v.n == first_out ? (marks & 7) : 0);
+            ROWHDR(cur)->w = 0;
+            rv_push(&v, cur);
+        }
+        i = j + 1;
+    }
+    /* Rader som var skärmutfyllnad mappas till nya tomma rader efter
+     * innehållet, så att markören kan stå kvar på en tom rad. */
+    int content_n = v.n;
+    for (int r = n_eff; r < n; r++) {
+        map_line[r] = content_n + (r - n_eff);
+        map_off[r] = 0;
+    }
+    while (v.n < new_rows)
+        rv_push(&v, line_alloc(new_cols, default_cell()));
+
+    int maxcap = t->scrollback + new_rows;
+    if (v.n > maxcap) {
+        int dropped = v.n - maxcap;
+        for (int k = 0; k < dropped; k++)
+            row_free(v.rows[k]);
+        memmove(v.rows, v.rows + dropped, sizeof(Cell *) * (size_t)maxcap);
+        v.n = maxcap;
+        for (int r = 0; r < n; r++)
+            map_line[r] -= dropped;
+    }
+
+    long new_top = old_top;
+    int new_tcol = 0;
+    reflow_map(map_line, map_off, n, new_cols, &new_top, &new_tcol);
+    if (!t->in_alt) {
+        if (t->sel_active) {
+            reflow_map(map_line, map_off, n, new_cols, &t->sel_line0, &t->sel_col0);
+            reflow_map(map_line, map_off, n, new_cols, &t->sel_line1, &t->sel_col1);
+            reflow_map(map_line, map_off, n, new_cols, &t->sel_aline, &t->sel_acol);
+        }
+        if (t->hl_line >= 0) {
+            long hl = t->hl_line;
+            int hc0 = t->hl_col0, hc1 = t->hl_col1;
+            reflow_map(map_line, map_off, n, new_cols, &hl, &hc0);
+            long hl1 = t->hl_line;
+            reflow_map(map_line, map_off, n, new_cols, &hl1, &hc1);
+            t->hl_line = hl;
+            t->hl_col0 = hc0;
+            t->hl_col1 = (hl1 == hl) ? hc1 : new_cols;
+        }
+    }
+
+    for (int k = 0; k < n; k++)
+        row_free(*lptr(b, k));
+    free(b->ring);
+    b->ring = v.rows;
+    b->start = 0;
+    b->cap = v.n;
+    b->count = v.n;
+    b->cols = new_cols;
+    b->rows = new_rows;
+    t->compact_cursor = 0;
+
+    /* Historikrader kan trimmas igen. Mjukt brutna rader behåller full bredd
+     * så att nästa reflow inte tappar blanka positioner i mitten. */
+    int hist = b->count - b->rows;
+    for (int k = 0; k < hist; k++) {
+        Cell *l = *lptr(b, k);
+        if (!(ROWHDR(l)->flags & ROW_WRAP)) {
+            int used = row_used(l, new_cols);
+            b->ring[(b->start + k) % b->cap] = row_trim(l, used);
+        }
+    }
+
+    if (had_view && new_top >= 0 && new_top < b->count) {
+        int nv = (int)((long)b->count - b->rows - new_top);
+        t->view_off = nv < 0 ? 0 : nv;
+    } else if (!had_view) {
+        t->view_off = 0;
+    }
+
+    reflow_map(map_line, map_off, n, new_cols, &cur_line, &cur_col);
+    long rel = cur_line - ((long)b->count - b->rows);
+    if (rel < 0)
+        rel = 0;
+    if (rel >= b->rows)
+        rel = b->rows - 1;
+    if (out_col != NULL)
+        *out_col = cur_col;
+
+    free(map_line);
+    free(map_off);
+    return rel;
+}
+
 void
 term_set_size(Term *t, int cols, int rows)
 {
@@ -1932,52 +2626,43 @@ term_set_size(Term *t, int cols, int rows)
 
     /* Markörens logiska rad i huvudbufferten respektive altbufferten. */
     long main_L = (long)mb->count - old_rows + t->cy;
+    int old_cx = t->cx;
     int alt_cy = t->cy;
 
-    if (cols != old_cols) {
-        buf_resize_cols(t, mb, cols);
-        buf_resize_cols(t, ab, cols);
-        t->cols = cols;
-        if (t->cx >= cols)
-            t->cx = cols - 1;
-        t->wrap_pending = 0;
-    }
-
-    /* Huvudbufferten: rader */
-    if (rows > old_rows) {
-        int add = rows - old_rows;
-        int maxcap = t->scrollback + rows;
-        int want = mb->cap < maxcap ? mb->cap : maxcap;
-        int need = mb->count + add;
-        if (want < need)
-            want = need < maxcap ? need : maxcap;
-        int drop = main_ring_set_cap(t, want);
-        main_L -= drop;
-        long hist = mb->count > old_rows ? mb->count - old_rows : 0;
-        int from_hist = add < hist ? add : (int)hist;
-        int blanks = add - from_hist;
-        Cell fill = default_cell();
-        /* Historikrader som blir skärmrader måste vara hela och skrivbara. */
-        for (int i = 0; i < from_hist; i++) {
-            int idx = mb->count - old_rows - from_hist + i;
-            int slot = (mb->start + idx) % mb->cap;
-            mb->ring[slot] = row_make_full(mb->ring[slot], cols);
-        }
-        for (int i = 0; i < blanks; i++) {
-            if (mb->count < mb->cap) {
-                mb->ring[(mb->start + mb->count) % mb->cap] = line_alloc(cols, fill);
-                mb->count++;
-            }
-        }
-    } else if (rows < old_rows) {
-        int maxcap = t->scrollback + rows;
-        int want = mb->cap < maxcap ? mb->cap : maxcap;
-        int drop = main_ring_set_cap(t, want);
-        main_L -= drop;
-    }
-
-    /* Altbufferten: rader */
+    /* 1. Ändra antalet rader med nuvarande kolumner. */
     if (rows != old_rows) {
+        if (rows > old_rows) {
+            int add = rows - old_rows;
+            int maxcap = t->scrollback + rows;
+            int want = mb->cap < maxcap ? mb->cap : maxcap;
+            int need = mb->count + add;
+            if (want < need)
+                want = need < maxcap ? need : maxcap;
+            int drop = main_ring_set_cap(t, want);
+            main_L -= drop;
+            long hist = mb->count > old_rows ? mb->count - old_rows : 0;
+            int from_hist = add < hist ? add : (int)hist;
+            int blanks = add - from_hist;
+            Cell fill = default_cell();
+            /* Historikrader som blir skärmrader måste vara hela och skrivbara. */
+            for (int i = 0; i < from_hist; i++) {
+                int idx = mb->count - old_rows - from_hist + i;
+                int slot = (mb->start + idx) % mb->cap;
+                mb->ring[slot] = row_make_full(mb->ring[slot], old_cols);
+            }
+            for (int i = 0; i < blanks; i++) {
+                if (mb->count < mb->cap) {
+                    mb->ring[(mb->start + mb->count) % mb->cap] = line_alloc(old_cols, fill);
+                    mb->count++;
+                }
+            }
+        } else {
+            int maxcap = t->scrollback + rows;
+            int want = mb->cap < maxcap ? mb->cap : maxcap;
+            int drop = main_ring_set_cap(t, want);
+            main_L -= drop;
+        }
+
         Cell **nr = calloc((size_t)rows, sizeof(Cell *));
         if (nr == NULL)
             abort();
@@ -1986,7 +2671,7 @@ term_set_size(Term *t, int cols, int rows)
             for (int i = 0; i < old_rows; i++)
                 nr[i] = *lptr(ab, i);
             for (int i = old_rows; i < rows; i++)
-                nr[i] = line_alloc(cols, fill);
+                nr[i] = line_alloc(old_cols, fill);
         } else {
             int cut = old_rows - rows;
             for (int i = 0; i < cut; i++)
@@ -2002,26 +2687,44 @@ term_set_size(Term *t, int cols, int rows)
         ab->start = 0;
         ab->count = rows;
         ab->cap = rows;
+
+        mb->rows = rows;
+        ab->rows = rows;
+        t->rows = rows;
+        t->top = 0;
+        t->bottom = rows - 1;
+        t->wrap_pending = 0;
+        if (t->in_alt) {
+            if (alt_cy >= rows)
+                alt_cy = rows - 1;
+            t->cy = alt_cy;
+        } else {
+            long ncy = main_L - ((long)mb->count - rows);
+            if (ncy < 0)
+                ncy = 0;
+            if (ncy >= rows)
+                ncy = rows - 1;
+            t->cy = (int)ncy;
+        }
     }
 
-    mb->rows = rows;
-    ab->rows = rows;
-    t->rows = rows;
-    t->top = 0;
-    t->bottom = rows - 1;
-    t->wrap_pending = 0;
-
-    if (t->in_alt) {
-        if (alt_cy >= rows)
-            alt_cy = rows - 1;
-        t->cy = alt_cy;
-    } else {
-        long ncy = main_L - ((long)mb->count - rows);
-        if (ncy < 0)
-            ncy = 0;
-        if (ncy >= rows)
-            ncy = rows - 1;
-        t->cy = (int)ncy;
+    /* 2. Ändra kolumner: skriv om huvudbufferten och klipp altbufferten. */
+    if (cols != old_cols) {
+        long nL = main_L;
+        int ncx = old_cx < old_cols ? old_cx : old_cols - 1;
+        long rel = reflow_main(t, cols, nL, ncx, &ncx);
+        buf_resize_cols(t, ab, cols);
+        t->cols = cols;
+        t->wrap_pending = 0;
+        if (t->in_alt) {
+            if (t->cx >= cols)
+                t->cx = cols - 1;
+        } else {
+            t->cy = (int)rel;
+            t->cx = ncx;
+            if (t->cx >= cols)
+                t->cx = cols - 1;
+        }
     }
     clamp_view(t);
 
@@ -2290,6 +2993,11 @@ dec_modes(Term *t, int on)
         case 1004: t->focus_report = on; break;
         case 1006: t->mouse_sgr = on; break;
         case 2004: t->bracketed_paste = on; break;
+        case 2026:
+            t->sync_output = on;
+            if (on)
+                t->sync_since = time(NULL);
+            break;
         default:
             break;
         }
@@ -2347,6 +3055,7 @@ decrqm(Term *t, int private_mode)
         case 1004: v = t->focus_report; break;
         case 1006: v = t->mouse_sgr; break;
         case 2004: v = t->bracketed_paste; break;
+        case 2026: v = t->sync_output; break;
         default: break;
         }
     } else {
@@ -2360,6 +3069,39 @@ decrqm(Term *t, int private_mode)
     term_write_str(t, buf);
 }
 
+/* Tangentbordsprotokoll: kitty (CSI > u) och xterm modifyOtherKeys (CSI > 4 m). */
+static void
+kitty_push(Term *t, int flags)
+{
+    if (t->kitty_depth < 8) {
+        t->kitty_stack[t->kitty_depth++] = t->kitty_flags;
+    } else {
+        memmove(t->kitty_stack, t->kitty_stack + 1, sizeof(int) * 7);
+        t->kitty_stack[7] = t->kitty_flags;
+    }
+    t->kitty_flags = flags;
+}
+
+static void
+kitty_pop(Term *t, int n)
+{
+    if (n < 1)
+        n = 1;
+    while (n-- > 0 && t->kitty_depth > 0)
+        t->kitty_flags = t->kitty_stack[--t->kitty_depth];
+}
+
+static void
+kitty_set(Term *t, int flags, int mode)
+{
+    if (mode == 2)
+        t->kitty_flags |= flags;
+    else if (mode == 3)
+        t->kitty_flags &= ~flags;
+    else
+        t->kitty_flags = flags;
+}
+
 static void
 csi_dispatch(Term *t, unsigned char final)
 {
@@ -2367,6 +3109,20 @@ csi_dispatch(Term *t, unsigned char final)
         switch (final) {
         case 'h': dec_modes(t, 1); break;
         case 'l': dec_modes(t, 0); break;
+        case 'u':
+            if (t->nparams == 0) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "\x1b[?%du", t->kitty_flags);
+                term_write_str(t, buf);
+            }
+            break;
+        case 'm':
+            if (getp(t, 0, 0) == 4) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "\x1b[>4;%dm", t->modify_other_keys);
+                term_write_str(t, buf);
+            }
+            break;
         case 'J':
             if (getp(t, 0, 0) == 3)
                 term_clear_scrollback(t);
@@ -2384,8 +3140,29 @@ csi_dispatch(Term *t, unsigned char final)
         return;
     }
     if (t->p_private == '>') {
-        if (final == 'c')
+        if (final == 'c') {
             term_write_str(t, "\x1b[>0;10;1c");
+        } else if (final == 'u') {
+            int flags = getp(t, 0, 0);
+            if (t->nparams >= 2)
+                kitty_set(t, flags, getp(t, 1, 1));
+            else
+                kitty_push(t, flags);
+        } else if (final == 'm' && getp(t, 0, 0) == 4) {
+            int m = getp(t, 1, 0);
+            if (m < 0)
+                m = 0;
+            if (m <= 2)
+                t->modify_other_keys = m;
+        }
+        return;
+    }
+    if (t->p_private == '=' && final == 'u') {
+        kitty_set(t, getp(t, 0, 0), getp(t, 1, 1));
+        return;
+    }
+    if (t->p_private == '<' && final == 'u') {
+        kitty_pop(t, getp(t, 0, 1));
         return;
     }
     if (t->p_private == 0 && t->p_inter == ' ' && final == 'q') {
@@ -2654,7 +3431,7 @@ osc_clip(Term *t, const char *rest)
     unsigned char *buf = lt_b64_decode(b64, strlen(b64), &len);
     if (buf == NULL)
         return;
-    if (len > 1024 * 1024) {
+    if ((size_t)len > t->osc52_max) {
         free(buf);
         return;
     }
@@ -2664,9 +3441,105 @@ osc_clip(Term *t, const char *rest)
     t->clip_req_sel = sel;
 }
 
+
+long long
+lt_now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Visuell klocka: 1 = aktiv, 0 = ingen, 2 = just avslutad (rita om). */
+int
+lt_bell_tick(long long *until, long long now)
+{
+    if (until == NULL || *until <= 0)
+        return 0;
+    if (now < *until)
+        return 1;
+    *until = 0;
+    return 2;
+}
+
+/* Citerar en sträng som GVariant-text för gdbus. Enkla citattecken och
+ * omvänt snedstreck escapas; styrtecken tas bort. */
+static void
+gv_quote(const char *s, char *out, size_t outsz)
+{
+    size_t o = 0;
+    if (outsz < 3) {
+        if (outsz > 0)
+            out[0] = '\0';
+        return;
+    }
+    out[o++] = '\'';
+    for (const unsigned char *p = (const unsigned char *)s;
+         p != NULL && *p != '\0' && o + 8 < outsz; p++) {
+        if (*p == '\'' || *p == '\\') {
+            out[o++] = '\\';
+            out[o++] = (char)*p;
+        } else if (*p == '\n') {
+            out[o++] = '\\';
+            out[o++] = 'n';
+        } else if (*p == '\r') {
+            out[o++] = '\\';
+            out[o++] = 'r';
+        } else if (*p == '\t') {
+            out[o++] = '\\';
+            out[o++] = 't';
+        } else if (*p >= 0x20 && *p != 0x7F) {
+            out[o++] = (char)*p;
+        }
+    }
+    out[o++] = '\'';
+    out[o] = '\0';
+}
+
+/* Skickar en skrivbordsavisering utan att blockera. Saknas verktyget
+ * (notify-send eller gdbus) avslutas barnet tyst och resten fortsätter.
+ * gdbus skickar Notify med en tom a{sv}-tabell, som metoden kräver. */
+void
+lt_notify(const char *title, const char *body)
+{
+    if (title == NULL)
+        title = "LightTerm";
+    if (body == NULL)
+        body = "";
+    pid_t p = fork();
+    if (p != 0)
+        return;
+    pid_t g = fork();
+    if (g != 0)
+        _exit(0);
+    setsid();
+    int fd = open("/dev/null", O_RDWR);
+    if (fd >= 0) {
+        dup2(fd, 0);
+        dup2(fd, 1);
+        dup2(fd, 2);
+        if (fd > 2)
+            close(fd);
+    }
+    execlp("notify-send", "notify-send", "-a", "LightTerm", "--", title, body, (char *)NULL);
+    char qtitle[1024], qbody[1024];
+    gv_quote(title, qtitle, sizeof(qtitle));
+    gv_quote(body, qbody, sizeof(qbody));
+    execlp("gdbus", "gdbus", "call", "--session",
+           "--dest", "org.freedesktop.Notifications",
+           "--object-path", "/org/freedesktop/Notifications",
+           "--method", "org.freedesktop.Notifications.Notify", "--",
+           "'LightTerm'", "uint32 0", "''", qtitle, qbody,
+           "@as []", "@a{sv} {}", "int32 -1", (char *)NULL);
+    _exit(127);
+}
+
 static void
 osc_dispatch(Term *t)
 {
+    if (t->osc == NULL)
+        return;
     t->osc[t->osc_len] = '\0';
     char *semi = memchr(t->osc, ';', (size_t)t->osc_len);
     int code = 0;
@@ -2710,7 +3583,30 @@ osc_dispatch(Term *t)
         const char *sp = strchr(rest, ';');
         osc_set_link(t, sp != NULL ? sp + 1 : "");
     } else if (code == 9) {
-        osc_set_progress(t, rest);
+        if (strncmp(rest, "4;", 2) == 0) {
+            osc_set_progress(t, rest);
+        } else if (rest[0] != '\0') {
+            if (t->title[0] != '\0')
+                snprintf(t->notify_title, sizeof(t->notify_title), "%.120s", t->title);
+            else
+                snprintf(t->notify_title, sizeof(t->notify_title), "LightTerm");
+            snprintf(t->notify_body, sizeof(t->notify_body), "%.250s", rest);
+            t->notify_pending = 1;
+        }
+    } else if (code == 777) {
+        const char *p = rest;
+        if (strncmp(p, "notify;", 7) == 0)
+            p += 7;
+        const char *sp = strchr(p, ';');
+        if (sp != NULL) {
+            size_t n = (size_t)(sp - p);
+            if (n >= sizeof(t->notify_title))
+                n = sizeof(t->notify_title) - 1;
+            memcpy(t->notify_title, p, n);
+            t->notify_title[n] = '\0';
+            snprintf(t->notify_body, sizeof(t->notify_body), "%s", sp + 1);
+            t->notify_pending = 1;
+        }
     } else if (code == 52) {
         osc_clip(t, rest);
     } else if ((code == 10 || code == 11) && strcmp(rest, "?") == 0) {
@@ -2758,6 +3654,32 @@ control(Term *t, unsigned char b)
     case 0x0D: t->cx = 0; t->wrap_pending = 0; break;
     default: break;
     }
+}
+
+/* Lägger till en byte i OSC-bufferten. OSC 52 får växa upp till osc52_max. */
+static void
+osc_put_byte(Term *t, unsigned char b)
+{
+    if (t->osc == NULL)
+        return;
+    int is52 = t->osc_len >= 2 && t->osc[0] == '5' && t->osc[1] == '2';
+    size_t lim = is52 ? t->osc52_max + t->osc52_max / 2 + 256 : 8191;
+    if (lim > 16u * 1024u * 1024u)
+        lim = 16u * 1024u * 1024u;
+    if (t->osc_len >= t->osc_cap - 1) {
+        if (!is52 || (size_t)t->osc_cap >= lim)
+            return;
+        int ncap = t->osc_cap * 2;
+        if ((size_t)ncap > lim)
+            ncap = (int)lim;
+        char *nb = realloc(t->osc, (size_t)ncap);
+        if (nb == NULL)
+            return;
+        t->osc = nb;
+        t->osc_cap = ncap;
+    }
+    if ((size_t)t->osc_len < lim)
+        t->osc[t->osc_len++] = (char)b;
 }
 
 static void
@@ -2928,8 +3850,8 @@ feed_byte(Term *t, unsigned char b)
             t->pstate = PS_GROUND;
         } else if (b == 0x1B) {
             t->pstate = PS_OSC_ESC;
-        } else if (t->osc_len < (int)sizeof(t->osc) - 1) {
-            t->osc[t->osc_len++] = (char)b;
+        } else {
+            osc_put_byte(t, b);
         }
         break;
     case PS_OSC_ESC:
@@ -2938,8 +3860,8 @@ feed_byte(Term *t, unsigned char b)
             t->pstate = PS_GROUND;
         } else {
             t->pstate = PS_OSC;
-            if (b != 0x1B && t->osc_len < (int)sizeof(t->osc) - 1)
-                t->osc[t->osc_len++] = (char)b;
+            if (b != 0x1B)
+                osc_put_byte(t, b);
         }
         break;
     case PS_STR:
@@ -2973,6 +3895,7 @@ term_feed(Term *t, const char *data, size_t len)
             if (t->wrap_pending) {
                 t->wrap_pending = 0;
                 if (t->autowrap) {
+                    wrap_mark(t);
                     t->cx = 0;
                     do_lf(t);
                 }
@@ -3105,6 +4028,38 @@ term_key(Term *t, KeySym ks, const char *utf8, int ulen, unsigned mods)
         return;
     default:
         break;
+    }
+
+    /* Kitty-tangentbord och xterm modifyOtherKeys. */
+    if ((t->kitty_flags != 0 || t->modify_other_keys > 0) && ks >= 0x20 && ks <= 0x10FFFF) {
+        int km = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+        int kitty = t->kitty_flags;
+        if (kitty != 0) {
+            int report = ctrl || alt || (shift && ulen == 0) || (kitty & 1) != 0 ||
+                         ((kitty & 8) != 0 && ulen > 0);
+            if (report) {
+                uint32_t cp = (uint32_t)ks;
+                if ((ctrl || alt) && cp >= 'A' && cp <= 'Z')
+                    cp += 32;
+                char kbuf[48];
+                if (km > 1)
+                    snprintf(kbuf, sizeof(kbuf), "\x1b[%u;%du", cp, km);
+                else
+                    snprintf(kbuf, sizeof(kbuf), "\x1b[%uu", cp);
+                term_queue(t, kbuf, strlen(kbuf));
+                return;
+            }
+        } else if (t->modify_other_keys > 0 &&
+                   (ctrl || alt || (shift && t->modify_other_keys >= 2)) && ks >= 0x20 &&
+                   ks <= 0x7E) {
+            uint32_t cp = (uint32_t)ks;
+            if (ctrl && cp >= 'A' && cp <= 'Z')
+                cp += 32;
+            char kbuf[48];
+            snprintf(kbuf, sizeof(kbuf), "\x1b[27;%d;%u~", km, cp);
+            term_queue(t, kbuf, strlen(kbuf));
+            return;
+        }
     }
 
     /* Ctrl + tangentbordstecken → kontrolltecken */
@@ -3347,4 +4302,251 @@ term_spawn(Term *t, char *const argv[], const char *cwd, const char *term_name)
     t->fd = master;
     t->pid = pid;
     return 0;
+}
+
+/* Delar upp en fillänk med :rad eller :rad:kolumn. Returnerar 1 om länken är
+ * en befintlig fil med radnummer. */
+int
+lt_link_edit_target(const char *uri, char *path, size_t psz, int *line, int *col)
+{
+    if (line != NULL)
+        *line = 0;
+    if (col != NULL)
+        *col = 0;
+    if (uri == NULL || uri[0] == '\0' || path == NULL || psz == 0)
+        return 0;
+    const char *p = uri;
+    if (strncmp(p, "file://", 7) == 0)
+        p += 7;
+    else if (strstr(p, "://") != NULL)
+        return 0;
+    size_t n = strlen(p);
+    if (n == 0 || n >= 1000)
+        return 0;
+    char tmp[1024];
+    memcpy(tmp, p, n + 1);
+    char *colon = strrchr(tmp, ':');
+    if (colon == NULL || colon[1] == '\0')
+        return 0;
+    for (const char *q = colon + 1; *q != '\0'; q++) {
+        if (*q < '0' || *q > '9')
+            return 0;
+    }
+    long v = strtol(colon + 1, NULL, 10);
+    if (v <= 0 || v > 999999999L)
+        return 0;
+    *colon = '\0';
+    int ln = (int)v;
+    int cl = 0;
+    char *colon2 = strrchr(tmp, ':');
+    if (colon2 != NULL && colon2[1] != '\0') {
+        int digits = 1;
+        for (const char *q = colon2 + 1; *q != '\0'; q++) {
+            if (*q < '0' || *q > '9') {
+                digits = 0;
+                break;
+            }
+        }
+        if (digits) {
+            long cv = strtol(colon2 + 1, NULL, 10);
+            if (cv > 0 && cv <= 999999999L) {
+                /* radnumret står före kolumnen */
+                ln = (int)cv;
+                cl = (int)v;
+                *colon2 = '\0';
+            }
+        }
+    }
+    if (tmp[0] == '\0' || access(tmp, F_OK) != 0)
+        return 0;
+    if (strlen(tmp) >= psz)
+        return 0;
+    memcpy(path, tmp, strlen(tmp) + 1);
+    if (line != NULL)
+        *line = ln;
+    if (col != NULL)
+        *col = cl;
+    return 1;
+}
+
+/* Väljer redigerare: $VISUAL, $EDITOR och sedan inställningen editor=. */
+const char *
+lt_editor_choice(const char *setting)
+{
+    const char *e = getenv("VISUAL");
+    if (e != NULL && e[0] != '\0')
+        return e;
+    e = getenv("EDITOR");
+    if (e != NULL && e[0] != '\0')
+        return e;
+    if (setting != NULL && setting[0] != '\0')
+        return setting;
+    return NULL;
+}
+
+/* Bygger argv för redigeraren utan skal: redigerare [+rad] [+kolumn] fil. */
+int
+lt_editor_args(char *editor, const char *path, int line, int col, char *plus1, size_t p1sz,
+               char *plus2, size_t p2sz, char **argv, int max)
+{
+    if (editor == NULL || path == NULL || argv == NULL || max < 5)
+        return -1;
+    int argc = 0;
+    char *p = editor;
+    while (*p != '\0' && argc < max - 4) {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '\0')
+            break;
+        char *s = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t')
+            p++;
+        if (*p != '\0')
+            *p++ = '\0';
+        argv[argc++] = s;
+    }
+    if (argc == 0)
+        return -1;
+    if (line > 0) {
+        snprintf(plus1, p1sz, "+%d", line);
+        argv[argc++] = plus1;
+        if (col > 0) {
+            snprintf(plus2, p2sz, "+%d", col);
+            argv[argc++] = plus2;
+        }
+    }
+    argv[argc++] = (char *)path;
+    argv[argc] = NULL;
+    return argc;
+}
+
+/* Flikradens layout: krymper flikar till 46 px och rullar sedan fönstret så
+ * att den aktiva fliken alltid syns. Returnerar antalet synliga flikar. */
+int
+lt_tab_layout(const int *want, int n, int avail, int active, int *first, int *widths)
+{
+    if (widths == NULL || n <= 0)
+        return 0;
+    if (n > 32)
+        n = 32;
+    if (avail < 60)
+        avail = 60;
+    int total = 0;
+    for (int i = 0; i < n; i++) {
+        int wi = want != NULL ? want[i] : 76;
+        if (wi < 76)
+            wi = 76;
+        if (wi > 180)
+            wi = 180;
+        widths[i] = wi;
+        total += wi + 2;
+    }
+    while (total > avail) {
+        int widest = 0, idx = -1;
+        for (int i = 0; i < n; i++) {
+            if (widths[i] > widest) {
+                widest = widths[i];
+                idx = i;
+            }
+        }
+        if (idx < 0 || widest <= 46)
+            break;
+        int d = 4;
+        if (total - avail < d)
+            d = total - avail;
+        widths[idx] -= d;
+        total -= d;
+    }
+    if (total <= avail) {
+        if (first != NULL)
+            *first = 0;
+        return n;
+    }
+    for (int i = 0; i < n; i++)
+        widths[i] = 46;
+    int cnt = avail / 48;
+    if (cnt < 1)
+        cnt = 1;
+    if (cnt > n)
+        cnt = n;
+    int f = first != NULL ? *first : 0;
+    if (f > n - cnt)
+        f = n - cnt;
+    if (f < 0)
+        f = 0;
+    if (active >= 0 && active < n) {
+        if (active < f)
+            f = active;
+        else if (active >= f + cnt)
+            f = active - cnt + 1;
+    }
+    if (f > n - cnt)
+        f = n - cnt;
+    if (f < 0)
+        f = 0;
+    if (first != NULL)
+        *first = f;
+    return cnt;
+}
+
+/* Sant om ett barnprogram körs i förgrunden (skalet står inte vid prompten). */
+int
+lt_term_busy(Term *t)
+{
+    if (t == NULL || t->exited || t->fd < 0)
+        return 0;
+    pid_t fg = tcgetpgrp(t->fd);
+    return fg > 0 && fg != t->pid;
+}
+
+/* Enkel procentkodning för fliknamn i sessionsfilen. */
+void
+lt_pct_encode(const char *s, char *out, size_t outsz)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t o = 0;
+    if (outsz == 0)
+        return;
+    for (; s != NULL && *s != '\0'; s++) {
+        unsigned char c = (unsigned char)*s;
+        int keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                   (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (keep) {
+            if (o + 1 < outsz)
+                out[o++] = (char)c;
+        } else if (o + 3 < outsz) {
+            out[o++] = '%';
+            out[o++] = hex[c >> 4];
+            out[o++] = hex[c & 15];
+        }
+    }
+    out[o < outsz ? o : outsz - 1] = '\0';
+}
+
+void
+lt_pct_decode(const char *s, char *out, size_t outsz)
+{
+    size_t o = 0;
+    if (outsz == 0)
+        return;
+    for (; s != NULL && *s != '\0'; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '%' && s[1] != '\0' && s[2] != '\0') {
+            int h1 = -1, h2 = -1;
+            char a = s[1], b = s[2];
+            if (a >= '0' && a <= '9') h1 = a - '0';
+            else if (a >= 'A' && a <= 'F') h1 = a - 'A' + 10;
+            else if (a >= 'a' && a <= 'f') h1 = a - 'a' + 10;
+            if (b >= '0' && b <= '9') h2 = b - '0';
+            else if (b >= 'A' && b <= 'F') h2 = b - 'A' + 10;
+            else if (b >= 'a' && b <= 'f') h2 = b - 'a' + 10;
+            if (h1 >= 0 && h2 >= 0) {
+                c = (unsigned char)((h1 << 4) | h2);
+                s += 2;
+            }
+        }
+        if (o + 1 < outsz)
+            out[o++] = (char)c;
+    }
+    out[o < outsz ? o : outsz - 1] = '\0';
 }

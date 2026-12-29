@@ -1,3 +1,116 @@
+lightterm (2.0.0-1) unstable; urgency=medium
+
+  * One entry point: lightterm is a small launcher that selects Wayland when
+    WAYLAND_DISPLAY is set and X11 otherwise; --backend=x11|wayland forces a
+    backend and lightterm-wayland is an alias that forces Wayland.
+  * Config v2: version=2 at the top, canonical font_family/window_width/
+    window_height keys and new [keys] and [themes] sections.
+  * Automatic migration of v1 files with a backup copy (lightterm.ini.v1.bak)
+    and line-numbered reports for invalid or unknown values.
+  * Design note docs/design/2.0-entry-point.md records the launcher choice
+    and measurements.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 12:00:00 +0000
+
+lightterm (1.9.0-1) unstable; urgency=medium
+
+  * Deprecation warnings at startup for old keys: font -> font_family,
+    width -> window_width, height -> window_height; old files keep working.
+  * v1-to-v2 migration implemented as a pure function and tested against
+    sample files with invalid values, comments, unknown keys and missing
+    sections.
+  * Design note for the 2.0 entry point with size, dependency and start
+    time measurements.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 12:00:00 +0000
+
+lightterm (1.8.0-1) unstable; urgency=medium
+
+  * Preferences dialog now covers every config key: editor, OSC 52 limit,
+    window width and height, notifications, visual bell and restore_session,
+    plus a Reset to defaults button.
+  * Desktop notifications: OSC 9 and OSC 777 are forwarded to notify-send
+    (or gdbus) when the window is not focused and notifications=true;
+    missing tools fail silently.
+  * Visual bell flashes the header, and bells in unfocused windows set the
+    X11 urgency hint.
+  * Tests verify every config key has a dialog control and notifications
+    work against fake notify-send and gdbus test doubles.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 12:00:00 +0000
+
+lightterm (1.7.0-1) unstable; urgency=medium
+
+  * Scrollable tab bar: tabs shrink to 46 px and then scroll with the mouse
+    wheel or tab shortcuts; the active tab stays visible.
+  * Rename tabs with double-click, the menu or Alt+Shift+N; the name is
+    saved in the session and clearing it restores the automatic title.
+  * Close confirmation for tabs, panes and windows while a child process is
+    running (Enter closes, Esc cancels).
+  * Pane control: Alt+Shift+arrows resize, Alt+Shift+Z maximizes/restores and
+    Alt+Shift+E makes all panes equal; divider ratios stay in the session.
+  * Shared tab layout helpers with unit tests; smoke tests cover rename,
+    close confirmation and pane control.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 12:00:00 +0000
+
+lightterm (1.6.0-1) unstable; urgency=medium
+
+  * Block selection: Alt+drag selects a rectangle; copy takes the selected
+    columns, padded with spaces on shorter lines.
+  * Search bar shows current match and total (for example 3 of 17); Esc
+    restores the scroll position from before the search.
+  * Editor links: file links with :line or :line:column open in $VISUAL,
+    $EDITOR or the new editor= setting with +line and +column as separate
+    arguments, started directly without a shell.
+  * Shared search helpers in term.c; unit tests for block selection, match
+    counting and editor links; Wayland smoke tests for search count, block
+    selection and editor arguments.
+
+ -- felixarvid2 <felixarvid2@users.noreply.github.com>  Tue, 29 Dec 2026 15:00:00 +0000
+
+lightterm (1.5.0-1) unstable; urgency=medium
+
+  * Wayland: persistent back buffer and damage tracking; only changed areas
+    are repainted (cursor blink, new output), with full repaint for scroll,
+    resize, tab switches and theme changes.
+  * Keyboard protocols: kitty keyboard protocol (CSI > u, CSI = u, CSI < u,
+    CSI ? u) and xterm modifyOtherKeys (CSI > 4 m, CSI ? 4 m), with plain
+    keys as fallback.
+  * Built-in image fallback for ten common color emoji when no font has the
+    glyph.
+  * OSC 52: streamed requests up to the new osc52_max setting (default 65536
+    bytes, range 1024-16777216) with a growing OSC buffer.
+  * Benchmarks: Wayland measurements, idle CPU and key-to-paint latency.
+  * Tests: unit tests for keyboard protocols, OSC 52 limits and emoji images;
+    Wayland smoke tests for damage rectangles and emoji rendering.
+
+ -- felixarvid2 <felixarvid2@users.noreply.github.com>  Tue, 29 Dec 2026 12:00:00 +0000
+
+lightterm (1.4.0-1) unstable; urgency=medium
+
+  * Wayland parity: input methods (text-input-v3), HiDPI and fractional
+    scaling (wp_viewporter and wp_fractional_scale_v1), primary selection
+    (wp_primary_selection_unstable_v1) and file drop on Wayland.
+  * X11: dropping files inserts their shell-quoted paths with the multi-line
+    paste confirmation.
+  * Tests: unit tests for shell quoting and URI lists; Wayland smoke tests for
+    input methods, fractional scaling, primary selection and file drop.
+
+ -- felixarvid2 <felixarvid2@users.noreply.github.com>  Tue, 29 Dec 2026 10:00:00 +0000
+
+lightterm (1.3.0-1) unstable; urgency=medium
+
+  * Reflow: text wraps again when the window is resized or zoomed, including
+    scrollback; selection and search highlight follow the text.
+  * Drag tabs to reorder them in the header bar, on X11 and Wayland.
+  * Synchronized output (DEC mode 2026) to reduce flicker in full-screen
+    programs.
+  * Unit tests for reflow and synchronized output; Wayland smoke test for tab
+    dragging.
+
+ -- felixarvid2 <felixarvid2@users.noreply.github.com>  Mon, 28 Dec 2026 22:00:00 +0000
+
 lightterm (1.2.0-1) unstable; urgency=medium
 
   * Safe paste: confirm multi-line paste, strip control characters.

@@ -27,6 +27,16 @@ struct xdg_toplevel;
 struct xdg_wm_base;
 struct zxdg_toplevel_decoration_v1;
 struct zxdg_decoration_manager_v1;
+struct wp_viewport;
+struct wp_viewporter;
+struct wp_fractional_scale_v1;
+struct wp_fractional_scale_manager_v1;
+struct zwp_text_input_v3;
+struct zwp_text_input_manager_v3;
+struct zwp_primary_selection_device_v1;
+struct zwp_primary_selection_device_manager_v1;
+struct zwp_primary_selection_source_v1;
+struct zwp_primary_selection_offer_v1;
 
 #define W_HDR_H 36
 #define W_SEARCH_H 30
@@ -43,6 +53,7 @@ typedef struct WlPane WlPane;
 typedef struct WlTerm WlTerm;
 typedef struct WlShmBuf WlShmBuf;
 typedef struct WlOffer WlOffer;
+typedef struct WlPrimOffer WlPrimOffer;
 
 typedef struct WlFont {
     char family[128];
@@ -66,10 +77,12 @@ enum {
     A_ZOOM_IN, A_ZOOM_OUT, A_ZOOM_RESET, A_FULLSCREEN, A_TAB_NEXT, A_TAB_PREV,
     A_FOCUS_L, A_FOCUS_R, A_FOCUS_U, A_FOCUS_D, A_SHORTCUTS, A_ABOUT,
     A_HINT, A_COPY_OUTPUT, A_PROMPT_PREV, A_PROMPT_NEXT, A_SYNC_INPUT,
+    A_RENAME_TAB, A_PANE_MAX, A_PANE_EQUAL, A_PANE_WIDER, A_PANE_NARROWER,
+    A_PANE_TALLER, A_PANE_SHORTER,
 };
 
-enum { OV_NONE = 0, OV_PREFS, OV_SHORTCUTS, OV_ABOUT, OV_PASTE_CONFIRM };
-enum { DRAG_NONE = 0, DRAG_SELECT, DRAG_DIVIDER, DRAG_SCROLL };
+enum { OV_NONE = 0, OV_PREFS, OV_SHORTCUTS, OV_ABOUT, OV_PASTE_CONFIRM, OV_RENAME, OV_CLOSE_CONFIRM };
+enum { DRAG_NONE = 0, DRAG_SELECT, DRAG_DIVIDER, DRAG_SCROLL, DRAG_TAB };
 
 typedef struct MenuItem {
     const char *label;
@@ -92,11 +105,15 @@ typedef struct WlPrefsLayout {
     int size_minus_x, size_plus_x, size_y, size_val_x, size_val_w, size_btn;
     int cur_x, cur_y, cur_w, cur_h;
     int lang_x, lang_y, lang_w, lang_h;
-    int sw_x, sw_y[8], sw_w, sw_h;
+    int sw_x, sw_y[11], sw_w, sw_h;
     int sb_minus_x, sb_plus_x, sb_val_x, sb_val_w, sb_y, sb_btn;
     int shell_x, shell_y, shell_w, shell_h;
     int ok_x, ok_y, ok_w, ok_h;
     int cancel_x, cancel_y, cancel_w, cancel_h;
+    int ed_x, ed_y, ed_w, ed_h;
+    int osc_minus_x, osc_val_x, osc_val_w, osc_plus_x, osc_y;
+    int win_minus_x, win_plus_x, win_val_x, win_val_w, win_w_y, win_h_y;
+    int reset_x, reset_y, reset_w, reset_h;
 } WlPrefsLayout;
 
 typedef struct WlPasteLayout {
@@ -127,7 +144,14 @@ typedef struct WlOffer {
     struct wl_data_offer *offer;
     struct wl_data_offer_listener listener;
     int utf8;
+    int uris;
 } WlOffer;
+
+typedef struct WlPrimOffer {
+    WlApp *app;
+    struct zwp_primary_selection_offer_v1 *offer;
+    int utf8;
+} WlPrimOffer;
 
 struct WlTerm {
     WlWin *win;
@@ -153,6 +177,8 @@ struct WlTab {
     WlPane *root;
     WlTerm *active;
     int activity;
+    char custom[128]; /* eget fliknamn, tomt = automatiskt */
+    WlPane *max_pane; /* maximerad panel, NULL = normal */
     WlTab *prev, *next;
 };
 
@@ -162,13 +188,26 @@ struct WlWin {
     struct xdg_surface *xdg_surface;
     struct xdg_toplevel *toplevel;
     struct zxdg_toplevel_decoration_v1 *decoration;
+    struct wp_viewport *viewport;
+    struct wp_fractional_scale_v1 *fscale;
+    double scale;
     WlShmBuf *bufs[4];
     int width, height;
     int pending_w, pending_h;
+
+    /* Skadeområde och beständig ritbuffert för partiell omritning */
+    int dmg_x, dmg_y, dmg_w, dmg_h;
+    cairo_surface_t *back;
+    cairo_t *back_cr;
+    unsigned char *back_data;
+    int back_w, back_h;
+    int last_px, last_py, last_pw, last_ph;
+    int last_lx, last_ly, last_lw, last_lh;
     int configured, closed;
     int fullscreen, maxed, focused;
     int sync_input;
     int dirty, blink_on;
+    long long bell_until;
     int shot_taken;
     double zoom;
     WlFont font, uifont;
@@ -183,6 +222,18 @@ struct WlWin {
     int search_selall, search_case, search_regex;
     char search_status[64];
     int search_err;
+    int search_view;             /* view_off innan sökningen öppnades */
+    int tab_scroll;              /* första synliga fliken vid fliköverflöd */
+    int tab_scroll_manual;       /* användaren har rullat flikraden */
+    char editor_edit[256];
+    int editor_len;
+    char rename_text[128];
+    int rename_len, rename_cur;
+    WlTab *rename_tab;
+    int close_action;            /* åtgärd som väntar på stängningsbekräftelse */
+    int close_ok;                /* stängning bekräftad */
+    WlTab *last_tab_click;
+    uint32_t last_tab_time;
     long match_line;
     int match_col, match_len, match_valid;
 
@@ -217,6 +268,8 @@ struct WlWin {
     WlPane *drag_pane;
     int drag_off;
     WlTerm *drag_term;
+    WlTab *drag_tab;
+    int drag_tab_x;
     int click_count;
     uint32_t click_time;
     int click_x, click_y;
@@ -246,11 +299,32 @@ struct WlApp {
     /* Urklipp */
     struct wl_data_source *data_source;
     WlOffer *offer;
+    WlOffer *pending_offer;
+    WlOffer *drag_offer;
+    WlWin *drag_win;
     char *clip_text;
     int clip_len;
     int owns_clipboard;
     uint32_t input_serial;
     double axis_acc;
+
+    /* Inmatningsmetod (text-input-v3) */
+    struct zwp_text_input_manager_v3 *ti_mgr;
+    struct zwp_text_input_v3 *text_input;
+    WlWin *ti_win;
+
+    /* Bråkdels-skalning */
+    struct wp_viewporter *viewporter;
+    struct wp_fractional_scale_manager_v1 *frac_mgr;
+
+    /* Primärval */
+    struct zwp_primary_selection_device_manager_v1 *prim_mgr;
+    struct zwp_primary_selection_device_v1 *prim_device;
+    struct zwp_primary_selection_source_v1 *prim_source;
+    WlPrimOffer *prim_offer;
+    char *prim_text;
+    int prim_len;
+    int owns_prim;
 
     Config config;
     const Theme *theme;
@@ -317,6 +391,11 @@ void wl_platform_open_uri(WlApp *app, const char *uri);
 void wl_clipboard_set(WlApp *app, const char *txt, int len);
 void wl_clipboard_paste(WlWin *w);
 int wl_clipboard_has_text(WlApp *app);
+void wl_primary_selection_set(WlApp *app, const char *txt, int len);
+void wl_primary_selection_paste(WlWin *w);
+void wl_text_input_sync(WlWin *w);
+void wl_text_input_off(WlApp *app);
+void wl_win_commit_text(WlWin *w, const char *text);
 WlWin *wl_find_win(WlApp *app, struct wl_surface *surface);
 
 /* wl_ui.c */
@@ -332,6 +411,8 @@ void wl_win_pointer_button(WlWin *w, int button, int pressed, double x, double y
 void wl_win_pointer_axis(WlWin *w, double x, double y, int dir);
 void wl_win_focus(WlWin *w, int focused);
 void wl_win_tick(WlWin *w, int blink_on);
+void wl_damage(WlWin *w, int x, int y, int ww, int hh);
+void wl_win_back_release(WlWin *w);
 void wl_win_close(WlWin *w);
 void wl_win_paste_text(WlWin *w, const char *txt, size_t len);
 void wl_win_paste_confirm(WlWin *w, int accept);

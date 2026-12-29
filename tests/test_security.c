@@ -72,7 +72,7 @@ test_osc8_flood(void)
     for (int i = 1; i < 256; i++) {
         if (t.uris[i] != NULL) {
             used++;
-            CHECK(strlen(t.uris[i]) < sizeof(t.osc));
+            CHECK(strlen(t.uris[i]) < 8192);
         }
     }
     CHECK(used > 0 && used <= 255);
@@ -127,7 +127,7 @@ test_osc8_oversized(void)
         for (int i = 1; i < 256; i++) {
             if (t.uris[i] != NULL) {
                 used++;
-                CHECK(strlen(t.uris[i]) < sizeof(t.osc));
+                CHECK(strlen(t.uris[i]) < 8192);
             }
         }
         CHECK(used <= 255);
@@ -140,7 +140,7 @@ test_osc8_oversized(void)
     term_feed(&t, with_nul, sizeof(with_nul) - 1);
     for (int i = 1; i < 256; i++) {
         if (t.uris[i] != NULL)
-            CHECK(strlen(t.uris[i]) < sizeof(t.osc));
+            CHECK(strlen(t.uris[i]) < 8192);
     }
     term_free(&t);
 }

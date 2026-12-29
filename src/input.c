@@ -62,174 +62,19 @@ mods_of(unsigned state)
 /* Sökning                                                                   */
 /* ------------------------------------------------------------------------- */
 
-typedef struct {
-    const char *needle;
-    int nlen;
-    char *nlow;
-    regex_t *re;
-    int regex;
-} Pat;
 
-static int
-pat_prepare(Pat *pt, const char *needle, int case_sens, int regex)
-{
-    memset(pt, 0, sizeof(*pt));
-    pt->needle = needle;
-    pt->nlen = (int)strlen(needle);
-    pt->regex = regex;
-    if (regex) {
-        pt->re = malloc(sizeof(regex_t));
-        if (pt->re == NULL)
-            return -1;
-        int flags = REG_EXTENDED;
-        if (!case_sens)
-            flags |= REG_ICASE;
-        if (regcomp(pt->re, needle, flags) != 0) {
-            free(pt->re);
-            pt->re = NULL;
-            return -1;
-        }
-    } else {
-        pt->nlow = malloc((size_t)pt->nlen + 1);
-        if (pt->nlow == NULL)
-            return -1;
-        for (int i = 0; i <= pt->nlen; i++) {
-            unsigned char c = (unsigned char)needle[i];
-            pt->nlow[i] = (char)(case_sens ? c : tolower(c));
-        }
-    }
-    return 0;
-}
-
+/* Skriver sökstatus till LIGHTTERM_STATUS_FILE (för röktester). */
 static void
-pat_free(Pat *pt)
+search_status_debug(const char *status)
 {
-    if (pt->re != NULL) {
-        regfree(pt->re);
-        free(pt->re);
-    }
-    free(pt->nlow);
-}
-
-/* Hittar nästa (dir > 0) eller föregående (dir < 0) träff. */
-static int
-search_find(Term *T, const Pat *pt, long start_line, int start_col, int dir, long *ol, int *oc,
-            int *olen)
-{
-    long n = term_line_count(T);
-    if (n <= 0)
-        return 0;
-    int bufsz = T->cols * 4 + 8;
-    char *text = malloc((size_t)bufsz);
-    char *low = malloc((size_t)bufsz);
-    int *colmap = malloc(sizeof(int) * (size_t)(bufsz + 1));
-    if (text == NULL || low == NULL || colmap == NULL) {
-        free(text);
-        free(low);
-        free(colmap);
-        return 0;
-    }
-    int found = 0;
-    long fl = 0;
-    int fc = 0, fw = 0;
-    long l = start_line;
-    if (l < 0)
-        l = dir > 0 ? 0 : n - 1;
-    if (l >= n)
-        l = n - 1;
-
-    for (long step = 0; step < n && !found; step++) {
-        int len = term_line_text(T, l, text, bufsz, colmap, bufsz);
-        int mincol = (l == start_line && dir > 0) ? start_col : 0;
-        int maxcol = (l == start_line && dir < 0) ? start_col : INT_MAX;
-        if (len > 0) {
-            if (pt->regex) {
-                int off = 0;
-                regmatch_t pm;
-                while (off <= len && regexec(pt->re, text + off, 1, &pm, 0) == 0) {
-                    int s = off + (int)pm.rm_so;
-                    int e = off + (int)pm.rm_eo;
-                    if (e > s) {
-                        int c0 = colmap[s];
-                        int c1 = colmap[e];
-                        if (dir > 0) {
-                            if (c0 >= mincol) {
-                                found = 1;
-                                fl = l;
-                                fc = c0;
-                                fw = c1 - c0;
-                                break;
-                            }
-                        } else if (c1 <= maxcol) {
-                            found = 1;
-                            fl = l;
-                            fc = c0;
-                            fw = c1 - c0;
-                        }
-                    }
-                    if (pm.rm_eo == 0)
-                        off++;
-                    else
-                        off = e;
-                }
-            } else {
-                if (pt->nlen <= len) {
-                    if (!pt->nlow[0] && pt->nlen == 0) {
-                        /* tom sökning hanteras aldrig här */
-                    }
-                    int cs = (pt->nlow[0] == pt->needle[0]);
-                    if (cs) {
-                        memcpy(low, text, (size_t)len + 1);
-                    } else {
-                        for (int i = 0; i <= len; i++)
-                            low[i] = (char)tolower((unsigned char)text[i]);
-                    }
-                    const char *p = low;
-                    while ((p = strstr(p, pt->nlow)) != NULL) {
-                        int s = (int)(p - low);
-                        int e = s + pt->nlen;
-                        int c0 = colmap[s];
-                        int c1 = colmap[e];
-                        if (dir > 0) {
-                            if (c0 >= mincol) {
-                                found = 1;
-                                fl = l;
-                                fc = c0;
-                                fw = c1 - c0;
-                                break;
-                            }
-                        } else if (c1 <= maxcol) {
-                            found = 1;
-                            fl = l;
-                            fc = c0;
-                            fw = c1 - c0;
-                        }
-                        p++;
-                    }
-                }
-            }
-        }
-        if (found)
-            break;
-        if (dir > 0) {
-            l++;
-            if (l >= n)
-                l = 0;
-        } else {
-            l--;
-            if (l < 0)
-                l = n - 1;
-        }
-    }
-    free(text);
-    free(low);
-    free(colmap);
-    if (found) {
-        *ol = fl;
-        *oc = fc;
-        *olen = fw;
-    }
-    return found;
+    const char *p = getenv("LIGHTTERM_STATUS_FILE");
+    if (p == NULL || p[0] == '\0')
+        return;
+    FILE *f = fopen(p, "w");
+    if (f == NULL)
+        return;
+    fprintf(f, "%s\n", status != NULL ? status : "");
+    fclose(f);
 }
 
 void
@@ -243,17 +88,19 @@ win_search_step(Win *w, int backward)
         w->match_valid = 0;
         if (T != NULL)
             term_hl_clear(T);
+        search_status_debug(w->search_status);
         w->dirty = 1;
         return;
     }
     if (T == NULL)
         return;
-    Pat pt;
-    if (pat_prepare(&pt, w->search_text, w->search_case, w->search_regex) != 0) {
+    LtPat pt;
+    if (lt_pat_prepare(&pt, w->search_text, w->search_case, w->search_regex) != 0) {
         snprintf(w->search_status, sizeof(w->search_status), "%s", tr("Ogiltigt uttryck"));
         w->search_err = 1;
         w->match_valid = 0;
         term_hl_clear(T);
+        search_status_debug(w->search_status);
         w->dirty = 1;
         return;
     }
@@ -274,7 +121,7 @@ win_search_step(Win *w, int backward)
     }
     long fl = 0;
     int fc = 0, fw = 0;
-    if (search_find(T, &pt, sl, sc, backward ? -1 : 1, &fl, &fc, &fw)) {
+    if (lt_search_find(T, &pt, sl, sc, backward ? -1 : 1, &fl, &fc, &fw)) {
         w->match_line = fl;
         w->match_col = fc;
         w->match_len = fw;
@@ -283,13 +130,20 @@ win_search_step(Win *w, int backward)
         w->search_err = 0;
         term_hl_set(T, fl, fc, fc + fw);
         term_ensure_visible(T, fl);
+        int idx = 0;
+        int total = term_search_count(T, w->search_text, w->search_case, w->search_regex, fl,
+                                      fc, &idx);
+        if (idx > 0 && total > 0)
+            snprintf(w->search_status, sizeof(w->search_status), "%d %s %d", idx, tr("av"),
+                     total);
     } else {
         w->match_valid = 0;
         snprintf(w->search_status, sizeof(w->search_status), "%s", tr("Inga träffar"));
         w->search_err = 1;
         term_hl_clear(T);
     }
-    pat_free(&pt);
+    lt_pat_free(&pt);
+    search_status_debug(w->search_status);
     w->dirty = 1;
 }
 
@@ -313,6 +167,8 @@ win_search_show(Win *w)
 {
     if (w == NULL)
         return;
+    if (!w->search_visible && w->active != NULL)
+        w->search_view = w->active->term.view_off;
     w->search_visible = 1;
     w->search_focus = 1;
     w->search_selall = 1;
@@ -327,14 +183,24 @@ win_search_hide(Win *w)
 {
     if (w == NULL || !w->search_visible)
         return;
-    if (w->active != NULL)
-        term_hl_clear(&w->active->term);
+    if (w->active != NULL) {
+        Term *T = &w->active->term;
+        term_hl_clear(T);
+        int hist = term_hist_lines(T);
+        T->view_off = w->search_view;
+        if (T->view_off > hist)
+            T->view_off = hist;
+        if (T->view_off < 0)
+            T->view_off = 0;
+        T->dirty = 1;
+    }
     w->match_valid = 0;
     w->search_visible = 0;
     w->search_focus = 0;
     w->search_selall = 0;
     w->search_status[0] = '\0';
     w->search_err = 0;
+    search_status_debug(w->search_status);
     win_layout(w);
     w->dirty = 1;
 }
@@ -549,6 +415,106 @@ handle_sel_request(App *app, XSelectionRequestEvent *req)
     XFlush(app->dpy);
 }
 
+/* Släppta filer (Xdnd): svara på position och hämta text/uri-list. */
+static void
+xdnd_finish(App *app, Win *w, int ok)
+{
+    if (app->xdnd_src == None)
+        return;
+    XEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.xclient.type = ClientMessage;
+    ev.xclient.window = app->xdnd_src;
+    ev.xclient.message_type = app->xdnd_finished;
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = (long)(w != NULL ? w->xwin : 0);
+    ev.xclient.data.l[1] = ok ? 1 : 0;
+    ev.xclient.data.l[2] = ok ? (long)app->xdnd_copy : None;
+    XSendEvent(app->dpy, app->xdnd_src, False, NoEventMask, &ev);
+    XFlush(app->dpy);
+    app->xdnd_src = None;
+    app->xdnd_win = NULL;
+    app->xdnd_fallback = 0;
+}
+
+static void
+handle_xdnd(App *app, Win *w, XClientMessageEvent *ev)
+{
+    if (ev->message_type == app->xdnd_enter) {
+        app->xdnd_src = (Window)ev->data.l[0];
+        app->xdnd_win = w;
+        app->xdnd_fallback = 0;
+    } else if (ev->message_type == app->xdnd_position) {
+        app->xdnd_src = (Window)ev->data.l[0];
+        app->xdnd_win = w;
+        XEvent reply;
+        memset(&reply, 0, sizeof(reply));
+        reply.xclient.type = ClientMessage;
+        reply.xclient.window = (Window)ev->data.l[0];
+        reply.xclient.message_type = app->xdnd_status;
+        reply.xclient.format = 32;
+        reply.xclient.data.l[0] = (long)w->xwin;
+        reply.xclient.data.l[1] = 1; /* acceptera */
+        reply.xclient.data.l[2] = 0;
+        reply.xclient.data.l[3] = 0;
+        reply.xclient.data.l[4] = (long)app->xdnd_copy;
+        XSendEvent(app->dpy, (Window)ev->data.l[0], False, NoEventMask, &reply);
+        XFlush(app->dpy);
+    } else if (ev->message_type == app->xdnd_drop) {
+        app->xdnd_src = (Window)ev->data.l[0];
+        app->xdnd_win = w;
+        app->xdnd_fallback = 0;
+        XConvertSelection(app->dpy, app->xdnd_selection, app->uri_list, app->drop_prop,
+                          w->xwin, (Time)ev->data.l[2]);
+        XFlush(app->dpy);
+    } else if (ev->message_type == app->xdnd_leave) {
+        if (app->xdnd_src == (Window)ev->data.l[0]) {
+            app->xdnd_src = None;
+            app->xdnd_win = NULL;
+            app->xdnd_fallback = 0;
+        }
+    }
+}
+
+static void
+handle_drop_notify(App *app, XSelectionEvent *ev)
+{
+    Win *w = app->xdnd_win;
+    if (w == NULL)
+        w = ui_find_win(app, ev->requestor);
+    if (ev->property == None) {
+        if (!app->xdnd_fallback && w != NULL) {
+            /* Källan erbjuder kanske bara text/plain. */
+            app->xdnd_fallback = 1;
+            XConvertSelection(app->dpy, app->xdnd_selection, app->utf8_string, app->drop_prop,
+                              w->xwin, CurrentTime);
+            XFlush(app->dpy);
+            return;
+        }
+        xdnd_finish(app, w, 0);
+        return;
+    }
+    Atom type;
+    int format;
+    unsigned long nitems = 0, after = 0;
+    unsigned char *data = NULL;
+    int ok = 0;
+    if (XGetWindowProperty(app->dpy, ev->requestor, ev->property, 0, 4 * 1024 * 1024, True,
+                           AnyPropertyType, &type, &format, &nitems, &after, &data) == Success &&
+        data != NULL && nitems > 0) {
+        int lines = 0;
+        char *txt = lt_uris_to_paste((const char *)data, nitems, &lines);
+        if (w != NULL && txt != NULL && lines > 0) {
+            win_paste_text(w, txt, strlen(txt));
+            ok = 1;
+        }
+        free(txt);
+    }
+    if (data != NULL)
+        XFree(data);
+    xdnd_finish(app, w, ok);
+}
+
 static void
 handle_sel_notify(App *app, XSelectionEvent *ev)
 {
@@ -647,21 +613,30 @@ path_token_uri(const char *tok)
         return NULL;
     if (access(p, F_OK) == 0)
         return p;
-    char *c = strrchr(p, ':');
-    while (c != NULL) {
-        if (c[1] == '\0')
+    char *orig = strdup(p);
+    if (orig == NULL) {
+        free(p);
+        return NULL;
+    }
+    int ok = 0;
+    for (int pass = 0; pass < 2 && !ok; pass++) {
+        char *c = strrchr(p, ':');
+        if (c == NULL || c[1] == '\0')
             break;
         char *end = NULL;
-        (void)strtol(c + 1, &end, 10);
-        if (end == NULL || *end != '\0')
+        long v = strtol(c + 1, &end, 10);
+        if (end == NULL || *end != '\0' || v <= 0)
             break;
         *c = '\0';
         if (access(p, F_OK) == 0)
-            return p;
-        c = strrchr(p, ':');
+            ok = 1;
     }
     free(p);
-    return NULL;
+    if (!ok) {
+        free(orig);
+        return NULL;
+    }
+    return orig;
 }
 
 static int
@@ -795,9 +770,9 @@ win_hint_stop(Win *w)
 }
 
 static void
-open_uri(Win *w, const char *uri)
+open_uri_xdg(Win *w, const char *uri)
 {
-    if (w == NULL || uri == NULL || !w->app->config.hyperlinks || !uri_allowed(uri))
+    if (w == NULL || uri == NULL)
         return;
     pid_t p = fork();
     if (p != 0)
@@ -822,6 +797,53 @@ open_uri(Win *w, const char *uri)
         close(w->app->sig_pipe[1]);
     execlp("xdg-open", "xdg-open", uri, (char *)NULL);
     _exit(127);
+}
+
+/* Öppnar en fillänk med radnummer i redigeraren, annars med xdg-open. */
+static void
+open_uri(Win *w, const char *uri)
+{
+    if (w == NULL || uri == NULL || !w->app->config.hyperlinks || !uri_allowed(uri))
+        return;
+    char path[1024];
+    char edbuf[512];
+    char plus1[32], plus2[32];
+    char *argv[24];
+    int line = 0, col = 0;
+    if (access(uri, F_OK) != 0 && lt_link_edit_target(uri, path, sizeof(path), &line, &col)) {
+        const char *ed = lt_editor_choice(w->app->config.editor);
+        if (ed != NULL && strlen(ed) < sizeof(edbuf)) {
+            memcpy(edbuf, ed, strlen(ed) + 1);
+            if (lt_editor_args(edbuf, path, line, col, plus1, sizeof(plus1), plus2,
+                               sizeof(plus2), argv, 24) > 0) {
+                pid_t p = fork();
+                if (p == 0) {
+                    setsid();
+                    int dn = open("/dev/null", O_RDWR);
+                    if (dn >= 0) {
+                        dup2(dn, 0);
+                        dup2(dn, 1);
+                        dup2(dn, 2);
+                        if (dn > 2)
+                            close(dn);
+                    }
+                    int xfd = ConnectionNumber(w->app->dpy);
+                    if (xfd > 2)
+                        close(xfd);
+                    if (w->app->listen_fd > 2)
+                        close(w->app->listen_fd);
+                    if (w->app->sig_pipe[0] > 2)
+                        close(w->app->sig_pipe[0]);
+                    if (w->app->sig_pipe[1] > 2)
+                        close(w->app->sig_pipe[1]);
+                    execvp(argv[0], argv);
+                    _exit(127);
+                }
+                return;
+            }
+        }
+    }
+    open_uri_xdg(w, uri);
 }
 
 static void
@@ -960,6 +982,13 @@ static const MenuItem main_items[] = {
     {"Dela höger", A_SPLIT_R, 0},
     {"Dela nedåt", A_SPLIT_D, 0},
     {"Synkronisera skrivning", A_SYNC_INPUT, 0},
+    {"Byt namn på flik", A_RENAME_TAB, 0},
+    {"Maximera panel", A_PANE_MAX, 0},
+    {"Lika stora paneler", A_PANE_EQUAL, 0},
+    {"Bredare panel", A_PANE_WIDER, 0},
+    {"Smalare panel", A_PANE_NARROWER, 0},
+    {"Högre panel", A_PANE_TALLER, 0},
+    {"Kortare panel", A_PANE_SHORTER, 0},
     {"Stäng panel", A_CLOSE_PANE, 0},
     {"Stäng flik", A_CLOSE_TAB, 0},
     {"Stäng fönster", A_CLOSE_WIN, 0},
@@ -1163,6 +1192,8 @@ win_prefs_open(Win *w)
     w->draft = w->app->config;
     snprintf(w->shell_edit, sizeof(w->shell_edit), "%s", w->draft.shell);
     w->shell_len = (int)strlen(w->shell_edit);
+    snprintf(w->editor_edit, sizeof(w->editor_edit), "%s", w->draft.editor);
+    w->editor_len = (int)strlen(w->editor_edit);
     w->prefs_dd = -1;
     w->prefs_focus = 0;
     w->popup = 0;
@@ -1193,12 +1224,21 @@ win_prefs_commit(Win *w)
     w->shell_edit[w->shell_len] = '\0';
     trim_in_place(w->shell_edit);
     snprintf(w->draft.shell, sizeof(w->draft.shell), "%s", w->shell_edit);
+    if (w->editor_len < 0)
+        w->editor_len = 0;
+    if (w->editor_len >= (int)sizeof(w->editor_edit))
+        w->editor_len = (int)sizeof(w->editor_edit) - 1;
+    w->editor_edit[w->editor_len] = '\0';
+    trim_in_place(w->editor_edit);
+    snprintf(w->draft.editor, sizeof(w->draft.editor), "%s", w->editor_edit);
     w->app->config = w->draft;
     config_save(&w->app->config);
     i18n_init(w->app->config.language);
     w->overlay = OV_NONE;
     w->prefs_dd = -1;
     w->prefs_focus = 0;
+    w->rename_tab = NULL;
+    w->close_action = 0;
     win_apply_settings(w->app);
 }
 
@@ -1215,9 +1255,52 @@ win_overlay_close(Win *w)
     w->dirty = 1;
 }
 
+static void
+win_pane_equal(Pane *p)
+{
+    if (p == NULL || !p->split)
+        return;
+    p->ratio = 0.5;
+    win_pane_equal(p->a);
+    win_pane_equal(p->b);
+}
+
+static void
+win_pane_adjust(Win *w, int dir, double delta)
+{
+    if (w->active == NULL || w->active->pane == NULL)
+        return;
+    Pane *p = w->active->pane;
+    while (p->parent != NULL && p->parent->dir != dir)
+        p = p->parent;
+    if (p->parent == NULL)
+        return;
+    Pane *par = p->parent;
+    double r = par->ratio + (par->a == p ? delta : -delta);
+    if (r < 0.05)
+        r = 0.05;
+    if (r > 0.95)
+        r = 0.95;
+    par->ratio = r;
+    win_layout(w);
+    w->dirty = 1;
+}
+
+static int
+pane_tree_busy(Pane *p)
+{
+    if (p == NULL)
+        return 0;
+    if (p->split)
+        return pane_tree_busy(p->a) || pane_tree_busy(p->b);
+    return p->term != NULL && lt_term_busy(&p->term->term);
+}
+
 void
 win_do_action(Win *w, int action)
 {
+    int force_close = w->close_ok;
+    w->close_ok = 0;
     App *app = w->app;
     switch (action) {
     case A_NEW_TAB:
@@ -1254,15 +1337,75 @@ win_do_action(Win *w, int action)
         win_split(w, 1);
         break;
     case A_CLOSE_PANE:
+        if (!force_close && w->active != NULL && lt_term_busy(&w->active->term)) {
+            w->close_action = A_CLOSE_PANE;
+            w->overlay = OV_CLOSE_CONFIRM;
+            w->dirty = 1;
+            break;
+        }
+        if (w->active_tab != NULL && w->active != NULL && w->active_tab->max_pane == w->active->pane)
+            w->active_tab->max_pane = NULL;
         if (w->active != NULL)
             terminal_close(w->active);
         break;
     case A_CLOSE_TAB:
+        if (!force_close && w->active_tab != NULL && pane_tree_busy(w->active_tab->root)) {
+            w->close_action = A_CLOSE_TAB;
+            w->overlay = OV_CLOSE_CONFIRM;
+            w->dirty = 1;
+            break;
+        }
         win_close_tab(w, w->active_tab);
         break;
     case A_CLOSE_WIN:
+        if (!force_close) {
+            int busy = 0;
+            for (Tab *t = w->tabs; t != NULL; t = t->next) {
+                if (pane_tree_busy(t->root))
+                    busy = 1;
+            }
+            if (busy) {
+                w->close_action = A_CLOSE_WIN;
+                w->overlay = OV_CLOSE_CONFIRM;
+                w->dirty = 1;
+                break;
+            }
+        }
         win_close(w);
         break;
+    case A_RENAME_TAB:
+        if (w->active_tab != NULL) {
+            w->rename_tab = w->active_tab;
+            if (w->active_tab->custom[0] != '\0')
+                snprintf(w->rename_text, sizeof(w->rename_text), "%s", w->active_tab->custom);
+            else
+                snprintf(w->rename_text, sizeof(w->rename_text), "%.120s",
+                         w->active_tab->active != NULL && w->active_tab->active->term.title[0] != '\0'
+                             ? w->active_tab->active->term.title : "Terminal");
+            w->rename_len = (int)strlen(w->rename_text);
+            w->rename_cur = w->rename_len;
+            w->overlay = OV_RENAME;
+            w->dirty = 1;
+        }
+        break;
+    case A_PANE_MAX:
+        if (w->active_tab != NULL && w->active != NULL) {
+            w->active_tab->max_pane = w->active_tab->max_pane == NULL ? w->active->pane : NULL;
+            win_layout(w);
+            w->dirty = 1;
+        }
+        break;
+    case A_PANE_EQUAL:
+        if (w->active_tab != NULL) {
+            win_pane_equal(w->active_tab->root);
+            win_layout(w);
+            w->dirty = 1;
+        }
+        break;
+    case A_PANE_WIDER: win_pane_adjust(w, 0, 0.05); break;
+    case A_PANE_NARROWER: win_pane_adjust(w, 0, -0.05); break;
+    case A_PANE_TALLER: win_pane_adjust(w, 1, 0.05); break;
+    case A_PANE_SHORTER: win_pane_adjust(w, 1, -0.05); break;
     case A_ZOOM_IN:
         win_zoom_step(w, 1);
         break;
@@ -1395,12 +1538,14 @@ prefs_click(Win *w, int x, int y)
         w->dirty = 1;
         return;
     }
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 11; i++) {
         if (hit_rect(x, y, L.sw_x, L.sw_y[i], L.sw_w + 6, 18)) {
             int *flag = i == 0 ? &d->cursor_blink : i == 1 ? &d->bold_is_bright :
                         i == 2 ? &d->copy_on_select : i == 3 ? &d->audible_bell :
                         i == 4 ? &d->hyperlinks : i == 5 ? &d->scroll_on_output :
-                        i == 6 ? &d->scroll_on_keystroke : &d->allow_osc52;
+                        i == 6 ? &d->scroll_on_keystroke : i == 7 ? &d->allow_osc52 :
+                        i == 8 ? &d->notifications : i == 9 ? &d->visual_bell :
+                        &d->restore_session;
             *flag = !*flag;
             w->dirty = 1;
             return;
@@ -1417,6 +1562,63 @@ prefs_click(Win *w, int x, int y)
         d->scrollback += 500;
         if (d->scrollback > 200000)
             d->scrollback = 200000;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.reset_x, L.reset_y, L.reset_w, L.reset_h)) {
+        config_set_defaults(d);
+        snprintf(w->shell_edit, sizeof(w->shell_edit), "%s", d->shell);
+        w->shell_len = (int)strlen(w->shell_edit);
+        snprintf(w->editor_edit, sizeof(w->editor_edit), "%s", d->editor);
+        w->editor_len = (int)strlen(w->editor_edit);
+        w->prefs_focus = 0;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.ed_x, L.ed_y, L.ed_w, L.ed_h)) {
+        w->prefs_focus = 2;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.osc_minus_x, L.osc_y, 24, 24)) {
+        d->osc52_max -= 65536;
+        if (d->osc52_max < 1024)
+            d->osc52_max = 1024;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.osc_plus_x, L.osc_y, 24, 24)) {
+        d->osc52_max += 65536;
+        if (d->osc52_max > 16 * 1024 * 1024)
+            d->osc52_max = 16 * 1024 * 1024;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.win_minus_x, L.win_w_y, 24, 24)) {
+        d->window_width -= 40;
+        if (d->window_width < 420)
+            d->window_width = 420;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.win_plus_x, L.win_w_y, 24, 24)) {
+        d->window_width += 40;
+        if (d->window_width > 10000)
+            d->window_width = 10000;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.win_minus_x, L.win_h_y, 24, 24)) {
+        d->window_height -= 40;
+        if (d->window_height < 280)
+            d->window_height = 280;
+        w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.win_plus_x, L.win_h_y, 24, 24)) {
+        d->window_height += 40;
+        if (d->window_height > 10000)
+            d->window_height = 10000;
         w->dirty = 1;
         return;
     }
@@ -1471,6 +1673,68 @@ overlay_key(Win *w, KeySym ks, const char *buf, int ulen, int shift, int ctrl, i
             win_paste_confirm(w, 0);
         return;
     }
+    if (w->overlay == OV_RENAME) {
+        if (ks == XK_Escape) {
+            win_overlay_close(w);
+            return;
+        }
+        if (ks == XK_Return || ks == XK_KP_Enter) {
+            if (w->rename_tab != NULL) {
+                snprintf(w->rename_tab->custom, sizeof(w->rename_tab->custom), "%s", w->rename_text);
+                search_status_debug(w->rename_tab->custom);
+            }
+            w->rename_tab = NULL;
+            w->overlay = OV_NONE;
+            w->dirty = 1;
+            return;
+        }
+        if (ks == XK_BackSpace) {
+            if (w->rename_len > 0) {
+                w->rename_len--;
+                while (w->rename_len > 0 && ((unsigned char)w->rename_text[w->rename_len] & 0xC0) == 0x80)
+                    w->rename_len--;
+                w->rename_text[w->rename_len] = '\0';
+                w->dirty = 1;
+            }
+            return;
+        }
+        if (ctrl && (ks == XK_u || ks == XK_U)) {
+            w->rename_len = 0;
+            w->rename_text[0] = '\0';
+            w->dirty = 1;
+            return;
+        }
+        if (!ctrl && !alt && ulen > 0) {
+            for (int i = 0; i < ulen; i++) {
+                unsigned char ch = (unsigned char)buf[i];
+                if (ch < 0x20 || ch == 0x7f)
+                    continue;
+                if (w->rename_len + 1 < (int)sizeof(w->rename_text)) {
+                    w->rename_text[w->rename_len++] = (char)ch;
+                    w->rename_text[w->rename_len] = '\0';
+                }
+            }
+            w->dirty = 1;
+        }
+        return;
+    }
+    if (w->overlay == OV_CLOSE_CONFIRM) {
+        if (ks == XK_Return || ks == XK_KP_Enter || ks == XK_y || ks == XK_Y) {
+            int act = w->close_action;
+            w->close_action = 0;
+            w->close_ok = 1;
+            w->overlay = OV_NONE;
+            if (act != 0)
+                win_do_action(w, act);
+            else
+                w->dirty = 1;
+        } else if (ks == XK_Escape || ks == XK_n || ks == XK_N) {
+            w->overlay = OV_NONE;
+            w->close_action = 0;
+            w->dirty = 1;
+        }
+        return;
+    }
     if (w->overlay == OV_PREFS) {
         if (ks == XK_Escape) {
             win_overlay_close(w);
@@ -1481,7 +1745,7 @@ overlay_key(Win *w, KeySym ks, const char *buf, int ulen, int shift, int ctrl, i
             return;
         }
         if (ks == XK_Tab) {
-            w->prefs_focus = w->prefs_focus == 1 ? 0 : 1;
+            w->prefs_focus = w->prefs_focus == 0 ? 1 : w->prefs_focus == 1 ? 2 : 0;
             w->prefs_dd = -1;
             w->dirty = 1;
             return;
@@ -1513,6 +1777,36 @@ overlay_key(Win *w, KeySym ks, const char *buf, int ulen, int shift, int ctrl, i
                     w->shell_edit[w->shell_len] = '\0';
                     w->dirty = 1;
                 }
+            }
+        }
+        return;
+    }
+    if (w->prefs_focus == 2) {
+        if (ks == XK_BackSpace) {
+            if (w->editor_len > 0) {
+                w->editor_len--;
+                while (w->editor_len > 0 &&
+                       ((unsigned char)w->editor_edit[w->editor_len] & 0xC0) == 0x80)
+                    w->editor_len--;
+                w->editor_edit[w->editor_len] = '\0';
+                w->dirty = 1;
+            }
+            return;
+        }
+        if (ctrl && (ks == XK_a || ks == XK_A || ks == XK_u || ks == XK_U)) {
+            w->editor_len = 0;
+            w->editor_edit[0] = '\0';
+            w->dirty = 1;
+            return;
+        }
+        if (ctrl || alt)
+            return;
+        if (ulen > 0) {
+            if (w->editor_len + ulen < (int)sizeof(w->editor_edit)) {
+                memcpy(w->editor_edit + w->editor_len, buf, (size_t)ulen);
+                w->editor_len += ulen;
+                w->editor_edit[w->editor_len] = '\0';
+                w->dirty = 1;
             }
         }
         return;
@@ -1560,6 +1854,18 @@ win_shortcut(Win *w, KeySym ks, int shift, int ctrl, int alt)
         case XK_0: win_do_action(w, A_ZOOM_RESET); return 1;
         case XK_Page_Down: win_do_action(w, A_TAB_NEXT); return 1;
         case XK_Page_Up: win_do_action(w, A_TAB_PREV); return 1;
+        default: break;
+        }
+    }
+    if (alt && shift && !ctrl) {
+        switch (ks) {
+        case XK_Left: win_do_action(w, A_PANE_NARROWER); return 1;
+        case XK_Right: win_do_action(w, A_PANE_WIDER); return 1;
+        case XK_Up: win_do_action(w, A_PANE_SHORTER); return 1;
+        case XK_Down: win_do_action(w, A_PANE_TALLER); return 1;
+        case XK_z: case XK_Z: win_do_action(w, A_PANE_MAX); return 1;
+        case XK_e: case XK_E: win_do_action(w, A_PANE_EQUAL); return 1;
+        case XK_n: case XK_N: win_do_action(w, A_RENAME_TAB); return 1;
         default: break;
         }
     }
@@ -1944,7 +2250,7 @@ header_click(Win *w, XButtonEvent *e)
         } else if (i == 1) {
             win_toggle_maximize(w);
         } else {
-            win_close(w);
+            win_do_action(w, A_CLOSE_WIN);
         }
         return;
     }
@@ -1955,18 +2261,76 @@ header_click(Win *w, XButtonEvent *e)
         if (ws[i] <= 0 || !hit_rect(x, y, xs[i], 5, ws[i], HDR_H - 11))
             continue;
         if (e->button == 2) {
-            win_close_tab(w, tabs[i]);
+            win_make_active(w, tabs[i]->active);
+            win_do_action(w, A_CLOSE_TAB);
             return;
         }
         if (e->button != 1)
             return;
         if (hit_rect(x, y, cxs[i], 6, 18, 20)) {
-            win_close_tab(w, tabs[i]);
+            win_make_active(w, tabs[i]->active);
+            win_do_action(w, A_CLOSE_TAB);
             return;
         }
+        if (w->last_tab_click == tabs[i] && e->time - w->last_tab_time < 400) {
+            win_make_active(w, tabs[i]->active);
+            w->last_tab_click = NULL;
+            win_do_action(w, A_RENAME_TAB);
+            return;
+        }
+        w->last_tab_click = tabs[i];
+        w->last_tab_time = e->time;
         win_make_active(w, tabs[i]->active);
+        w->drag = DRAG_TAB;
+        w->drag_tab = tabs[i];
+        w->drag_tab_x = x;
+        w->dirty = 1;
         return;
     }
+}
+
+/* Flyttar en flik till en ny plats i fliklistan (drag omlott i sidhuvudet). */
+static void
+tab_reorder(Win *w, Tab *tab, int target)
+{
+    Tab *tabs[32];
+    int xs[32], ws[32], cxs[32], plus_x;
+    int n = header_tabs_layout(w, tabs, xs, ws, cxs, &plus_x);
+    int cur = -1;
+    for (int i = 0; i < n; i++) {
+        if (tabs[i] == tab)
+            cur = i;
+    }
+    if (cur < 0 || target < 0 || target >= n || target == cur)
+        return;
+    Tab *rest[32];
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        if (tabs[i] != tab)
+            rest[m++] = tabs[i];
+    }
+    if (tab->prev != NULL)
+        tab->prev->next = tab->next;
+    else
+        w->tabs = tab->next;
+    if (tab->next != NULL)
+        tab->next->prev = tab->prev;
+    else
+        w->last_tab = tab->prev;
+    Tab *before = target < m ? rest[target] : NULL;
+    tab->prev = before != NULL ? before->prev : w->last_tab;
+    tab->next = before;
+    if (before != NULL)
+        before->prev = tab;
+    else
+        w->last_tab = tab;
+    if (tab->prev != NULL)
+        tab->prev->next = tab;
+    else
+        w->tabs = tab;
+    w->dirty = 1;
+    if (w->app != NULL)
+        w->app->session_dirty = 1;
 }
 
 static int
@@ -2076,8 +2440,15 @@ win_handle_button_press(Win *w, XButtonEvent *ev)
     }
     if (button == 4 || button == 5) {
         int top = HDR_H + (w->search_visible ? SEARCH_H : 0);
-        if (y >= top)
+        if (y < HDR_H) {
+            w->tab_scroll += (button == 4 ? -1 : 1);
+            if (w->tab_scroll < 0)
+                w->tab_scroll = 0;
+            w->tab_scroll_manual = 1;
+            w->dirty = 1;
+        } else if (y >= top) {
             wheel_at(w, x, y, button == 4 ? -1 : 1);
+        }
         return;
     }
     if (w->search_visible && search_click(w, ev))
@@ -2145,6 +2516,8 @@ win_handle_button_press(Win *w, XButtonEvent *ev)
             w->click_count = 1;
             mode = 0;
         }
+        if (mods_of(ev->state) & TM_ALT)
+            mode = 3;
         term_sel_start(T, logical, col, mode);
         w->drag = DRAG_SELECT;
         w->drag_term = t;
@@ -2178,6 +2551,7 @@ win_handle_button_release(Win *w, XButtonEvent *ev)
     w->drag = DRAG_NONE;
     w->drag_term = NULL;
     w->drag_pane = NULL;
+    w->drag_tab = NULL;
     w->dirty = 1;
 }
 
@@ -2190,6 +2564,25 @@ win_handle_motion(Win *w, XMotionEvent *ev)
         if (h != w->menu_hover && (h < 0 || !w->menu[h].sep)) {
             w->menu_hover = h;
             w->dirty = 1;
+        }
+        return;
+    }
+    if (w->drag == DRAG_TAB && w->drag_tab != NULL) {
+        Tab *tabs[32];
+        int xs[32], ws[32], cxs[32], plus_x;
+        int n = header_tabs_layout(w, tabs, xs, ws, cxs, &plus_x);
+        for (int i = 0; i < n; i++) {
+            if (tabs[i] != w->drag_tab)
+                continue;
+            if (x > xs[i] + ws[i] && i + 1 < n) {
+                tab_reorder(w, w->drag_tab, i + 1);
+                return;
+            }
+            if (x < xs[i] && i > 0) {
+                tab_reorder(w, w->drag_tab, i - 1);
+                return;
+            }
+            break;
         }
         return;
     }
@@ -2285,9 +2678,29 @@ pty_read(App *app, Terminal *t)
                 else if (t->tab->activity == 0)
                     t->tab->activity = 1;
             }
+            if (t->term.notify_pending) {
+                t->term.notify_pending = 0;
+                if (app->config.notifications && !(w->active == t && w->focused))
+                    lt_notify(t->term.notify_title, t->term.notify_body);
+            }
             if (t->term.bell) {
                 if (app->config.audible_bell)
                     XBell(app->dpy, 0);
+                if (app->config.visual_bell) {
+                    w->bell_until = lt_now_ms() + 150;
+                    w->dirty = 1;
+                }
+                if (!(w->active == t && w->focused)) {
+                    XWMHints *h = XGetWMHints(app->dpy, w->xwin);
+                    if (h == NULL)
+                        h = XAllocWMHints();
+                    if (h != NULL) {
+                        h->flags |= XUrgencyHint;
+                        h->input = True;
+                        XSetWMHints(app->dpy, w->xwin, h);
+                        XFree(h);
+                    }
+                }
                 t->term.bell = 0;
             }
             if (t->term.title_dirty) {
@@ -2322,7 +2735,7 @@ handle_event(App *app, XEvent *ev)
     case Expose:
         w = ui_find_win(app, ev->xexpose.window);
         if (w != NULL && ev->xexpose.count == 0) {
-            if (w->dirty)
+            if (w->dirty && !(w->active != NULL && term_sync_blocked(&w->active->term)))
                 win_paint(w);
             else {
                 XCopyArea(app->dpy, w->back, w->xwin, w->gc, 0, 0, (unsigned)w->width,
@@ -2394,8 +2807,17 @@ handle_event(App *app, XEvent *ev)
     case ClientMessage:
         w = ui_find_win(app, ev->xclient.window);
         if (w != NULL && ev->xclient.message_type == app->wm_protocols &&
-            ev->xclient.data.l[0] == (long)app->wm_delete)
+            ev->xclient.data.l[0] == (long)app->wm_delete) {
             win_close(w);
+        } else if (w != NULL && ev->xclient.message_type == app->xdnd_enter) {
+            handle_xdnd(app, w, &ev->xclient);
+        } else if (w != NULL && ev->xclient.message_type == app->xdnd_position) {
+            handle_xdnd(app, w, &ev->xclient);
+        } else if (w != NULL && ev->xclient.message_type == app->xdnd_drop) {
+            handle_xdnd(app, w, &ev->xclient);
+        } else if (w != NULL && ev->xclient.message_type == app->xdnd_leave) {
+            handle_xdnd(app, w, &ev->xclient);
+        }
         break;
     case MappingNotify:
         XRefreshKeyboardMapping(&ev->xmapping);
@@ -2404,7 +2826,10 @@ handle_event(App *app, XEvent *ev)
         handle_sel_request(app, &ev->xselectionrequest);
         break;
     case SelectionNotify:
-        handle_sel_notify(app, &ev->xselection);
+        if (ev->xselection.selection == app->xdnd_selection)
+            handle_drop_notify(app, &ev->xselection);
+        else
+            handle_sel_notify(app, &ev->xselection);
         break;
     case SelectionClear:
         break;
@@ -2500,6 +2925,17 @@ ui_init(App *app)
     app->net_wm_state = XInternAtom(app->dpy, "_NET_WM_STATE", False);
     app->net_wm_state_fs = XInternAtom(app->dpy, "_NET_WM_STATE_FULLSCREEN", False);
     app->paste_prop = XInternAtom(app->dpy, "LIGHTTERM_PASTE", False);
+    app->xdnd_aware = XInternAtom(app->dpy, "XdndAware", False);
+    app->xdnd_enter = XInternAtom(app->dpy, "XdndEnter", False);
+    app->xdnd_position = XInternAtom(app->dpy, "XdndPosition", False);
+    app->xdnd_status = XInternAtom(app->dpy, "XdndStatus", False);
+    app->xdnd_drop = XInternAtom(app->dpy, "XdndDrop", False);
+    app->xdnd_finished = XInternAtom(app->dpy, "XdndFinished", False);
+    app->xdnd_leave = XInternAtom(app->dpy, "XdndLeave", False);
+    app->xdnd_selection = XInternAtom(app->dpy, "XdndSelection", False);
+    app->uri_list = XInternAtom(app->dpy, "text/uri-list", False);
+    app->drop_prop = XInternAtom(app->dpy, "LIGHTTERM_DROP", False);
+    app->xdnd_copy = XInternAtom(app->dpy, "XdndActionCopy", False);
     app->theme = theme_get(app->config.theme);
     app->listen_fd = -1;
     app->im = XOpenIM(app->dpy, NULL, NULL, NULL);
@@ -2562,8 +2998,11 @@ ui_run(App *app)
                 clock_gettime(CLOCK_MONOTONIC, &last_busy);
             }
         }
+        long long bell_now = lt_now_ms();
         for (Win *w = app->windows; w != NULL; w = w->next) {
-            if (w->dirty)
+            if (lt_bell_tick(&w->bell_until, bell_now) == 2)
+                w->dirty = 1;
+            if (w->dirty && !(w->active != NULL && term_sync_blocked(&w->active->term)))
                 win_paint(w);
         }
         if (app->session_dirty) {
@@ -2617,6 +3056,16 @@ ui_run(App *app)
         }
         if (wantcompact && (timeout < 0 || timeout > 200))
             timeout = 200;
+        long long bell_t = lt_now_ms();
+        for (Win *w = app->windows; w != NULL; w = w->next) {
+            if (w->bell_until > bell_t) {
+                long long rem = w->bell_until - bell_t;
+                if (rem < 1)
+                    rem = 1;
+                if (timeout < 0 || rem < timeout)
+                    timeout = (int)rem;
+            }
+        }
         int r = poll(pfds, (nfds_t)pn, timeout);
         if (r < 0) {
             if (errno == EINTR)

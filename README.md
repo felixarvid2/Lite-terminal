@@ -5,9 +5,9 @@ settings dialog. The terminal emulation is written from scratch with only Xlib
 and Xft – no GTK, no VTE, no scripting language. LightTerm runs as a single
 process to keep memory use low.
 
-There is also a separate Wayland build, `lightterm-wayland`, with the same
-terminal core and features. It is built with `make wayland` and uses Wayland,
-xkbcommon, Cairo and Pango instead of Xlib and Xft. See
+`lightterm` is one entry point with two backends: X11 (Xlib and Xft) and
+Wayland (Wayland, xkbcommon, Cairo and Pango). It picks Wayland when
+`WAYLAND_DISPLAY` is set and X11 otherwise. See
 [Wayland version](#wayland-version) below.
 
 ![Screenshot of LightTerm](docs/skarmbild.png)
@@ -16,14 +16,22 @@ Svensk dokumentation finns i [README.sv.md](README.sv.md).
 
 ## Features
 
-- **Tabs** with a close button, new tab and tab switching.
+- **Tabs** with a close button, new tab, tab switching and drag to reorder.
 - **Split panes** side by side or top/bottom, with keyboard focus navigation.
+- **Reflow**: text wraps again when the window is resized or zoomed, and
+  selection and search follow the text.
+- **Block selection**: hold `Alt` and drag to select a rectangle. Copy takes
+  the selected columns from each line, padded with spaces on shorter lines.
 - **Scrollback** with bounded history (5000 lines by default), compressed when
   the terminal is idle.
 - **Search** with next/previous match, case sensitivity and regular expressions.
+  The search bar shows the current match and the total, such as `3 of 17`, and
+  `Esc` restores the scroll position from before the search.
 - **Clickable links**: `Ctrl+click` opens a URL or file path. OSC 8 links are
   supported. `Ctrl+Shift+U` shows link hints – press the letter at the link to
-  open it.
+  open it. A file link with `:line` or `:line:column` opens in `$VISUAL`,
+  `$EDITOR` or the `editor=` setting (`+line` and `+column` as separate
+  arguments); other links use `xdg-open`.
 - **Shell integration** (OSC 7, OSC 133 and OSC 9;4): jump between prompts with
   `Alt+Page Up` / `Alt+Page Down`, copy the last command's output with
   `Ctrl+Shift+O`, inherit the directory for new tabs and show progress in the
@@ -42,9 +50,9 @@ Svensk dokumentation finns i [README.sv.md](README.sv.md).
 - **GNOME-like look**: a unified dark header in the terminal background color,
   centered title, new-tab, search and menu icons and round minimize, maximize and
   close buttons.
-- **Twelve popular color themes**: Catppuccin Mocha, Catppuccin Latte, Nord,
-  Dracula, Solarized Dark, Solarized Light, Gruvbox Dark, Tokyo Night,
-  One Dark, Rosé Pine, Kanagawa and Monokai.
+- **Nineteen color themes**: Catppuccin, Nord, Dracula, Solarized, Gruvbox,
+  Tokyo Night, One Dark, Rosé Pine, Kanagawa, Monokai, Everforest, Ayu Mirage,
+  Palenight, Cobalt2, Zenburn, Nightfox and GitHub Dark.
 - **Settings** for theme, font, cursor shape, language, scrollback, shell and
   behavior.
 - **Several windows** in one process.
@@ -52,11 +60,13 @@ Svensk dokumentation finns i [README.sv.md](README.sv.md).
 - **Keyboard shortcut overview** (F1).
 - **Terminal features**: UTF-8 and truecolor, bold and italic text, underline
   and strikethrough, alternate screen, scroll regions, bracketed paste, mouse
-  reporting (1000/1002/1003/1006), focus reporting (1004), DEC special graphics
-  (`ESC ( 0`), REP (`CSI b`), cursor style DECSCUSR (`CSI Ps SP q`), mode queries
-  DECRQM (`CSI ? Ps $ p`), color queries (OSC 10/11), window titles via OSC and
-  a font fallback for glyphs missing from the main font (for example emoji and
-  symbols from scalable fonts).
+  reporting (1000/1002/1003/1006), focus reporting (1004), synchronized output
+  (DEC 2026), DEC special graphics (`ESC ( 0`), REP (`CSI b`), cursor style
+  DECSCUSR (`CSI Ps SP q`), mode queries DECRQM (`CSI ? Ps $ p`), color queries
+  (OSC 10/11), window titles via OSC, the kitty keyboard protocol and xterm
+  `modifyOtherKeys` (with plain keys as fallback when a program does not ask
+  for them), a font fallback for glyphs missing from the main font, and
+  built-in color images for ten common emoji when no font has the glyph.
 - **English and Swedish UI**: English by default, Swedish when the locale starts
   with `sv` or `language=sv` is set in the settings.
 
@@ -75,8 +85,9 @@ FreeType and Xrender.
 ## Build and install
 
 ```sh
-make                  # builds build/lightterm
-make deb              # builds dist/lightterm_1.2.0-1_amd64.deb (your architecture)
+make                  # builds build/lightterm and build/lightterm-x11
+make wayland          # builds the Wayland backend build/lightterm-wayland
+make deb              # builds dist/lightterm_2.0.0-1_amd64.deb (your architecture)
 sudo make install     # installs to /usr/local
 sudo make install PREFIX=/usr   # or directly into /usr
 make uninstall        # removes what was installed
@@ -86,7 +97,9 @@ make run              # builds and starts
 
 `make install` installs:
 
-- `$(PREFIX)/bin/lightterm`
+- `$(PREFIX)/bin/lightterm` (launcher)
+- `$(PREFIX)/bin/lightterm-x11` (X11 backend)
+- `$(PREFIX)/bin/lightterm-wayland` (launcher alias for Wayland)
 - `$(PREFIX)/share/applications/se.lightterm.LightTerm.desktop`
 - `$(PREFIX)/share/icons/hicolor/scalable/apps/lightterm.svg`
 - `$(PREFIX)/share/man/man1/lightterm.1`
@@ -95,17 +108,18 @@ make run              # builds and starts
 For packaging you can set `DESTDIR`, for example
 `make install DESTDIR=debian/lightterm PREFIX=/usr`.
 
-`make install` installs the X11 version only and does not need the Wayland
-development packages. The Wayland version is installed separately with
-`make install-wayland` (see below).
+`make install` installs the launcher, the X11 backend and the
+`lightterm-wayland` alias, and does not need the Wayland development packages.
+The Wayland backend is installed separately with `make install-wayland` (see
+below).
 
 ## Wayland version
 
 ```sh
-make wayland               # builds build/lightterm-wayland
+make wayland               # builds the Wayland backend build/lightterm-wayland
 make wl-harness            # builds the test compositor build/wl_harness
-make smoke-wayland         # smoke tests for the Wayland binary
-sudo make install-wayland  # installs binary, desktop entry, icon and man page
+make smoke-wayland         # smoke tests for the Wayland backend
+sudo make install-wayland  # installs backend, alias, desktop entry, icon and man page
 ```
 
 Wayland build packages:
@@ -126,7 +140,15 @@ as the X11 version: tabs, split panes, search, themes, preferences dialog,
 session restore, shell integration, link hints and all keyboard shortcuts.
 Drawing uses Cairo and Pango on `wl_shm` software buffers. Keyboard input uses
 `wl_keyboard` with xkbcommon keymaps and key repeat from `wl_seat`; the pointer
-uses `wl_pointer`. `make install-wayland` installs
+uses `wl_pointer`. The Wayland build also supports input methods
+(`text-input-v3`), HiDPI and fractional scaling (`wp_viewporter` and
+`wp_fractional_scale_v1`), primary selection
+(`wp_primary_selection_unstable_v1`) and dropping files on the window
+(`text/uri-list`), just like the X11 build. A persistent back buffer and damage
+rectangles repaint only the changed area (for example the cursor cell on
+blink); scrolling, resizing, tab switches and theme changes repaint the whole
+window. `make install-wayland` installs the backend as
+`$(PREFIX)/bin/lightterm-backend-wayland`, the launcher alias
 `$(PREFIX)/bin/lightterm-wayland`,
 `$(PREFIX)/share/applications/se.lightterm.LightTerm.wayland.desktop`,
 the icon and `$(PREFIX)/share/man/man1/lightterm-wayland.1`.
@@ -136,10 +158,10 @@ Differences and limitations of the Wayland version:
 - `-t` / `--toggle` cannot hide or show a window, because Wayland has no
   portable protocol for that. The flag is accepted and otherwise ignored; a
   normal window opens in the running instance. The help text does not list it.
-- Only the regular clipboard (`CLIPBOARD` via `wl_data_device`) is implemented.
-  Primary selection is not; middle-click pastes the regular clipboard.
-- No input method (IME) support and no HiDPI or fractional scaling: buffers
-  are rendered at scale 1 and the compositor may stretch them.
+- Input methods, fractional scaling, primary selection and file drop depend on
+  the compositor advertising the matching protocol. Without `wp_viewporter`
+  the window is rendered at scale 1; without `text-input-v3` typing still works
+  through `wl_keyboard`.
 - Client-side decoration is requested with `xdg-decoration-unstable-v1` when
   the compositor advertises it; otherwise the compositor decides.
 - One instance runs per Wayland display, using the Unix socket
@@ -159,7 +181,7 @@ make fuzz             # fuzzes the escape-sequence parser with sanitizers
 make fuzz FUZZ_ITERS=20000
 make security         # adversarial security tests + fuzzing (several seeds)
 make security-wayland # Wayland security tests: OSC 52, links, session file
-make bench            # memory and timing measurements under Xvfb
+make bench            # memory, timing, idle CPU and key-to-paint (X11 + Wayland)
 ```
 
 `make security` runs adversarial tests with ASan, LSan and UBSan for OSC 8
@@ -175,7 +197,9 @@ you can point the scripts at another server with `LIGHTTERM_TEST_XVFB` and
 `LIGHTTERM_TEST_XVFB_OPTS`. `make smoke-wayland` needs no display: it starts a
 small built-in compositor (`tests/wl_harness.c`) and checks typing, splits,
 tabs, search, overlays, menus, clipboard in both directions, paste
-confirmation, resizing, selection copy, divider dragging and new windows.
+confirmation, resizing, selection copy, primary selection, divider dragging,
+tab dragging, new windows, input methods, fractional scaling, file drop,
+damage rectangles and the built-in emoji images.
 
 GitHub Actions runs the same steps on every push and pull request
 (`.github/workflows/ci.yml`).
@@ -183,15 +207,17 @@ GitHub Actions runs the same steps on every push and pull request
 ## Debian package and releases
 
 `make deb` builds a Debian package in `dist/`, for example
-`lightterm_1.2.0-1_amd64.deb`. The package contains both programs
-(`lightterm` and `lightterm-wayland`), their desktop files, the icon,
-compressed man pages, shell integration scripts and documentation. Install it
-with `sudo apt install ./dist/lightterm_1.2.0-1_amd64.deb`.
+`lightterm_2.0.0-1_amd64.deb`. The package contains the launcher, both
+backends (`lightterm-x11` and `lightterm-backend-wayland`), the
+`lightterm-wayland` alias, their desktop files, the icon, compressed man pages,
+shell integration scripts and documentation. Install it with
+`sudo apt install ./dist/lightterm_2.0.0-1_amd64.deb`.
 
 Prebuilt packages are published under
 [Releases](https://github.com/felixarvid2/Lite-terminal/releases). A release is
 created by `.github/workflows/release.yml` when a new or changed version file
-in `docs/releases/v*.md` lands on `main`.
+in `docs/releases/v*.md` lands on `main`. Planned releases up to 3.0.0 are
+described in [docs/roadmap.md](docs/roadmap.md).
 
 ## Command-line flags
 
@@ -202,12 +228,16 @@ lightterm [OPTION…] [COMMAND [ARG…]]
   -e, --execute             Run a command instead of the shell
   -t, --toggle              Show or hide the window in an already running LightTerm
       --no-restore          Do not restore the previous session
+      --migrate-config      Show how the configuration would be migrated (dry run)
+      --backend=x11|wayland Force a backend instead of choosing from WAYLAND_DISPLAY
   -h, --help                Show help and exit
   -V, --version             Show version and exit
 ```
 
 `lightterm-wayland` accepts the same options except `-t` / `--toggle`; run
-`lightterm-wayland --help` for its help text.
+`lightterm-wayland --help` for its help text. `--backend` is handled by the
+launcher; the backend accepts the same flags. Backend options are not
+available after `-e` or `--`.
 
 After `-e` or `--`, the rest of the command line is treated as a command.
 Examples:
@@ -281,8 +311,9 @@ letter to open the link. `Esc` cancels. Disable clickable links with
 Programs (for example tmux or a remote shell over SSH) can request a clipboard
 write with OSC 52. LightTerm ignores these requests by default. Enable them with
 `allow_osc52=true` in the settings or the `Allow OSC 52 (clipboard)` switch in
-the preferences dialog. Requests are limited to the OSC buffer size (about 6 kB
-of decoded text) and are applied to CLIPBOARD (`c`) or PRIMARY (`p`).
+the preferences dialog. Requests may stream in over several reads and may hold
+up to `osc52_max` bytes of decoded text (default 65536, range 1024–16777216).
+They are applied to CLIPBOARD (`c`) or PRIMARY (`p`).
 
 ## Session restore
 
@@ -333,9 +364,11 @@ The program writes the file when you save in the settings dialog and when a
 window closes.
 
 ```ini
+version=2
+
 [appearance]
 theme=dark
-font=DejaVu Sans Mono
+font_family=DejaVu Sans Mono
 font_size=11
 cursor_shape=block
 cursor_blink=true
@@ -351,11 +384,19 @@ scroll_on_keystroke=true
 shell=
 allow_osc52=false
 restore_session=true
+notifications=false
+visual_bell=false
 language=auto
 
 [window]
-width=980
-height=620
+window_width=980
+window_height=620
+
+[keys]
+# custom key bindings (reserved for 2.2)
+
+[themes]
+# custom themes (reserved for 2.2)
 ```
 
 - `theme`: `dark` (Catppuccin Mocha), `light` (Catppuccin Latte), `nord`,
@@ -363,7 +404,8 @@ height=620
   `tokyo-night`, `one-dark`, `rose-pine`, `kanagawa`, `monokai`,
   `everforest-dark`, `ayu-mirage`, `palenight`, `cobalt2`, `zenburn`,
   `nightfox` or `github-dark`.
-- `font` and `font_size`: font family and size.
+- `font_family` and `font_size`: font family and size. The old key `font`
+  still works but prints a deprecation warning.
 - `cursor_shape`: `block`, `ibeam` or `underline`. A program can override the
   shape with DECSCUSR.
 - `scrollback`: number of saved lines, 0–200000. Higher values use more memory.
@@ -372,15 +414,27 @@ height=620
 - `hyperlinks`: make links clickable with `Ctrl+click` and link hints.
 - `scroll_on_output` and `scroll_on_keystroke`: when the terminal scrolls.
 - `shell`: command that starts a new shell. Empty uses `$SHELL`.
+- `editor`: command for file links with line numbers, used when `$VISUAL` and
+  `$EDITOR` are unset (default: empty).
 - `allow_osc52`: allow programs to write the clipboard with OSC 52 (default:
   off).
+- `osc52_max`: largest OSC 52 clipboard write in bytes of decoded text
+  (default: 65536, range 1024–16777216).
 - `restore_session`: restore tabs, panes and directories at start (default: on).
+- `notifications`: send OSC 9 and OSC 777 notifications to the desktop when
+  the window is not focused (default: off). Uses `notify-send` or `gdbus`.
+- `visual_bell`: flash the header on BEL instead of an audible bell (default:
+  off).
 - `language`: `auto`, `en` or `sv`. `auto` chooses Swedish when `LC_ALL`,
   `LC_MESSAGES` or `LANG` starts with `sv`, otherwise English.
-- `width` and `height`: default size for new windows.
+- `window_width` and `window_height`: default size for new windows. The old
+  keys `width` and `height` still work but print a deprecation warning.
 
-Invalid values are corrected automatically to the nearest valid value. You can
-edit the file by hand.
+Invalid values are clamped or replaced with the default. In a version 2 file
+the program prints a warning with the line number. Old version 1 files are
+migrated at startup: the original is saved as `lightterm.ini.v1.bak`, and
+`lightterm --migrate-config` shows the migration report without changing any
+file. You can edit the file by hand.
 
 ## Low memory use
 
@@ -421,22 +475,54 @@ Each extra tab costs roughly 100 kB RSS. Memory depends on the distribution,
 fonts and how much scrollback is used. Each shell (for example bash) is a
 separate process and is not counted separately.
 
+On 2026-12-29 the extended script also measured the Wayland build with the fake
+compositor (900×600 window): 1.6 MB peak RSS for a start with 1000 colored lines,
+and 0% idle CPU over a 2 s window (only the blinking cursor repaints). The
+key-to-paint measurement needs `xdotool` and `xwd`; they were not installed in
+the test environment, so that figure is still open.
+
 ## Known limitations
 
-- Text is not reflowed when the window is resized or zoomed. Lines keep their
-  columns, so content can be clipped at the right edge until you resize again.
 - Fallback fonts cover scalable fonts with missing glyphs (monochrome Noto
   Emoji, Symbola, DejaVu Sans and similar). Color bitmap emoji fonts are not
-  used by Xft. Emoji with VS16 selectors are rendered using the base character.
+  used by Xft. When neither the main font nor a fallback has a glyph, ten
+  common emoji are drawn from a small built-in 16×16 image set (`src/emoji.c`);
+  other color emoji show a missing glyph. VS16 selectors are ignored, so the
+  base character is used.
 - The X11 program is developed and tested under Xvfb (X11 without a window
   manager), not on a real X11 desktop with a window manager. The Wayland
   version is tested with a fake compositor and headless Weston. Input methods
   (IME) and clipboard exchange with other programs are therefore only partly
   verified in both versions.
 - Session restore rebuilds tabs, panes and directories, not running programs.
-- Tabs cannot be reordered by dragging.
-- OSC 52 clipboard writes are limited to about 6 kB per request.
+- OSC 52 clipboard writes are capped by `osc52_max` (64 kB of decoded text by
+  default).
 
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Tabs and panes (1.7.0)
+
+- Scrollable tab bar with wheel over the header; active tab stays visible.
+- Rename a tab: double-click, menu, or Alt+Shift+N; saved in the session.
+- Close confirmation while a child process runs (Enter closes, Esc cancels).
+- Pane control: Alt+Shift+arrows resize, Alt+Shift+Z maximize/restore, Alt+Shift+E equal panes.
+
+## One entry point and config v2 (2.0.0)
+
+`lightterm` starts the Wayland backend when `WAYLAND_DISPLAY` is set and
+X11 otherwise. `--backend=x11` or `--backend=wayland` forces a backend, and
+`lightterm-wayland` is an alias that always selects Wayland. Installed
+backend binaries are `lightterm-x11` and `lightterm-backend-wayland`.
+
+`lightterm.ini` now starts with `version=2` and uses `font_family`,
+`window_width` and `window_height`; old `font`, `width` and `height` keys
+still work but print a deprecation warning. Old v1 files are migrated
+automatically at startup: the original is saved as
+`lightterm.ini.v1.bak`, invalid values are clamped or replaced with the
+default and reported with their line number, and unknown keys are skipped.
+Run `lightterm --migrate-config` to do a dry run: it prints the report and
+does not change the file or create a backup. Saved files include empty
+`[keys]` and `[themes]` sections for future
+custom bindings and themes.

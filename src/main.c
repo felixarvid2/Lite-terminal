@@ -33,6 +33,7 @@ print_help(void)
                "  -e, --execute               Kör ett kommando i stället för skalet; resten av argumenten blir kommandot\n"
                "  -t, --toggle                Visa eller dölj fönstret i en redan startad LightTerm\n"
                "      --no-restore            Återställ inte föregående session\n"
+               "      --migrate-config        Visa hur konfigurationen skulle migreras (torrkörning)\n"
                "  -h, --help                  Visa den här hjälpen\n"
                "  -V, --version               Visa version och avsluta\n"
                "\n"
@@ -55,6 +56,7 @@ print_help(void)
                "  -e, --execute               Run a command instead of the shell; the rest of the arguments become the command\n"
                "  -t, --toggle                Show or hide the window in an already running LightTerm\n"
                "      --no-restore            Do not restore the previous session\n"
+               "      --migrate-config        Show how the configuration would be migrated (dry run)\n"
                "  -h, --help                  Show this help\n"
                "  -V, --version               Show version and exit\n"
                "\n"
@@ -202,6 +204,19 @@ main(int argc, char **argv)
     if (slash != NULL && slash[1] != '\0')
         g_prog = slash + 1;
 
+    for (int i = 1; i < argc; i++) {
+        char *a = argv[i];
+        if (strcmp(a, "--migrate-config") == 0) {
+            char out[8192];
+            int r = config_migrate_dry_run(out, sizeof(out));
+            fputs(out, stdout);
+            return r < 0 ? 1 : 0;
+        }
+        if (strcmp(a, "--") == 0 || strcmp(a, "-e") == 0 || strcmp(a, "--execute") == 0)
+            break;
+        if ((strcmp(a, "-d") == 0 || strcmp(a, "--directory") == 0) && i + 1 < argc)
+            i++;
+    }
     Config bootcfg;
     config_load(&bootcfg);
     i18n_init(bootcfg.language);

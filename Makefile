@@ -5,7 +5,7 @@ CC ?= cc
 PKG_CONFIG ?= pkg-config
 PREFIX ?= /usr/local
 DESTDIR ?=
-VERSION := 1.2.0
+VERSION := 2.0.0
 ARCH := $(shell dpkg --print-architecture 2>/dev/null || echo amd64)
 DEB_VERSION := $(VERSION)-1
 DEB_DIR := build/deb/lightterm_$(DEB_VERSION)_$(ARCH)
@@ -18,21 +18,28 @@ LDFLAGS += -Wl,--gc-sections -Wl,--as-needed -s
 CPPFLAGS += $(shell $(PKG_CONFIG) --cflags x11 xft)
 LDLIBS += $(shell $(PKG_CONFIG) --libs x11 xft) -lfontconfig -lz
 
-SRC := src/main.c src/config.c src/i18n.c src/term.c src/ui.c src/input.c
+SRC := src/main.c src/config.c src/i18n.c src/term.c src/emoji.c src/ui.c src/input.c
 OBJ := $(SRC:src/%.c=build/%.o)
-BIN := build/lightterm
+BIN := build/lightterm-x11
+LAUNCHER := build/lightterm
 
 # Wayland-versionen (separat binär så att X11-bygget inte får Wayland-beroenden)
 WL_PKGS := wayland-client xkbcommon cairo pangocairo fontconfig
 WAYLAND_SCANNER ?= wayland-scanner
 WAYLAND_PROTOCOLS_DIR ?= $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)
-WL_PROTO_SRC := build/xdg-shell-protocol.c build/xdg-decoration-protocol.c
-WL_PROTO_HDR := build/xdg-shell-client-protocol.h build/xdg-decoration-client-protocol.h
+WL_PROTO_SRC := build/xdg-shell-protocol.c build/xdg-decoration-protocol.c \
+                build/text-input-protocol.c build/primary-selection-protocol.c \
+                build/viewporter-protocol.c build/fractional-scale-protocol.c
+WL_PROTO_HDR := build/xdg-shell-client-protocol.h build/xdg-decoration-client-protocol.h \
+                build/text-input-client-protocol.h build/primary-selection-client-protocol.h \
+                build/viewporter-client-protocol.h build/fractional-scale-client-protocol.h
 WL_SRC := src/wayland/wl_gfx.c src/wayland/wl_ui.c src/wayland/wl_main.c
 WL_OBJ := build/wayland/wl_gfx.o build/wayland/wl_ui.o build/wayland/wl_input.o \
           build/wayland/wl_main.o build/wayland/xdg-shell-protocol.o \
           build/wayland/xdg-decoration-protocol.o \
-          build/wayland/term.o build/wayland/config.o build/wayland/i18n.o
+          build/wayland/text-input-protocol.o build/wayland/primary-selection-protocol.o \
+          build/wayland/viewporter-protocol.o build/wayland/fractional-scale-protocol.o \
+          build/wayland/term.o build/wayland/config.o build/wayland/i18n.o build/wayland/emoji.o
 WL_BIN := build/lightterm-wayland
 WL_CPPFLAGS := $(shell $(PKG_CONFIG) --cflags x11 $(WL_PKGS)) -Isrc -Isrc/wayland -Ibuild
 WL_LDLIBS := $(shell $(PKG_CONFIG) --libs $(WL_PKGS)) -lz -lm
@@ -43,7 +50,10 @@ FUZZ_ITERS ?= 3000
 
 .PHONY: all install uninstall clean run deb test asan fuzz security smoke bench wayland install-wayland wl-harness smoke-wayland security-wayland
 
-all: $(BIN)
+all: $(LAUNCHER) $(BIN)
+
+run: all
+	./$(LAUNCHER)
 
 build:
 	mkdir -p build
@@ -53,6 +63,9 @@ build/%.o: src/%.c src/lightterm.h src/ui.h | build
 
 $(BIN): $(OBJ) | build
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
+
+$(LAUNCHER): src/launcher.c src/lightterm.h | build
+	$(CC) $(CFLAGS) -o $@ src/launcher.c
 
 # Wayland-versionen
 wayland: $(WL_BIN)
@@ -78,6 +91,33 @@ build/wayland/xdg-shell-protocol.o: build/xdg-shell-protocol.c build/xdg-shell-c
 build/wayland/xdg-decoration-protocol.o: build/xdg-decoration-protocol.c build/xdg-decoration-client-protocol.h | build/wayland
 	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
+# Fler protokoll: inmatningsmetod, primärval, viewporter och bråkdels-skalning
+build/text-input-client-protocol.h: $(WAYLAND_PROTOCOLS_DIR)/unstable/text-input/text-input-unstable-v3.xml | build
+	$(WAYLAND_SCANNER) client-header $< $@
+build/text-input-protocol.c: $(WAYLAND_PROTOCOLS_DIR)/unstable/text-input/text-input-unstable-v3.xml | build
+	$(WAYLAND_SCANNER) private-code $< $@
+build/primary-selection-client-protocol.h: $(WAYLAND_PROTOCOLS_DIR)/unstable/primary-selection/primary-selection-unstable-v1.xml | build
+	$(WAYLAND_SCANNER) client-header $< $@
+build/primary-selection-protocol.c: $(WAYLAND_PROTOCOLS_DIR)/unstable/primary-selection/primary-selection-unstable-v1.xml | build
+	$(WAYLAND_SCANNER) private-code $< $@
+build/viewporter-client-protocol.h: $(WAYLAND_PROTOCOLS_DIR)/stable/viewporter/viewporter.xml | build
+	$(WAYLAND_SCANNER) client-header $< $@
+build/viewporter-protocol.c: $(WAYLAND_PROTOCOLS_DIR)/stable/viewporter/viewporter.xml | build
+	$(WAYLAND_SCANNER) private-code $< $@
+build/fractional-scale-client-protocol.h: $(WAYLAND_PROTOCOLS_DIR)/staging/fractional-scale/fractional-scale-v1.xml | build
+	$(WAYLAND_SCANNER) client-header $< $@
+build/fractional-scale-protocol.c: $(WAYLAND_PROTOCOLS_DIR)/staging/fractional-scale/fractional-scale-v1.xml | build
+	$(WAYLAND_SCANNER) private-code $< $@
+
+build/wayland/text-input-protocol.o: build/text-input-protocol.c build/text-input-client-protocol.h | build/wayland
+	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
+build/wayland/primary-selection-protocol.o: build/primary-selection-protocol.c build/primary-selection-client-protocol.h | build/wayland
+	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
+build/wayland/viewporter-protocol.o: build/viewporter-protocol.c build/viewporter-client-protocol.h | build/wayland
+	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
+build/wayland/fractional-scale-protocol.o: build/fractional-scale-protocol.c build/fractional-scale-client-protocol.h | build/wayland
+	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
+
 build/wayland/wl_%.o: src/wayland/wl_%.c src/lightterm.h src/wayland/wl.h $(WL_PROTO_HDR) | build/wayland
 	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
@@ -90,11 +130,15 @@ build/wayland/config.o: src/config.c src/lightterm.h | build/wayland
 build/wayland/i18n.o: src/i18n.c src/lightterm.h | build/wayland
 	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
+build/wayland/emoji.o: src/emoji.c src/lightterm.h | build/wayland
+	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
+
 $(WL_BIN): $(WL_OBJ) | build
 	$(CC) $(CFLAGS) -Wl,--gc-sections -Wl,--as-needed -s -o $@ $(WL_OBJ) $(WL_LDLIBS)
 
-install-wayland: $(WL_BIN)
-	install -Dm755 $(WL_BIN) $(DESTDIR)$(PREFIX)/bin/lightterm-wayland
+install-wayland: $(WL_BIN) $(LAUNCHER)
+	install -Dm755 $(WL_BIN) $(DESTDIR)$(PREFIX)/bin/lightterm-backend-wayland
+	install -Dm755 $(LAUNCHER) $(DESTDIR)$(PREFIX)/bin/lightterm-wayland
 	install -Dm644 data/se.lightterm.LightTerm.wayland.desktop \
 		$(DESTDIR)$(PREFIX)/share/applications/se.lightterm.LightTerm.wayland.desktop
 	install -Dm644 data/lightterm.svg \
@@ -115,8 +159,26 @@ build/xdg-shell-server-protocol.h: $(WAYLAND_PROTOCOLS_DIR)/stable/xdg-shell/xdg
 build/wayland/xdg-shell-server-protocol.o: build/xdg-shell-protocol.c build/xdg-shell-server-protocol.h | build/wayland
 	$(CC) $(shell $(PKG_CONFIG) --cflags wayland-server) -Ibuild $(CFLAGS) -c $< -o $@
 
-build/wl_harness: tests/wl_harness.c build/xdg-shell-server-protocol.h build/wayland/xdg-shell-server-protocol.o src/lightterm.h | build
-	$(CC) $(shell $(PKG_CONFIG) --cflags wayland-server) -Ibuild -Itests $(WARNINGS) -std=c11 -D_GNU_SOURCE -g -O1 -o $@ tests/wl_harness.c build/wayland/xdg-shell-server-protocol.o $(shell $(PKG_CONFIG) --libs wayland-server) -lrt
+# Serverhuvuden för den falska kompositorn
+build/text-input-server-protocol.h: $(WAYLAND_PROTOCOLS_DIR)/unstable/text-input/text-input-unstable-v3.xml | build
+	$(WAYLAND_SCANNER) server-header $< $@
+build/primary-selection-server-protocol.h: $(WAYLAND_PROTOCOLS_DIR)/unstable/primary-selection/primary-selection-unstable-v1.xml | build
+	$(WAYLAND_SCANNER) server-header $< $@
+build/viewporter-server-protocol.h: $(WAYLAND_PROTOCOLS_DIR)/stable/viewporter/viewporter.xml | build
+	$(WAYLAND_SCANNER) server-header $< $@
+build/fractional-scale-server-protocol.h: $(WAYLAND_PROTOCOLS_DIR)/staging/fractional-scale/fractional-scale-v1.xml | build
+	$(WAYLAND_SCANNER) server-header $< $@
+
+build/wl_harness: tests/wl_harness.c build/xdg-shell-server-protocol.h build/wayland/xdg-shell-server-protocol.o \
+                  build/text-input-server-protocol.h build/primary-selection-server-protocol.h \
+                  build/viewporter-server-protocol.h build/fractional-scale-server-protocol.h \
+                  build/wayland/text-input-protocol.o build/wayland/primary-selection-protocol.o \
+                  build/wayland/viewporter-protocol.o build/wayland/fractional-scale-protocol.o \
+                  src/lightterm.h | build
+	$(CC) $(shell $(PKG_CONFIG) --cflags wayland-server) -Ibuild -Itests $(WARNINGS) -std=c11 -D_GNU_SOURCE -g -O1 -o $@ tests/wl_harness.c \
+		build/wayland/xdg-shell-server-protocol.o build/wayland/text-input-protocol.o \
+		build/wayland/primary-selection-protocol.o build/wayland/viewporter-protocol.o \
+		build/wayland/fractional-scale-protocol.o $(shell $(PKG_CONFIG) --libs wayland-server) -lrt
 
 wl-harness: build/wl_harness
 
@@ -128,8 +190,10 @@ smoke-wayland: $(WL_BIN) build/wl_harness
 security-wayland: $(WL_BIN) build/wl_harness
 	BIN=$(abspath $(WL_BIN)) HARNESS=$(abspath build/wl_harness) bash tests/security-wayland.sh
 
-install: $(BIN)
-	install -Dm755 $(BIN) $(DESTDIR)$(PREFIX)/bin/lightterm
+install: $(LAUNCHER) $(BIN)
+	install -Dm755 $(LAUNCHER) $(DESTDIR)$(PREFIX)/bin/lightterm
+	install -Dm755 $(BIN) $(DESTDIR)$(PREFIX)/bin/lightterm-x11
+	install -Dm755 $(LAUNCHER) $(DESTDIR)$(PREFIX)/bin/lightterm-wayland
 	install -Dm644 data/se.lightterm.LightTerm.desktop \
 		$(DESTDIR)$(PREFIX)/share/applications/se.lightterm.LightTerm.desktop
 	install -Dm644 data/lightterm.svg \
@@ -145,6 +209,8 @@ install: $(BIN)
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/lightterm
+	rm -f $(DESTDIR)$(PREFIX)/bin/lightterm-x11
+	rm -f $(DESTDIR)$(PREFIX)/bin/lightterm-backend-wayland
 	rm -f $(DESTDIR)$(PREFIX)/bin/lightterm-wayland
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/se.lightterm.LightTerm.desktop
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/se.lightterm.LightTerm.wayland.desktop
@@ -179,8 +245,8 @@ test: build/test_term build/test_config
 	./build/test_term
 	./build/test_config
 
-build/test_term: tests/test_term.c src/term.c src/config.c src/i18n.c src/lightterm.h | build
-	$(CC) $(CPPFLAGS) -Isrc $(TEST_CFLAGS) -o $@ tests/test_term.c src/term.c src/config.c src/i18n.c $(LDLIBS)
+build/test_term: tests/test_term.c src/term.c src/emoji.c src/config.c src/i18n.c src/lightterm.h | build
+	$(CC) $(CPPFLAGS) -Isrc $(TEST_CFLAGS) -o $@ tests/test_term.c src/term.c src/emoji.c src/config.c src/i18n.c $(LDLIBS)
 
 build/test_config: tests/test_config.c src/config.c src/i18n.c src/lightterm.h | build
 	$(CC) $(CPPFLAGS) -Isrc $(TEST_CFLAGS) -o $@ tests/test_config.c src/config.c src/i18n.c $(LDLIBS)

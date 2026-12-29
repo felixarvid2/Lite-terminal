@@ -10,6 +10,6 @@ Homepage: https://github.com/felixarvid2/Lite-terminal
 Description: lightweight terminal with tabs and panes for X11 and Wayland
  LightTerm is a small, memory-efficient terminal for Linux with tabs, split
  panes, regex search, themes, shell integration, link hints and a GNOME-like
- header bar. It runs as a single process. The package contains lightterm for
- X11 (Xlib and Xft) and lightterm-wayland for Wayland (wl_shm with Cairo and
- Pango).
+ header bar. It runs as a single process. The package contains the lightterm
+ launcher, lightterm-x11 for X11 (Xlib and Xft), lightterm-backend-wayland for
+ Wayland (wl_shm with Cairo and Pango) and the lightterm-wayland alias.

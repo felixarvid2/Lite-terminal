@@ -648,8 +648,32 @@ win_layout(Win *w)
     int h = w->height - top;
     if (h < 1)
         h = 1;
-    for (Tab *tb = w->tabs; tb != NULL; tb = tb->next)
+    for (Tab *tb = w->tabs; tb != NULL; tb = tb->next) {
         layout_pane(w, tb->root, 0, top, w->width, h);
+        if (tb == w->active_tab && tb->max_pane != NULL) {
+            Pane *ps[64];
+            int pn = 0;
+            collect_panes(tb->root, ps, &pn, 64);
+            layout_pane(w, tb->max_pane, 0, top, w->width, h);
+            for (int i = 0; i < pn; i++) {
+                if (ps[i] == tb->max_pane)
+                    continue;
+                ps[i]->x = ps[i]->y = -20000;
+                ps[i]->w = ps[i]->h = 0;
+            }
+        }
+    }
+    /* Reflow kan ha flyttat sökträffen; behåll markeringen på rätt rad. */
+    if (w->search_visible && w->search_len > 0 && w->match_valid && w->active != NULL) {
+        Term *T = &w->active->term;
+        if (T->hl_line >= 0) {
+            w->match_line = T->hl_line;
+            w->match_col = T->hl_col0;
+            w->match_len = T->hl_col1 - T->hl_col0;
+        } else {
+            w->match_valid = 0;
+        }
+    }
     if (w->app != NULL && !w->app->session_loading)
         w->app->session_dirty = 1;
 }
@@ -819,6 +843,7 @@ term_ui_new(Win *w, Tab *tab, Pane *pane, const char *cwd, char **cmd)
     t->pane = pane;
     snprintf(t->cwd, sizeof(t->cwd), "%s", cwd);
     term_init(&t->term, 80, 24, app->config.scrollback);
+    term_set_osc52_max(&t->term, (size_t)app->config.osc52_max);
     term_set_theme(&t->term, app->theme);
     title_for_dir(cwd, t->term.title, sizeof(t->term.title));
     int argc = 0;
@@ -853,7 +878,9 @@ tab_title_of(Tab *tab, char *out, size_t outsz)
     if (outsz == 0)
         return;
     const char *src = "Terminal";
-    if (tab != NULL && tab->active != NULL && tab->active->term.title[0] != '\0')
+    if (tab != NULL && tab->custom[0] != '\0')
+        src = tab->custom;
+    else if (tab != NULL && tab->active != NULL && tab->active->term.title[0] != '\0')
         src = tab->active->term.title;
     Term *tm = (tab != NULL && tab->active != NULL) ? &tab->active->term : NULL;
     char extra[24];
@@ -912,6 +939,7 @@ win_make_active(Win *w, Terminal *t)
 {
     if (w == NULL || t == NULL || t->term.closing)
         return;
+    w->tab_scroll_manual = 0;
     if (t->tab != NULL)
         t->tab->activity = 0;
     if (w->active != t) {
@@ -1215,7 +1243,7 @@ void
 win_focus_dir(Win *w, int dir)
 {
     Tab *tab = w->active_tab;
-    if (tab == NULL || w->active == NULL)
+    if (tab == NULL || w->active == NULL || tab->max_pane != NULL)
         return;
     Pane *from = w->active->pane;
     Pane *arr[64];
@@ -1256,6 +1284,7 @@ apply_settings_panes(Terminal *t, App *app)
 {
     term_set_theme(&t->term, app->theme);
     term_set_scrollback(&t->term, app->config.scrollback);
+    term_set_osc52_max(&t->term, (size_t)app->config.osc52_max);
 }
 
 static void
@@ -1280,6 +1309,10 @@ win_apply_settings(App *app)
         win_load_fonts(w, 0);
         for (Tab *tb = w->tabs; tb != NULL; tb = tb->next)
             apply_settings_tree(tb->root, app);
+        if (!w->fullscreen && !w->maxed)
+            XMoveResizeWindow(app->dpy, w->xwin, w->x, w->y,
+                              (unsigned)app->config.window_width,
+                              (unsigned)app->config.window_height);
         win_layout(w);
         if (w->search_visible)
             win_search_changed(w);
@@ -1427,6 +1460,12 @@ window_new_internal(App *app, const char *cwd, char **cmd, int skip_tab, int ww,
                             CWBackPixel | CWEventMask, &attrs);
 
     XSetWMProtocols(app->dpy, w->xwin, &app->wm_delete, 1);
+    /* Xdnd: ta emot släppta filer (version 5). */
+    {
+        long xver = 5;
+        XChangeProperty(app->dpy, w->xwin, app->xdnd_aware, XA_ATOM, 32, PropModeReplace,
+                        (unsigned char *)&xver, 1);
+    }
     XClassHint ch;
     ch.res_name = (char *)"lightterm";
     ch.res_class = (char *)"LightTerm";
@@ -1565,7 +1604,13 @@ session_save(App *app)
                 if (ps[i]->term == t->active)
                     aleaf = i;
             }
-            fprintf(fp, "T %d\n", aleaf);
+            if (t->custom[0] != '\0') {
+                char enc[300];
+                lt_pct_encode(t->custom, enc, sizeof(enc));
+                fprintf(fp, "T %d %s\n", aleaf, enc);
+            } else {
+                fprintf(fp, "T %d\n", aleaf);
+            }
             session_write_pane(fp, t->root);
         }
         fprintf(fp, "E\n");
@@ -1672,11 +1717,15 @@ session_restore(App *app)
             if (line[0] != 'T' || line[1] != ' ')
                 continue;
             int aleaf = 0;
-            sscanf(line + 2, "%d", &aleaf);
+            char ename[256];
+            ename[0] = '\0';
+            sscanf(line + 2, "%d %255s", &aleaf, ename);
             Tab *tab = calloc(1, sizeof(*tab));
             if (tab == NULL)
                 abort();
             tab->win = w;
+            if (ename[0] != '\0')
+                lt_pct_decode(ename, tab->custom, sizeof(tab->custom));
             Terminal *leaves[64];
             int nleaves = 0;
             Pane *root = session_read_pane(fp, w, tab, leaves, &nleaves, 0);
@@ -1762,54 +1811,52 @@ header_tabs_layout(Win *w, Tab **tabs, int *xs, int *ws, int *cxs, int *plus_x)
     int avail = fx - 8 - x0;
     if (avail < 60)
         avail = 60;
+    Tab *all[32];
     int n = 0;
-    for (Tab *t = w->tabs; t != NULL && n < 32; t = t->next) {
-        tabs[n] = t;
-        n++;
-    }
+    for (Tab *t = w->tabs; t != NULL && n < 32; t = t->next)
+        all[n++] = t;
     *plus_x = 10;
     if (n <= 1) {
-        /* En flik: titeln ritas centrerad i sidhuvudet, utan flikruta. */
         for (int i = 0; i < n; i++) {
+            tabs[i] = all[i];
             xs[i] = 0;
             ws[i] = 0;
             cxs[i] = 0;
         }
+        w->tab_scroll = 0;
+        w->tab_scroll_manual = 0;
         return n;
     }
-    int total = 0;
+    int want[32], widths[32];
+    int active = 0;
     for (int i = 0; i < n; i++) {
         char title[160];
-        tab_title_of(tabs[i], title, sizeof(title));
+        tab_title_of(all[i], title, sizeof(title));
         int tw = text_w(w, &w->uifont, 0, title, -1);
         int wi = tw + 36;
         if (wi < 76)
             wi = 76;
         if (wi > 180)
             wi = 180;
-        ws[i] = wi;
-        total += wi + 2;
+        want[i] = wi;
+        if (all[i] == w->active_tab)
+            active = i;
     }
-    while (total > avail) {
-        int widest = 0, idx = -1;
-        for (int i = 0; i < n; i++) {
-            if (ws[i] > widest) {
-                widest = ws[i];
-                idx = i;
-            }
-        }
-        if (idx < 0 || widest <= 46)
-            break;
-        ws[idx] -= 4;
-        total -= 4;
-    }
+    int first = w->tab_scroll;
+    int vis = lt_tab_layout(want, n, avail, w->tab_scroll_manual ? -1 : active, &first, widths);
+    w->tab_scroll = first;
     int x = x0;
-    for (int i = 0; i < n; i++) {
-        xs[i] = x;
-        cxs[i] = x + ws[i] - 20;
-        x += ws[i] + 2;
+    int cnt = 0;
+    for (int i = 0; i < vis; i++) {
+        int idx = first + i;
+        tabs[cnt] = all[idx];
+        xs[cnt] = x;
+        ws[cnt] = widths[idx];
+        cxs[cnt] = x + widths[idx] - 20;
+        x += widths[idx] + 2;
+        cnt++;
     }
-    return n;
+    return cnt;
 }
 
 void
@@ -1850,7 +1897,7 @@ search_layout(Win *w, SearchLayout *r)
 void
 prefs_layout(Win *w, PrefsLayout *L)
 {
-    int pw = 600, ph = 500;
+    int pw = 600, ph = 700;
     int px = (w->width - pw) / 2;
     if (px < 0)
         px = 0;
@@ -1879,13 +1926,21 @@ prefs_layout(Win *w, PrefsLayout *L)
         L->sw_y[i] = py + 184 + i * 21;
     for (int i = 2; i < 8; i++)
         L->sw_y[i] = py + 277 + (i - 2) * 21;
+    for (int i = 8; i < 11; i++)
+        L->sw_y[i] = py + 405 + (i - 8) * 21;
     L->sb_btn = 24;
     L->sb_y = py + 247;
     L->sb_minus_x = cx;
     L->sb_val_x = cx + 28;
     L->sb_val_w = 56;
     L->sb_plus_x = cx + 88;
-    L->shell_x = cx; L->shell_y = py + 422; L->shell_w = 310; L->shell_h = 24;
+    L->shell_x = cx; L->shell_y = py + 476; L->shell_w = 310; L->shell_h = 24;
+    L->ed_x = cx; L->ed_y = py + 506; L->ed_w = 310; L->ed_h = 24;
+    L->osc_minus_x = cx; L->osc_val_x = cx + 28; L->osc_val_w = 80;
+    L->osc_plus_x = cx + 112; L->osc_y = py + 536;
+    L->win_minus_x = cx; L->win_val_x = cx + 28; L->win_val_w = 60;
+    L->win_plus_x = cx + 92; L->win_w_y = py + 566; L->win_h_y = py + 596;
+    L->reset_x = px + 20; L->reset_y = py + ph - 42; L->reset_w = 150; L->reset_h = 26;
     L->ok_w = 80; L->ok_h = 26;
     L->ok_x = px + pw - 20 - 80;
     L->ok_y = py + ph - 42;
@@ -2090,6 +2145,9 @@ cell_selected(const Term *T, long lineno, int x)
 {
     if (!T->sel_active)
         return 0;
+    if (T->sel_block)
+        return lineno >= T->sel_line0 && lineno < T->sel_line1 && x >= T->sel_col0 &&
+               x < T->sel_col1;
     if (lineno < T->sel_line0)
         return 0;
     if (lineno == T->sel_line0 && x < T->sel_col0)
@@ -2108,6 +2166,34 @@ cell_highlighted(const Term *T, long lineno, int x)
 }
 
 #define STYLE_FLAGS (F_BOLD | F_DIM | F_ITALIC | F_UNDER | F_STRIKE | F_REVERSE)
+
+/* Bildbaserad emoji-reserv: ritar en inbyggd 16x16-bild i cellen. */
+static int
+draw_emoji_sprite(Win *w, uint32_t cp, int x, int y, int ww, int hh)
+{
+    const char *const *rows = NULL;
+    if (ww <= 0 || hh <= 0 || !lt_emoji_art(cp, &rows))
+        return 0;
+    for (int ry = 0; ry < 16; ry++) {
+        int y0 = y + ry * hh / 16;
+        int y1 = y + (ry + 1) * hh / 16;
+        const char *r = rows[ry];
+        int rx = 0;
+        while (rx < 16) {
+            uint32_t col = lt_emoji_pixel(r[rx]);
+            int rx1 = rx + 1;
+            while (rx1 < 16 && lt_emoji_pixel(r[rx1]) == col)
+                rx1++;
+            if (col != 0) {
+                int x0 = x + rx * ww / 16;
+                int x1 = x + rx1 * ww / 16;
+                fill_rect(w, x0, y0, x1 - x0, y1 - y0, col);
+            }
+            rx = rx1;
+        }
+    }
+    return 1;
+}
 
 static void
 render_term(Win *w, Terminal *t, const Pal *P)
@@ -2191,7 +2277,7 @@ render_term(Win *w, Terminal *t, const Pal *P)
                                 fx = rx;
                             XftDrawStringUtf8(w->draw, xcolor(w->app, s.fg), fb, fx, base,
                                               (const FcChar8 *)tmp, n);
-                        } else {
+                        } else if (!draw_emoji_sprite(w, c->ch, rx, py, rw, ch)) {
                             draw_text(w, &w->font, s.bold, s.italic, s.fg, rx, base, tmp, n);
                         }
                     }
@@ -2228,7 +2314,7 @@ render_term(Win *w, Terminal *t, const Pal *P)
                                 fx = cellx;
                             XftDrawStringUtf8(w->draw, xcolor(w->app, s.fg), fb, fx, base,
                                               (const FcChar8 *)tmp, n);
-                        } else {
+                        } else if (!draw_emoji_sprite(w, cp, p->gx + k * cw, py, cw, ch)) {
                             XftDrawStringUtf8(w->draw, xcolor(w->app, s.fg), basef,
                                               p->gx + k * cw, base, (const FcChar8 *)tmp, n);
                         }
@@ -2457,7 +2543,7 @@ win_render_prefs(Win *w, const Pal *P)
     draw_text(w, &w->uifont, 1, 0, P->fg, lx, L.py + 30, TR("Inställningar"), -1);
     draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 52, TR("Utseende"), -1);
     draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 237, TR("Beteende"), -1);
-    draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 412, TR("Start"), -1);
+    draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 462, TR("Start"), -1);
 
     /* Tema */
     draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.theme_y + mid, TR("Tema"), -1);
@@ -2480,17 +2566,18 @@ win_render_prefs(Win *w, const Pal *P)
     draw_combo(w, P, L.lang_x, L.lang_y, L.lang_w, L.lang_h,
                language_label(language_index(w->draft.language)));
 
-    static const char *const sw_labels[8] = {
+    static const char *const sw_labels[11] = {
         "Markören blinkar", "Fet text ger ljusare färg", "Kopiera vid markering",
         "Hörbar klocka", "Klickbara länkar", "Rulla vid ny utdata", "Rulla vid tangenttryck",
-        "Tillåt OSC 52 (urklipp)",
+        "Tillåt OSC 52 (urklipp)", "Skrivbordsaviseringar", "Visuell klocka", "Återställ session",
     };
-    int on[8] = {
+    int on[11] = {
         w->draft.cursor_blink, w->draft.bold_is_bright, w->draft.copy_on_select,
         w->draft.audible_bell, w->draft.hyperlinks, w->draft.scroll_on_output,
-        w->draft.scroll_on_keystroke, w->draft.allow_osc52,
+        w->draft.scroll_on_keystroke, w->draft.allow_osc52, w->draft.notifications,
+        w->draft.visual_bell, w->draft.restore_session,
     };
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 11; i++) {
         int sby = L.sw_y[i] + (18 - uh) / 2 + ua;
         draw_text(w, &w->uifont, 0, 0, P->fg, lx, sby, TR(sw_labels[i]), -1);
         draw_switch(w, P, L.sw_x, L.sw_y[i], on[i]);
@@ -2527,6 +2614,50 @@ win_render_prefs(Win *w, const Pal *P)
         }
         XftDrawSetClip(w->draw, None);
     }
+
+
+    /* Redigerare */
+    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.ed_y + mid, TR("Redigerare"), -1);
+    fill_rect(w, L.ed_x, L.ed_y, L.ed_w, L.ed_h, P->entry);
+    fill_rect(w, L.ed_x, L.ed_y + L.ed_h - 1, L.ed_w, 1,
+              w->prefs_focus == 2 ? P->accent : P->border);
+    if (w->editor_len == 0 && w->prefs_focus != 2) {
+        draw_text(w, &w->uifont, 0, 0, P->dim, L.ed_x + 8, L.ed_y + mid,
+                  TR("standard: $VISUAL / $EDITOR"), -1);
+    } else {
+        XRectangle clip;
+        clip.x = (short)L.ed_x;
+        clip.y = (short)L.ed_y;
+        clip.width = (unsigned short)L.ed_w;
+        clip.height = (unsigned short)L.ed_h;
+        XftDrawSetClipRectangles(w->draw, 0, 0, &clip, 1);
+        draw_text(w, &w->uifont, 0, 0, P->fg, L.ed_x + 8, L.ed_y + mid, w->editor_edit,
+                  w->editor_len);
+        if (w->prefs_focus == 2) {
+            int cxp = L.ed_x + 8 + text_w(w, &w->uifont, 0, w->editor_edit, w->editor_len);
+            fill_rect(w, cxp, L.ed_y + 3, 1, L.ed_h - 6, P->fg);
+        }
+        XftDrawSetClip(w->draw, None);
+    }
+    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.osc_y + mid, TR("OSC 52-gräns (byte)"), -1);
+    draw_button(w, P, L.osc_minus_x, L.osc_y, 24, 24, "−", 0);
+    snprintf(num, sizeof(num), "%d", w->draft.osc52_max);
+    tw = text_w(w, &w->uifont, 0, num, -1);
+    draw_text(w, &w->uifont, 0, 0, P->fg, L.osc_val_x + (L.osc_val_w - tw) / 2, L.osc_y + mid, num, -1);
+    draw_button(w, P, L.osc_plus_x, L.osc_y, 24, 24, "+", 0);
+    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.win_w_y + mid, TR("Fönsterbredd"), -1);
+    draw_button(w, P, L.win_minus_x, L.win_w_y, 24, 24, "−", 0);
+    snprintf(num, sizeof(num), "%d", w->draft.window_width);
+    tw = text_w(w, &w->uifont, 0, num, -1);
+    draw_text(w, &w->uifont, 0, 0, P->fg, L.win_val_x + (L.win_val_w - tw) / 2, L.win_w_y + mid, num, -1);
+    draw_button(w, P, L.win_plus_x, L.win_w_y, 24, 24, "+", 0);
+    draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.win_h_y + mid, TR("Fönsterhöjd"), -1);
+    draw_button(w, P, L.win_minus_x, L.win_h_y, 24, 24, "−", 0);
+    snprintf(num, sizeof(num), "%d", w->draft.window_height);
+    tw = text_w(w, &w->uifont, 0, num, -1);
+    draw_text(w, &w->uifont, 0, 0, P->fg, L.win_val_x + (L.win_val_w - tw) / 2, L.win_h_y + mid, num, -1);
+    draw_button(w, P, L.win_plus_x, L.win_h_y, 24, 24, "+", 0);
+    draw_button(w, P, L.reset_x, L.reset_y, L.reset_w, L.reset_h, TR("Återställ standard"), 0);
 
     draw_button(w, P, L.cancel_x, L.cancel_y, L.cancel_w, L.cancel_h, TR("Avbryt"), 0);
     draw_button(w, P, L.ok_x, L.ok_y, L.ok_w, L.ok_h, TR("Spara"), 1);
@@ -2684,6 +2815,51 @@ win_render_paste(Win *w, const Pal *P)
 /* Hela fönstret                                                             */
 /* ------------------------------------------------------------------------- */
 
+
+static void
+win_render_rename(Win *w, const Pal *P)
+{
+    int bw = 440, bh = 132;
+    if (bw > w->width - 20)
+        bw = w->width - 20;
+    int px = (w->width - bw) / 2, py = (w->height - bh) / 2;
+    fill_rect(w, px + 4, py + 4, bw, bh, rgb_mix(P->bg, 0x000000, 0.35));
+    fill_rect(w, px, py, bw, bh, P->panel);
+    fill_rect(w, px, py, bw, 1, P->border);
+    fill_rect(w, px, py + bh - 1, bw, 1, P->border);
+    fill_rect(w, px, py, 1, bh, P->border);
+    fill_rect(w, px + bw - 1, py, 1, bh, P->border);
+    int ua = w->uifont.asc;
+    draw_text(w, &w->uifont, 1, 0, P->fg, px + 18, py + 24 + ua, TR("Byt namn"), -1);
+    fill_rect(w, px + 16, py + 42, bw - 32, 28, P->btn);
+    fill_rect(w, px + 16, py + 69, bw - 32, 1, P->accent);
+    draw_text(w, &w->uifont, 0, 0, P->fg, px + 22, py + 50 + ua, w->rename_text, -1);
+    int tw = text_w(w, &w->uifont, 0, w->rename_text, -1);
+    if (tw > bw - 60)
+        tw = bw - 60;
+    fill_rect(w, px + 23 + tw, py + 46, 1, 20, P->fg);
+    draw_text(w, &w->uifont, 0, 0, P->dim, px + 18, py + 96 + ua, TR("Retur = byt namn, Esc = avbryt"), -1);
+}
+
+static void
+win_render_close(Win *w, const Pal *P)
+{
+    int bw = 420, bh = 128;
+    if (bw > w->width - 20)
+        bw = w->width - 20;
+    int px = (w->width - bw) / 2, py = (w->height - bh) / 2;
+    fill_rect(w, px + 4, py + 4, bw, bh, rgb_mix(P->bg, 0x000000, 0.35));
+    fill_rect(w, px, py, bw, bh, P->panel);
+    fill_rect(w, px, py, bw, 1, P->border);
+    fill_rect(w, px, py + bh - 1, bw, 1, P->border);
+    fill_rect(w, px, py, 1, bh, P->border);
+    fill_rect(w, px + bw - 1, py, 1, bh, P->border);
+    int ua = w->uifont.asc;
+    draw_text(w, &w->uifont, 1, 0, P->fg, px + 18, py + 26 + ua, TR("Stäng?"), -1);
+    draw_text(w, &w->uifont, 0, 0, P->fg, px + 18, py + 58 + ua, TR("Barnprocessen körs fortfarande."), -1);
+    draw_text(w, &w->uifont, 0, 0, P->dim, px + 18, py + 92 + ua, TR("Retur = stäng, Esc = avbryt"), -1);
+}
+
 void
 win_paint(Win *w)
 {
@@ -2697,7 +2873,7 @@ win_paint(Win *w)
     if (w->search_visible)
         render_search(w, &P);
     if (w->active_tab != NULL)
-        render_pane(w, w->active_tab->root, &P);
+        render_pane(w, w->active_tab->max_pane != NULL ? w->active_tab->max_pane : w->active_tab->root, &P);
     if (w->popup)
         win_render_menu(w, &P);
     if (w->overlay == OV_PREFS)
@@ -2708,6 +2884,12 @@ win_paint(Win *w)
         win_render_about(w, &P);
     else if (w->overlay == OV_PASTE_CONFIRM)
         win_render_paste(w, &P);
+    else if (w->overlay == OV_RENAME)
+        win_render_rename(w, &P);
+    else if (w->overlay == OV_CLOSE_CONFIRM)
+        win_render_close(w, &P);
+    if (w->bell_until > lt_now_ms())
+        fill_rect(w, 0, 0, w->width, HDR_H, P.accent);
     XCopyArea(app->dpy, w->back, w->xwin, w->gc, 0, 0, (unsigned)w->width, (unsigned)w->height,
               0, 0);
     XFlush(app->dpy);

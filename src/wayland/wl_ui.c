@@ -194,53 +194,52 @@ wl_header_tabs_layout(WlWin *w, WlTab **tabs, int *xs, int *ws, int *cxs, int *p
     int avail = fx - 8 - x0;
     if (avail < 60)
         avail = 60;
+    WlTab *all[32];
     int n = 0;
-    for (WlTab *t = w->tabs; t != NULL && n < 32; t = t->next) {
-        tabs[n] = t;
-        n++;
-    }
+    for (WlTab *t = w->tabs; t != NULL && n < 32; t = t->next)
+        all[n++] = t;
     *plus_x = 10;
     if (n <= 1) {
         for (int i = 0; i < n; i++) {
+            tabs[i] = all[i];
             xs[i] = 0;
             ws[i] = 0;
             cxs[i] = 0;
         }
+        w->tab_scroll = 0;
+        w->tab_scroll_manual = 0;
         return n;
     }
-    int total = 0;
+    int want[32], widths[32];
+    int active = 0;
     for (int i = 0; i < n; i++) {
         char title[160];
-        wl_tab_title_of(tabs[i], title, sizeof(title));
+        wl_tab_title_of(all[i], title, sizeof(title));
         int tw = wl_text_w(w, &w->uifont, 0, title, -1);
         int wi = tw + 36;
         if (wi < 76)
             wi = 76;
         if (wi > 180)
             wi = 180;
-        ws[i] = wi;
-        total += wi + 2;
+        want[i] = wi;
+        if (all[i] == w->active_tab)
+            active = i;
     }
-    while (total > avail) {
-        int widest = 0, idx = -1;
-        for (int i = 0; i < n; i++) {
-            if (ws[i] > widest) {
-                widest = ws[i];
-                idx = i;
-            }
-        }
-        if (idx < 0 || widest <= 46)
-            break;
-        ws[idx] -= 4;
-        total -= 4;
-    }
+    int first = w->tab_scroll;
+    int vis = lt_tab_layout(want, n, avail, w->tab_scroll_manual ? -1 : active, &first, widths);
+    w->tab_scroll = first;
     int x = x0;
-    for (int i = 0; i < n; i++) {
-        xs[i] = x;
-        cxs[i] = x + ws[i] - 20;
-        x += ws[i] + 2;
+    int cnt = 0;
+    for (int i = 0; i < vis; i++) {
+        int idx = first + i;
+        tabs[cnt] = all[idx];
+        xs[cnt] = x;
+        ws[cnt] = widths[idx];
+        cxs[cnt] = x + widths[idx] - 20;
+        x += widths[idx] + 2;
+        cnt++;
     }
-    return n;
+    return cnt;
 }
 
 void
@@ -281,7 +280,7 @@ wl_search_layout(WlWin *w, WlSearchLayout *r)
 void
 wl_prefs_layout(WlWin *w, WlPrefsLayout *L)
 {
-    int pw = 600, ph = 500;
+    int pw = 600, ph = 700;
     int px = (w->width - pw) / 2;
     if (px < 0)
         px = 0;
@@ -310,13 +309,21 @@ wl_prefs_layout(WlWin *w, WlPrefsLayout *L)
         L->sw_y[i] = py + 184 + i * 21;
     for (int i = 2; i < 8; i++)
         L->sw_y[i] = py + 277 + (i - 2) * 21;
+    for (int i = 8; i < 11; i++)
+        L->sw_y[i] = py + 405 + (i - 8) * 21;
     L->sb_btn = 24;
     L->sb_y = py + 247;
     L->sb_minus_x = cx;
     L->sb_val_x = cx + 28;
     L->sb_val_w = 56;
     L->sb_plus_x = cx + 88;
-    L->shell_x = cx; L->shell_y = py + 422; L->shell_w = 310; L->shell_h = 24;
+    L->shell_x = cx; L->shell_y = py + 476; L->shell_w = 310; L->shell_h = 24;
+    L->ed_x = cx; L->ed_y = py + 506; L->ed_w = 310; L->ed_h = 24;
+    L->osc_minus_x = cx; L->osc_val_x = cx + 28; L->osc_val_w = 80;
+    L->osc_plus_x = cx + 112; L->osc_y = py + 536;
+    L->win_minus_x = cx; L->win_val_x = cx + 28; L->win_val_w = 60;
+    L->win_plus_x = cx + 92; L->win_w_y = py + 566; L->win_h_y = py + 596;
+    L->reset_x = px + 20; L->reset_y = py + ph - 42; L->reset_w = 150; L->reset_h = 26;
     L->ok_w = 80; L->ok_h = 26;
     L->ok_x = px + pw - 20 - 80;
     L->ok_y = py + ph - 42;
@@ -514,8 +521,32 @@ wl_layout(WlWin *w)
     int h = w->height - top;
     if (h < 1)
         h = 1;
-    for (WlTab *tb = w->tabs; tb != NULL; tb = tb->next)
+    for (WlTab *tb = w->tabs; tb != NULL; tb = tb->next) {
         layout_pane(w, tb->root, 0, top, w->width, h);
+        if (tb == w->active_tab && tb->max_pane != NULL) {
+            WlPane *ps[64];
+            int pn = 0;
+            collect_panes(tb->root, ps, &pn, 64);
+            layout_pane(w, tb->max_pane, 0, top, w->width, h);
+            for (int i = 0; i < pn; i++) {
+                if (ps[i] == tb->max_pane)
+                    continue;
+                ps[i]->x = ps[i]->y = -20000;
+                ps[i]->w = ps[i]->h = 0;
+            }
+        }
+    }
+    /* Reflow kan ha flyttat sökträffen; behåll markeringen på rätt rad. */
+    if (w->search_visible && w->search_len > 0 && w->match_valid && w->active != NULL) {
+        Term *T = &w->active->term;
+        if (T->hl_line >= 0) {
+            w->match_line = T->hl_line;
+            w->match_col = T->hl_col0;
+            w->match_len = T->hl_col1 - T->hl_col0;
+        } else {
+            w->match_valid = 0;
+        }
+    }
     if (w->app != NULL && !w->app->session_loading)
         w->app->session_dirty = 1;
 }
@@ -681,6 +712,7 @@ term_ui_new(WlWin *w, WlTab *tab, WlPane *pane, const char *cwd, char **cmd)
     t->pane = pane;
     snprintf(t->cwd, sizeof(t->cwd), "%s", cwd);
     term_init(&t->term, 80, 24, app->config.scrollback);
+    term_set_osc52_max(&t->term, (size_t)app->config.osc52_max);
     term_set_theme(&t->term, app->theme);
     title_for_dir(cwd, t->term.title, sizeof(t->term.title));
     int argc = 0;
@@ -715,7 +747,9 @@ wl_tab_title_of(WlTab *tab, char *out, size_t outsz)
     if (outsz == 0)
         return;
     const char *src = "Terminal";
-    if (tab != NULL && tab->active != NULL && tab->active->term.title[0] != '\0')
+    if (tab != NULL && tab->custom[0] != '\0')
+        src = tab->custom;
+    else if (tab != NULL && tab->active != NULL && tab->active->term.title[0] != '\0')
         src = tab->active->term.title;
     Term *tm = (tab != NULL && tab->active != NULL) ? &tab->active->term : NULL;
     char extra[24];
@@ -771,6 +805,7 @@ wl_make_active(WlWin *w, WlTerm *t)
 {
     if (w == NULL || t == NULL || t->term.closing)
         return;
+    w->tab_scroll_manual = 0;
     if (t->tab != NULL)
         t->tab->activity = 0;
     if (w->active != t) {
@@ -1067,7 +1102,7 @@ void
 wl_focus_dir(WlWin *w, int dir)
 {
     WlTab *tab = w->active_tab;
-    if (tab == NULL || w->active == NULL)
+    if (tab == NULL || w->active == NULL || tab->max_pane != NULL)
         return;
     WlPane *from = w->active->pane;
     WlPane *arr[64];
@@ -1212,7 +1247,13 @@ wl_session_save(WlApp *app)
                 if (ps[i]->term == t->active)
                     aleaf = i;
             }
-            fprintf(fp, "T %d\n", aleaf);
+            if (t->custom[0] != '\0') {
+                char enc[300];
+                lt_pct_encode(t->custom, enc, sizeof(enc));
+                fprintf(fp, "T %d %s\n", aleaf, enc);
+            } else {
+                fprintf(fp, "T %d\n", aleaf);
+            }
             session_write_pane(fp, t->root);
         }
         fprintf(fp, "E\n");
@@ -1319,11 +1360,15 @@ wl_session_restore(WlApp *app)
             if (line[0] != 'T' || line[1] != ' ')
                 continue;
             int aleaf = 0;
-            sscanf(line + 2, "%d", &aleaf);
+            char ename[256];
+            ename[0] = '\0';
+            sscanf(line + 2, "%d %255s", &aleaf, ename);
             WlTab *tab = calloc(1, sizeof(*tab));
             if (tab == NULL)
                 abort();
             tab->win = w;
+            if (ename[0] != '\0')
+                lt_pct_decode(ename, tab->custom, sizeof(tab->custom));
             WlTerm *leaves[64];
             int nleaves = 0;
             WlPane *root = session_read_pane(fp, w, tab, leaves, &nleaves, 0);
@@ -1565,6 +1610,9 @@ cell_selected(const Term *T, long lineno, int x)
 {
     if (!T->sel_active)
         return 0;
+    if (T->sel_block)
+        return lineno >= T->sel_line0 && lineno < T->sel_line1 && x >= T->sel_col0 &&
+               x < T->sel_col1;
     if (lineno < T->sel_line0)
         return 0;
     if (lineno == T->sel_line0 && x < T->sel_col0)
@@ -1583,6 +1631,54 @@ cell_highlighted(const Term *T, long lineno, int x)
 }
 
 #define STYLE_FLAGS (F_BOLD | F_DIM | F_ITALIC | F_UNDER | F_STRIKE | F_REVERSE)
+
+/* Sant om teckensnittet (med reserv) har en glyf för tecknet. */
+static int
+wl_has_glyph(WlWin *w, uint32_t cp)
+{
+    if (w->app == NULL || w->app->layout == NULL)
+        return 1;
+    PangoLayout *L = w->app->layout;
+    pango_layout_set_font_description(L, w->font.d[0]);
+    char tmp[4];
+    int n = lt_utf8_encode(cp, tmp);
+    pango_layout_set_text(L, tmp, n);
+    return pango_layout_get_unknown_glyphs_count(L) == 0;
+}
+
+/* Bildbaserad emoji-reserv med Cairo när teckensnitten saknar tecknet. */
+static int
+draw_emoji_sprite(WlWin *w, uint32_t cp, int x, int y, int ww, int hh)
+{
+    const char *const *rows = NULL;
+    if (w == NULL || w->cr == NULL || ww <= 0 || hh <= 0 || !lt_emoji_art(cp, &rows))
+        return 0;
+    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 16, 16);
+    if (s == NULL || cairo_surface_status(s) != CAIRO_STATUS_SUCCESS) {
+        if (s != NULL)
+            cairo_surface_destroy(s);
+        return 0;
+    }
+    cairo_surface_flush(s);
+    unsigned char *data = cairo_image_surface_get_data(s);
+    int stride = cairo_image_surface_get_stride(s);
+    for (int ry = 0; ry < 16; ry++) {
+        uint32_t *row = (uint32_t *)(data + ry * stride);
+        for (int rx = 0; rx < 16; rx++) {
+            uint32_t col = lt_emoji_pixel(rows[ry][rx]);
+            row[rx] = col != 0 ? (0xFF000000u | col) : 0;
+        }
+    }
+    cairo_surface_mark_dirty(s);
+    cairo_save(w->cr);
+    cairo_translate(w->cr, x, y);
+    cairo_scale(w->cr, (double)ww / 16.0, (double)hh / 16.0);
+    cairo_set_source_surface(w->cr, s, 0, 0);
+    cairo_paint(w->cr);
+    cairo_restore(w->cr);
+    cairo_surface_destroy(s);
+    return 1;
+}
 
 static void
 render_term(WlWin *w, WlTerm *t, const Pal *P)
@@ -1650,11 +1746,15 @@ render_term(WlWin *w, WlTerm *t, const Pal *P)
                 if (c->ch != 0 && c->ch != ' ' && rw > 0) {
                     char tmp[4];
                     int n = lt_utf8_encode(c->ch, tmp);
-                    int gw = wl_text_w(w, &w->font, s.bold, tmp, n);
-                    int fx = rx + (rw - gw) / 2;
-                    if (fx < rx)
-                        fx = rx;
-                    wl_draw_text(w, &w->font, s.bold, s.italic, s.fg, fx, base, tmp, n);
+                    if (!wl_has_glyph(w, c->ch) && draw_emoji_sprite(w, c->ch, rx, py, rw, ch))
+                        ;
+                    else {
+                        int gw = wl_text_w(w, &w->font, s.bold, tmp, n);
+                        int fx = rx + (rw - gw) / 2;
+                        if (fx < rx)
+                            fx = rx;
+                        wl_draw_text(w, &w->font, s.bold, s.italic, s.fg, fx, base, tmp, n);
+                    }
                 }
             } else {
                 int blen = 0;
@@ -1667,6 +1767,19 @@ render_term(WlWin *w, WlTerm *t, const Pal *P)
                     uint32_t cp = q->ch != 0 ? q->ch : ' ';
                     char tmp[4];
                     int n = lt_utf8_encode(cp, tmp);
+                    if (cp >= 0x2000 && lt_emoji_art(cp, NULL) && !wl_has_glyph(w, cp)) {
+                        if (ink && blen > 0) {
+                            run[blen] = '\0';
+                            wl_draw_text(w, &w->font, s.bold, s.italic, s.fg,
+                                         p->gx + run_start * cw, base, run, blen);
+                        }
+                        ink = 0;
+                        blen = 0;
+                        run_start = k + 1;
+                        if (!draw_emoji_sprite(w, cp, p->gx + k * cw, py, cw, ch))
+                            ink = 0;
+                        continue;
+                    }
                     if (cp != ' ')
                         ink = 1;
                     if (blen + n > (int)sizeof(run) - 8) {
@@ -1864,7 +1977,7 @@ render_prefs(WlWin *w, const Pal *P)
     wl_draw_text(w, &w->uifont, 1, 0, P->fg, lx, L.py + 30, TR("Inställningar"), -1);
     wl_draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 52, TR("Utseende"), -1);
     wl_draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 237, TR("Beteende"), -1);
-    wl_draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 412, TR("Start"), -1);
+    wl_draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 462, TR("Start"), -1);
 
     wl_draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.theme_y + mid, TR("Tema"), -1);
     draw_combo(w, P, L.theme_x, L.theme_y, L.theme_w, L.theme_h,
@@ -1886,17 +1999,18 @@ render_prefs(WlWin *w, const Pal *P)
     draw_combo(w, P, L.lang_x, L.lang_y, L.lang_w, L.lang_h,
                wl_language_label(wl_language_index(w->draft.language)));
 
-    static const char *const sw_labels[8] = {
+    static const char *const sw_labels[11] = {
         "Markören blinkar", "Fet text ger ljusare färg", "Kopiera vid markering",
         "Hörbar klocka", "Klickbara länkar", "Rulla vid ny utdata", "Rulla vid tangenttryck",
-        "Tillåt OSC 52 (urklipp)",
+        "Tillåt OSC 52 (urklipp)", "Skrivbordsaviseringar", "Visuell klocka", "Återställ session",
     };
-    int on[8] = {
+    int on[11] = {
         w->draft.cursor_blink, w->draft.bold_is_bright, w->draft.copy_on_select,
         w->draft.audible_bell, w->draft.hyperlinks, w->draft.scroll_on_output,
-        w->draft.scroll_on_keystroke, w->draft.allow_osc52,
+        w->draft.scroll_on_keystroke, w->draft.allow_osc52, w->draft.notifications,
+        w->draft.visual_bell, w->draft.restore_session,
     };
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 11; i++) {
         int sby = L.sw_y[i] + (18 - uh) / 2 + ua;
         wl_draw_text(w, &w->uifont, 0, 0, P->fg, lx, sby, TR(sw_labels[i]), -1);
         draw_switch(w, P, L.sw_x, L.sw_y[i], on[i]);
@@ -1927,6 +2041,43 @@ render_prefs(WlWin *w, const Pal *P)
         }
         wl_clip_clear(w);
     }
+
+
+    /* Redigerare */
+    wl_draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.ed_y + mid, TR("Redigerare"), -1);
+    wl_fill(w, L.ed_x, L.ed_y, L.ed_w, L.ed_h, P->entry);
+    wl_fill(w, L.ed_x, L.ed_y + L.ed_h - 1, L.ed_w, 1,
+            w->prefs_focus == 2 ? P->accent : P->border);
+    if (w->editor_len == 0 && w->prefs_focus != 2) {
+        wl_draw_text(w, &w->uifont, 0, 0, P->dim, L.ed_x + 8, L.ed_y + mid,
+                     TR("standard: $VISUAL / $EDITOR"), -1);
+    } else {
+        wl_draw_text(w, &w->uifont, 0, 0, P->fg, L.ed_x + 8, L.ed_y + mid, w->editor_edit,
+                     w->editor_len);
+        if (w->prefs_focus == 2) {
+            int cxp = L.ed_x + 8 + wl_text_w(w, &w->uifont, 0, w->editor_edit, w->editor_len);
+            wl_fill(w, cxp, L.ed_y + 3, 1, L.ed_h - 6, P->fg);
+        }
+    }
+    wl_draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.osc_y + mid, TR("OSC 52-gräns (byte)"), -1);
+    draw_button(w, P, L.osc_minus_x, L.osc_y, 24, 24, "−", 0);
+    snprintf(num, sizeof(num), "%d", w->draft.osc52_max);
+    tw = wl_text_w(w, &w->uifont, 0, num, -1);
+    wl_draw_text(w, &w->uifont, 0, 0, P->fg, L.osc_val_x + (L.osc_val_w - tw) / 2, L.osc_y + mid, num, -1);
+    draw_button(w, P, L.osc_plus_x, L.osc_y, 24, 24, "+", 0);
+    wl_draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.win_w_y + mid, TR("Fönsterbredd"), -1);
+    draw_button(w, P, L.win_minus_x, L.win_w_y, 24, 24, "−", 0);
+    snprintf(num, sizeof(num), "%d", w->draft.window_width);
+    tw = wl_text_w(w, &w->uifont, 0, num, -1);
+    wl_draw_text(w, &w->uifont, 0, 0, P->fg, L.win_val_x + (L.win_val_w - tw) / 2, L.win_w_y + mid, num, -1);
+    draw_button(w, P, L.win_plus_x, L.win_w_y, 24, 24, "+", 0);
+    wl_draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.win_h_y + mid, TR("Fönsterhöjd"), -1);
+    draw_button(w, P, L.win_minus_x, L.win_h_y, 24, 24, "−", 0);
+    snprintf(num, sizeof(num), "%d", w->draft.window_height);
+    tw = wl_text_w(w, &w->uifont, 0, num, -1);
+    wl_draw_text(w, &w->uifont, 0, 0, P->fg, L.win_val_x + (L.win_val_w - tw) / 2, L.win_h_y + mid, num, -1);
+    draw_button(w, P, L.win_plus_x, L.win_h_y, 24, 24, "+", 0);
+    draw_button(w, P, L.reset_x, L.reset_y, L.reset_w, L.reset_h, TR("Återställ standard"), 0);
 
     draw_button(w, P, L.cancel_x, L.cancel_y, L.cancel_w, L.cancel_h, TR("Avbryt"), 0);
     draw_button(w, P, L.ok_x, L.ok_y, L.ok_w, L.ok_h, TR("Spara"), 1);
@@ -2090,6 +2241,51 @@ wl_win_paste_text(WlWin *w, const char *txt, size_t len)
     w->dirty = 1;
 }
 
+
+static void
+render_rename(WlWin *w, const Pal *P)
+{
+    int bw = 440, bh = 132;
+    if (bw > w->width - 20)
+        bw = w->width - 20;
+    int px = (w->width - bw) / 2, py = (w->height - bh) / 2;
+    wl_fill(w, px + 4, py + 4, bw, bh, wl_rgb_mix(P->bg, 0x000000, 0.35));
+    wl_fill(w, px, py, bw, bh, P->panel);
+    wl_fill(w, px, py, bw, 1, P->border);
+    wl_fill(w, px, py + bh - 1, bw, 1, P->border);
+    wl_fill(w, px, py, 1, bh, P->border);
+    wl_fill(w, px + bw - 1, py, 1, bh, P->border);
+    int ua = w->uifont.asc;
+    wl_draw_text(w, &w->uifont, 1, 0, P->fg, px + 18, py + 24 + ua, TR("Byt namn"), -1);
+    wl_fill(w, px + 16, py + 42, bw - 32, 28, P->btn);
+    wl_fill(w, px + 16, py + 69, bw - 32, 1, P->accent);
+    wl_draw_text(w, &w->uifont, 0, 0, P->fg, px + 22, py + 50 + ua, w->rename_text, -1);
+    int tw = wl_text_w(w, &w->uifont, 0, w->rename_text, -1);
+    if (tw > bw - 60)
+        tw = bw - 60;
+    wl_fill(w, px + 23 + tw, py + 46, 1, 20, P->fg);
+    wl_draw_text(w, &w->uifont, 0, 0, P->dim, px + 18, py + 96 + ua, TR("Retur = byt namn, Esc = avbryt"), -1);
+}
+
+static void
+render_close(WlWin *w, const Pal *P)
+{
+    int bw = 420, bh = 128;
+    if (bw > w->width - 20)
+        bw = w->width - 20;
+    int px = (w->width - bw) / 2, py = (w->height - bh) / 2;
+    wl_fill(w, px + 4, py + 4, bw, bh, wl_rgb_mix(P->bg, 0x000000, 0.35));
+    wl_fill(w, px, py, bw, bh, P->panel);
+    wl_fill(w, px, py, bw, 1, P->border);
+    wl_fill(w, px, py + bh - 1, bw, 1, P->border);
+    wl_fill(w, px, py, 1, bh, P->border);
+    wl_fill(w, px + bw - 1, py, 1, bh, P->border);
+    int ua = w->uifont.asc;
+    wl_draw_text(w, &w->uifont, 1, 0, P->fg, px + 18, py + 26 + ua, TR("Stäng?"), -1);
+    wl_draw_text(w, &w->uifont, 0, 0, P->fg, px + 18, py + 58 + ua, TR("Barnprocessen körs fortfarande."), -1);
+    wl_draw_text(w, &w->uifont, 0, 0, P->dim, px + 18, py + 92 + ua, TR("Retur = stäng, Esc = avbryt"), -1);
+}
+
 void
 wl_win_paste_confirm(WlWin *w, int accept)
 {
@@ -2115,8 +2311,11 @@ wl_sel_commit(WlWin *w, WlTerm *term, int force_clipboard)
         return;
     char *txt = NULL;
     int len = term_sel_text(&term->term, &txt);
-    if (len > 0 && txt != NULL && (force_clipboard || w->app->config.copy_on_select))
-        wl_clipboard_set(w->app, txt, len);
+    if (len > 0 && txt != NULL) {
+        wl_primary_selection_set(w->app, txt, len);
+        if (force_clipboard || w->app->config.copy_on_select)
+            wl_clipboard_set(w->app, txt, len);
+    }
     free(txt);
 }
 
@@ -2135,9 +2334,12 @@ wl_app_apply_settings(WlApp *app)
                 if (ps[i]->term != NULL) {
                     term_set_theme(&ps[i]->term->term, app->theme);
                     term_set_scrollback(&ps[i]->term->term, app->config.scrollback);
+                    term_set_osc52_max(&ps[i]->term->term, (size_t)app->config.osc52_max);
                 }
             }
         }
+        if (!w->fullscreen && !w->maxed)
+            wl_win_resize(w, app->config.window_width, app->config.window_height);
         wl_layout(w);
         if (w->search_visible)
             wl_search_changed(w);
@@ -2201,13 +2403,64 @@ wl_win_focus(WlWin *w, int focused)
     if (w == NULL)
         return;
     w->focused = focused ? 1 : 0;
-    if (focused)
+    if (focused) {
         w->blink_on = 1;
+        w->app->ti_win = w;
+        wl_text_input_sync(w);
+    } else {
+        if (w->app->ti_win == w) {
+            w->app->ti_win = NULL;
+            wl_text_input_off(w->app);
+        }
+    }
     if (w->active != NULL && w->active->term.focus_report) {
         term_queue(&w->active->term, focused ? "\x1b[I" : "\x1b[O", 3);
         term_flush(&w->active->term);
     }
     w->dirty = 1;
+}
+
+/* Markerar ett rektangelområde (logiska koordinater) för omritning. */
+void
+wl_damage(WlWin *w, int x, int y, int ww, int hh)
+{
+    if (w == NULL || w->dirty || ww <= 0 || hh <= 0)
+        return;
+    if (x < 0) {
+        ww += x;
+        x = 0;
+    }
+    if (y < 0) {
+        hh += y;
+        y = 0;
+    }
+    if (x + ww > w->width)
+        ww = w->width - x;
+    if (y + hh > w->height)
+        hh = w->height - y;
+    if (ww <= 0 || hh <= 0)
+        return;
+    if (w->dmg_w <= 0) {
+        w->dmg_x = x;
+        w->dmg_y = y;
+        w->dmg_w = ww;
+        w->dmg_h = hh;
+        return;
+    }
+    int x0 = w->dmg_x < x ? w->dmg_x : x;
+    int y0 = w->dmg_y < y ? w->dmg_y : y;
+    int x1 = w->dmg_x + w->dmg_w > x + ww ? w->dmg_x + w->dmg_w : x + ww;
+    int y1 = w->dmg_y + w->dmg_h > y + hh ? w->dmg_y + w->dmg_h : y + hh;
+    w->dmg_x = x0;
+    w->dmg_y = y0;
+    w->dmg_w = x1 - x0;
+    w->dmg_h = y1 - y0;
+    if ((long)w->dmg_w * w->dmg_h * 2 > (long)w->width * w->height) {
+        w->dmg_x = 0;
+        w->dmg_y = 0;
+        w->dmg_w = w->width;
+        w->dmg_h = w->height;
+    }
 }
 
 void
@@ -2218,8 +2471,35 @@ wl_win_tick(WlWin *w, int blink_on)
     int b = blink_on ? 1 : 0;
     if (w->blink_on != b) {
         w->blink_on = b;
-        w->dirty = 1;
+        if (w->overlay == OV_NONE && !w->popup && w->active != NULL &&
+            w->active_tab != NULL && w->active->pane != NULL) {
+            Term *T = &w->active->term;
+            if (T->cursor_visible && T->view_off == 0 && w->cw > 0 && w->ch > 0) {
+                WlPane *p = w->active->pane;
+                int cx = p->gx + T->cx * w->cw;
+                int cy = p->gy + T->cy * w->ch;
+                wl_damage(w, cx - 2, cy - 1, w->cw + 4, w->ch + 2);
+            }
+        } else {
+            w->dirty = 1;
+        }
     }
+}
+
+static void
+win_back_free(WlWin *w)
+{
+    if (w->back_cr != NULL) {
+        cairo_destroy(w->back_cr);
+        w->back_cr = NULL;
+    }
+    if (w->back != NULL) {
+        cairo_surface_destroy(w->back);
+        w->back = NULL;
+    }
+    free(w->back_data);
+    w->back_data = NULL;
+    w->back_w = w->back_h = 0;
 }
 
 void
@@ -2228,16 +2508,63 @@ wl_win_paint(WlWin *w, WlShmBuf *b)
     WlApp *app = w->app;
     Pal P;
     pal_make(app->theme, &P);
-    w->cr = b->cr;
-    cairo_save(w->cr);
-    cairo_set_operator(w->cr, CAIRO_OPERATOR_SOURCE);
+    int full = w->dirty || w->dmg_w <= 0;
+    int lx = full ? 0 : w->dmg_x;
+    int ly = full ? 0 : w->dmg_y;
+    int lw = full ? w->width : w->dmg_w;
+    int lh = full ? w->height : w->dmg_h;
+    int px = (int)((long)lx * b->w / w->width);
+    int py = (int)((long)ly * b->h / w->height);
+    int px1 = (int)(((long)(lx + lw) * b->w + w->width - 1) / w->width);
+    int py1 = (int)(((long)(ly + lh) * b->h + w->height - 1) / w->height);
+    if (px1 > b->w)
+        px1 = b->w;
+    if (py1 > b->h)
+        py1 = b->h;
+    int pw = px1 - px, ph = py1 - py;
+    if (pw < 1 || ph < 1)
+        return;
+    if (w->back == NULL || w->back_w != b->w || w->back_h != b->h) {
+        win_back_free(w);
+        w->back_data = calloc((size_t)b->w * (size_t)b->h, 4);
+        if (w->back_data != NULL) {
+            w->back = cairo_image_surface_create_for_data(w->back_data, CAIRO_FORMAT_ARGB32,
+                                                          b->w, b->h, b->w * 4);
+            if (cairo_surface_status(w->back) == CAIRO_STATUS_SUCCESS) {
+                w->back_cr = cairo_create(w->back);
+                w->back_w = b->w;
+                w->back_h = b->h;
+            } else {
+                win_back_free(w);
+            }
+        }
+        if (w->back_cr == NULL) {
+            /* Ingen reservyta: rita hela fönstret direkt i bufferten. */
+            lx = 0;
+            ly = 0;
+            lw = w->width;
+            lh = w->height;
+            px = 0;
+            py = 0;
+            pw = b->w;
+            ph = b->h;
+        }
+    }
+    int use_back = w->back_cr != NULL;
+    cairo_t *cr = use_back ? w->back_cr : b->cr;
+    w->cr = cr;
+    cairo_save(cr);
+    cairo_rectangle(cr, px, py, pw, ph);
+    cairo_clip(cr);
+    cairo_scale(cr, (double)b->w / (double)w->width, (double)b->h / (double)w->height);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     wl_fill(w, 0, 0, w->width, w->height, P.bg);
-    cairo_set_operator(w->cr, CAIRO_OPERATOR_OVER);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     render_header(w, &P);
     if (w->search_visible)
         render_search(w, &P);
     if (w->active_tab != NULL)
-        render_pane(w, w->active_tab->root, &P);
+        render_pane(w, w->active_tab->max_pane != NULL ? w->active_tab->max_pane : w->active_tab->root, &P);
     if (w->popup)
         render_menu(w, &P);
     if (w->overlay == OV_PREFS)
@@ -2248,8 +2575,38 @@ wl_win_paint(WlWin *w, WlShmBuf *b)
         render_about(w, &P);
     else if (w->overlay == OV_PASTE_CONFIRM)
         render_paste(w, &P);
-    cairo_restore(w->cr);
+    else if (w->overlay == OV_RENAME)
+        render_rename(w, &P);
+    else if (w->overlay == OV_CLOSE_CONFIRM)
+        render_close(w, &P);
+    if (w->bell_until > lt_now_ms())
+        wl_fill(w, 0, 0, w->width, W_HDR_H, P.accent);
+    cairo_restore(cr);
+    if (use_back) {
+        cairo_surface_flush(w->back);
+        for (int row = 0; row < ph; row++) {
+            memcpy(b->pix + (size_t)(py + row) * (size_t)b->stride + (size_t)px * 4,
+                   w->back_data + (size_t)(py + row) * (size_t)w->back_w * 4 + (size_t)px * 4,
+                   (size_t)pw * 4);
+        }
+    }
     cairo_surface_flush(b->surf);
     w->cr = NULL;
+    w->last_px = px;
+    w->last_py = py;
+    w->last_pw = pw;
+    w->last_ph = ph;
+    w->last_lx = lx;
+    w->last_ly = ly;
+    w->last_lw = lw;
+    w->last_lh = lh;
+    w->dmg_w = 0;
     w->dirty = 0;
+}
+
+void
+wl_win_back_release(WlWin *w)
+{
+    if (w != NULL)
+        win_back_free(w);
 }
