@@ -346,6 +346,8 @@ blank_cell(const Term *t)
     c.bg = t->bg;
     c.flags = 0;
     c.link = 0;
+    c.ulstyle = 0;
+    c.ulcolor = 0;
     return c;
 }
 
@@ -358,6 +360,8 @@ default_cell(void)
     c.bg = COLOR_DEF_BG;
     c.flags = 0;
     c.link = 0;
+    c.ulstyle = 0;
+    c.ulcolor = 0;
     return c;
 }
 
@@ -661,8 +665,10 @@ buf_free(Buf *b)
 void
 term_set_theme(Term *t, const Theme *th)
 {
-    for (int i = 0; i < 16; i++)
+    for (int i = 0; i < 16; i++) {
         t->colors[i] = color_parse_hex(th->palette[i], 0xCCCCCC);
+        t->default_colors[i] = t->colors[i];
+    }
     t->colors[COLOR_DEF_FG] = color_parse_hex(th->fg, 0xFFFFFF);
     t->colors[COLOR_DEF_BG] = color_parse_hex(th->bg, 0x000000);
     if (t->ncolors < COLOR_CUSTOM)
@@ -744,11 +750,20 @@ term_init(Term *t, int cols, int rows, int scrollback)
     else
         t->osc_cap = 0;
     t->osc52_max = 65536;
+    {
+        const Theme *dth = theme_get("dark");
+        for (int i = 0; i < 16; i++)
+            t->default_colors[i] = color_parse_hex(dth->palette[i], 0xCCCCCC);
+    }
+    snprintf(t->term_name, sizeof(t->term_name), "xterm-256color");
+    t->next_image_id = 1;
     t->top = 0;
     t->bottom = rows - 1;
     t->fg = COLOR_DEF_FG;
     t->bg = COLOR_DEF_BG;
     t->flags = 0;
+    t->ulstyle = 0;
+    t->ulcolor = 0;
     t->autowrap = 1;
     t->cursor_visible = 1;
     t->ncolors = 0;
@@ -771,9 +786,122 @@ term_clear_hyperlinks(Term *t)
 }
 
 void
+term_image_clear(Term *t)
+{
+    TermImage *im = t->images;
+    while (im != NULL) {
+        TermImage *n = im->next;
+        free(im->rgba);
+        free(im);
+        im = n;
+    }
+    t->images = NULL;
+    t->image_bytes = 0;
+}
+
+TermImage *
+term_image_list(const Term *t)
+{
+    return t == NULL ? NULL : t->images;
+}
+
+int
+term_image_count(const Term *t)
+{
+    int n = 0;
+    for (const TermImage *im = t != NULL ? t->images : NULL; im != NULL; im = im->next)
+        n++;
+    return n;
+}
+
+size_t
+term_image_bytes(const Term *t)
+{
+    return t == NULL ? 0 : t->image_bytes;
+}
+
+static void
+image_drop_tail(Term *t)
+{
+    TermImage **pp = &t->images;
+    while (*pp != NULL && (*pp)->next != NULL)
+        pp = &(*pp)->next;
+    TermImage *im = *pp;
+    if (im == NULL)
+        return;
+    *pp = NULL;
+    t->image_bytes -= im->bytes;
+    free(im->rgba);
+    free(im);
+}
+
+static void
+image_shift(Term *t, long delta)
+{
+    TermImage **pp = &t->images;
+    while (*pp != NULL) {
+        TermImage *im = *pp;
+        im->line += delta;
+        if (im->line < 0) {
+            *pp = im->next;
+            t->image_bytes -= im->bytes;
+            free(im->rgba);
+            free(im);
+        } else {
+            pp = &im->next;
+        }
+    }
+}
+
+#define LT_IMAGE_MAX_ONE (16u * 1024u * 1024u)
+#define LT_IMAGE_MAX_TOTAL (64u * 1024u * 1024u)
+
+static void
+image_add(Term *t, int w, int h, unsigned char *rgba)
+{
+    if (t == NULL || rgba == NULL || w <= 0 || h <= 0 || w > 4096 || h > 4096 ||
+        (size_t)w > (4u * 1024u * 1024u) / (size_t)h) {
+        free(rgba);
+        return;
+    }
+    size_t bytes = (size_t)w * (size_t)h * 4u;
+    if (bytes > LT_IMAGE_MAX_ONE) {
+        free(rgba);
+        return;
+    }
+    TermImage *im = calloc(1, sizeof(*im));
+    if (im == NULL) {
+        free(rgba);
+        return;
+    }
+    im->id = t->next_image_id++;
+    im->w = w;
+    im->h = h;
+    im->rgba = rgba;
+    im->bytes = bytes;
+    im->col = t->cx;
+    im->line = (long)t->main_buf.count - t->rows + t->cy;
+    if (im->line < 0)
+        im->line = 0;
+    im->next = t->images;
+    t->images = im;
+    t->image_bytes += bytes;
+    while (t->image_bytes > LT_IMAGE_MAX_TOTAL && t->images != NULL)
+        image_drop_tail(t);
+    t->dirty = 1;
+}
+
+void
 term_free(Term *t)
 {
     term_close_pty(t);
+    term_image_clear(t);
+    free(t->str);
+    t->str = NULL;
+    t->str_len = t->str_cap = 0;
+    free(t->kit_raw);
+    t->kit_raw = NULL;
+    t->kit_len = t->kit_cap = 0;
     buf_free(&t->main_buf);
     buf_free(&t->alt_buf);
     free(t->out);
@@ -819,6 +947,14 @@ term_reset(Term *t)
 {
     int rows = t->rows;
     int cols = t->cols;
+    term_image_clear(t);
+    free(t->kit_raw);
+    t->kit_raw = NULL;
+    t->kit_len = t->kit_cap = 0;
+    t->kit_more = 0;
+    t->str_len = 0;
+    t->str_kind = 0;
+    t->str_drop = 0;
     buf_free(&t->main_buf);
     buf_free(&t->alt_buf);
     Cell d = default_cell();
@@ -833,6 +969,8 @@ term_reset(Term *t)
     t->fg = COLOR_DEF_FG;
     t->bg = COLOR_DEF_BG;
     t->flags = 0;
+    t->ulstyle = 0;
+    t->ulcolor = 0;
     t->autowrap = 1;
     t->origin = 0;
     t->insert_mode = 0;
@@ -853,6 +991,9 @@ term_reset(Term *t)
     t->osc_cwd[0] = '\0';
     t->progress = 0;
     t->progress_state = 0;
+    t->prompt_state = 0;
+    t->last_exit = 0;
+    t->cmd_done_pending = 0;
     t->compact_cursor = 0;
     t->focus_report = 0;
     t->sync_output = 0;
@@ -1851,6 +1992,8 @@ scroll_full_up(Term *t)
         if (t->view_off > 0)
             t->view_off++;
     } else {
+        if (b == &t->main_buf && !t->in_alt)
+            image_shift(t, -1);
         Cell *old = b->ring[b->start];
         RowHdr *oh = ROWHDR(old);
         b->start = (b->start + 1) % b->cap;
@@ -2203,14 +2346,18 @@ term_putc(Term *t, uint32_t cp)
     l[t->cx].ch = cp;
     l[t->cx].fg = t->fg;
     l[t->cx].bg = t->bg;
-    l[t->cx].flags = (uint8_t)(t->flags | (w == 2 ? F_WIDE : 0));
+    l[t->cx].flags = (uint16_t)(t->flags | (w == 2 ? F_WIDE : 0));
     l[t->cx].link = (uint8_t)t->cur_link;
+    l[t->cx].ulstyle = t->ulstyle;
+    l[t->cx].ulcolor = t->ulcolor;
     if (w == 2 && t->cx + 1 < t->cols) {
         l[t->cx + 1].ch = 0;
         l[t->cx + 1].fg = t->fg;
         l[t->cx + 1].bg = t->bg;
         l[t->cx + 1].flags = F_CONT;
         l[t->cx + 1].link = (uint8_t)t->cur_link;
+        l[t->cx + 1].ulstyle = t->ulstyle;
+        l[t->cx + 1].ulcolor = t->ulcolor;
     }
     t->cx += w;
     if (t->cx >= t->cols) {
@@ -2242,6 +2389,8 @@ term_clear_scrollback(Term *t)
         t->sel_active = 0;
         t->hl_line = -1;
         t->view_off = 0;
+        if (hist > 0)
+            image_shift(t, -hist);
     }
     t->compact_cursor = 0;
     if (b->cap > t->rows)
@@ -2257,6 +2406,8 @@ save_cursor(Term *t)
     t->s_fg = t->fg;
     t->s_bg = t->bg;
     t->s_flags = t->flags;
+    t->s_ulstyle = t->ulstyle;
+    t->s_ulcolor = t->ulcolor;
     t->s_origin = t->origin;
     t->s_autowrap = t->autowrap;
     t->s_valid = 1;
@@ -2272,6 +2423,8 @@ restore_cursor(Term *t)
     t->fg = t->s_fg;
     t->bg = t->s_bg;
     t->flags = t->s_flags;
+    t->ulstyle = t->s_ulstyle;
+    t->ulcolor = t->s_ulcolor;
     t->origin = t->s_origin;
     t->autowrap = t->s_autowrap;
     t->wrap_pending = 0;
@@ -2361,6 +2514,8 @@ main_ring_set_cap(Term *t, int new_cap)
         abort();
     int keep = b->count < new_cap ? b->count : new_cap;
     int dropped = b->count - keep;
+    if (dropped > 0)
+        image_shift(t, -dropped);
     for (int i = 0; i < dropped; i++)
         row_free(*lptr(b, i));
     for (int i = 0; i < keep; i++)
@@ -2604,6 +2759,37 @@ reflow_main(Term *t, int new_cols, long cur_line, int cur_col, int *out_col)
     if (out_col != NULL)
         *out_col = cur_col;
 
+    if (!t->in_alt) {
+        TermImage **pp = &t->images;
+        while (*pp != NULL) {
+            TermImage *im = *pp;
+            if (im->line < 0 || im->line >= n) {
+                *pp = im->next;
+                t->image_bytes -= im->bytes;
+                free(im->rgba);
+                free(im);
+                continue;
+            }
+            long nl = im->line;
+            int nc = im->col;
+            reflow_map(map_line, map_off, n, new_cols, &nl, &nc);
+            if (nl < 0) {
+                *pp = im->next;
+                t->image_bytes -= im->bytes;
+                free(im->rgba);
+                free(im);
+                continue;
+            }
+            im->line = nl;
+            if (nc < 0)
+                nc = 0;
+            if (nc >= new_cols)
+                nc = new_cols - 1;
+            im->col = nc;
+            pp = &im->next;
+        }
+    }
+
     free(map_line);
     free(map_off);
     return rel;
@@ -2768,12 +2954,21 @@ getp(Term *t, int i, int def)
 }
 
 static void
-push_param(Term *t)
+push_param_sub(Term *t, int sub)
 {
-    if (t->nparams < 24)
-        t->params[t->nparams++] = t->cur_digits ? t->cur_val : -1;
+    if (t->nparams < 24) {
+        t->params[t->nparams] = t->cur_digits ? t->cur_val : -1;
+        t->p_sub[t->nparams] = sub;
+        t->nparams++;
+    }
     t->cur_val = 0;
     t->cur_digits = 0;
+}
+
+static void
+push_param(Term *t)
+{
+    push_param_sub(t, 0);
 }
 
 static void
@@ -2793,6 +2988,8 @@ sgr(Term *t)
         t->fg = COLOR_DEF_FG;
         t->bg = COLOR_DEF_BG;
         t->flags = 0;
+        t->ulstyle = 0;
+        t->ulcolor = 0;
         return;
     }
     for (int i = 0; i < t->nparams; i++) {
@@ -2804,19 +3001,91 @@ sgr(Term *t)
             t->fg = COLOR_DEF_FG;
             t->bg = COLOR_DEF_BG;
             t->flags = 0;
+            t->ulstyle = 0;
+            t->ulcolor = 0;
             break;
         case 1: t->flags |= F_BOLD; break;
         case 2: t->flags |= F_DIM; break;
         case 3: t->flags |= F_ITALIC; break;
-        case 4: t->flags |= F_UNDER; break;
+        case 4: {
+            int st = 1;
+            if (i + 1 < t->nparams && t->p_sub[i]) {
+                int sv = t->params[i + 1];
+                i++;
+                if (sv <= 0) {
+                    t->flags &= (uint16_t)~F_UNDER;
+                    t->ulstyle = 0;
+                    break;
+                }
+                st = sv;
+            }
+            if (st == 0) {
+                t->flags &= (uint16_t)~F_UNDER;
+                t->ulstyle = 0;
+            } else {
+                static const int map[6] = {0, 0, 1, 2, 3, 4};
+                t->flags |= F_UNDER;
+                t->ulstyle = (uint8_t)(st >= 1 && st <= 5 ? map[st] : 0);
+            }
+            break;
+        }
         case 7: t->flags |= F_REVERSE; break;
         case 8: break;
         case 9: t->flags |= F_STRIKE; break;
-        case 21: case 22: t->flags &= (uint8_t)~(F_BOLD | F_DIM); break;
-        case 23: t->flags &= (uint8_t)~F_ITALIC; break;
-        case 24: t->flags &= (uint8_t)~F_UNDER; break;
-        case 27: t->flags &= (uint8_t)~F_REVERSE; break;
-        case 29: t->flags &= (uint8_t)~F_STRIKE; break;
+        case 21: t->flags |= F_UNDER; t->ulstyle = 1; break;
+        case 22: t->flags &= (uint16_t)~(F_BOLD | F_DIM); break;
+        case 23: t->flags &= (uint16_t)~F_ITALIC; break;
+        case 24: t->flags &= (uint16_t)~F_UNDER; t->ulstyle = 0; break;
+        case 27: t->flags &= (uint16_t)~F_REVERSE; break;
+        case 29: t->flags &= (uint16_t)~F_STRIKE; break;
+        case 58: {
+            int j = i + 1;
+            while (j < t->nparams && t->params[j] < 0)
+                j++;
+            if (j >= t->nparams)
+                break;
+            int mode = t->params[j];
+            if (mode == 5) {
+                int k = j + 1;
+                while (k < t->nparams && t->params[k] < 0)
+                    k++;
+                if (k < t->nparams) {
+                    int idx = t->params[k];
+                    t->ulcolor = idx >= 0 && idx < 16 ? (uint8_t)idx : color_add(t, color_256(t, idx));
+                    t->flags |= F_ULCOLOR;
+                    i = k;
+                }
+            } else if (mode == 2) {
+                int vals[3], got = 0, k = j + 1;
+                while (k < t->nparams && got < 3) {
+                    if (t->params[k] >= 0 && !t->p_sub[k])
+                        vals[got++] = t->params[k];
+                    else if (t->params[k] >= 0 && t->p_sub[k] && got > 0)
+                        vals[got++] = t->params[k];
+                    k++;
+                }
+                if (got < 3) {
+                    /* colonform 58:2:r:g:b har alla delparametrar markerade */
+                    got = 0;
+                    k = j + 1;
+                    while (k < t->nparams && got < 3) {
+                        if (t->params[k] >= 0)
+                            vals[got++] = t->params[k];
+                        k++;
+                    }
+                }
+                if (got == 3) {
+                    uint32_t rgb = ((uint32_t)(vals[0] & 255) << 16) |
+                                   ((uint32_t)(vals[1] & 255) << 8) |
+                                   (uint32_t)(vals[2] & 255);
+                    t->ulcolor = color_add(t, rgb);
+                    t->flags |= F_ULCOLOR;
+                    i = k - 1;
+                }
+            }
+            break;
+        }
+        case 59: t->flags &= (uint16_t)~F_ULCOLOR; t->ulcolor = 0; break;
         case 30: case 31: case 32: case 33: case 34: case 35: case 36: case 37:
             t->fg = (uint8_t)(p - 30);
             break;
@@ -3026,6 +3295,8 @@ decaln(Term *t)
     c.bg = COLOR_DEF_BG;
     c.flags = 0;
     c.link = 0;
+    c.ulstyle = 0;
+    c.ulcolor = 0;
     for (int y = 0; y < t->rows; y++) {
         Cell *l = srow(t, y);
         for (int x = 0; x < t->cols; x++)
@@ -3535,6 +3806,109 @@ lt_notify(const char *title, const char *body)
     _exit(127);
 }
 
+static int
+osc_color_spec(const char *s, uint32_t *out)
+{
+    if (s == NULL || out == NULL)
+        return 0;
+    if (s[0] == '#') {
+        if (strlen(s) != 7)
+            return 0;
+        uint32_t v = color_parse_hex(s, 0);
+        *out = v;
+        return 1;
+    }
+    if (strncmp(s, "rgb:", 4) != 0 && strncmp(s, "rgba:", 5) != 0)
+        return 0;
+    const char *p = strchr(s, ':') + 1;
+    unsigned v[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        int digits = 0;
+        while (*p != '\0' && *p != '/') {
+            int h = -1;
+            if (*p >= '0' && *p <= '9') h = *p - '0';
+            else if (*p >= 'a' && *p <= 'f') h = *p - 'a' + 10;
+            else if (*p >= 'A' && *p <= 'F') h = *p - 'A' + 10;
+            if (h < 0 || digits >= 4)
+                return 0;
+            v[i] = (v[i] << 4) | (unsigned)h;
+            digits++;
+            p++;
+        }
+        if (digits == 0)
+            return 0;
+        if (digits == 1) v[i] *= 0x11;
+        else if (digits == 2) v[i] *= 0x101;
+        else if (digits == 3) v[i] *= 0x1001;
+        else v[i] &= 0xFF;
+        if (i < 2) {
+            if (*p != '/')
+                return 0;
+            p++;
+        }
+    }
+    *out = ((v[0] & 0xFF) << 16) | ((v[1] & 0xFF) << 8) | (v[2] & 0xFF);
+    return 1;
+}
+
+static void
+osc_palette(Term *t, const char *rest)
+{
+    char buf[1024];
+    snprintf(buf, sizeof(buf), "%s", rest);
+    char *save = NULL;
+    char *idx_s = strtok_r(buf, ";", &save);
+    while (idx_s != NULL) {
+        char *spec = strtok_r(NULL, ";", &save);
+        if (spec == NULL)
+            break;
+        char *end = NULL;
+        long idx = strtol(idx_s, &end, 10);
+        if (end != idx_s && idx >= 0 && idx < 16) {
+            if (strcmp(spec, "?") == 0) {
+                uint32_t c = t->colors[idx];
+                char out[96];
+                snprintf(out, sizeof(out), "\x1b]4;%ld;rgb:%04x/%04x/%04x\x1b\\", idx,
+                         (unsigned)((c >> 16) & 0xFF) * 0x101,
+                         (unsigned)((c >> 8) & 0xFF) * 0x101,
+                         (unsigned)(c & 0xFF) * 0x101);
+                term_write_str(t, out);
+            } else {
+                uint32_t col = 0;
+                if (osc_color_spec(spec, &col)) {
+                    t->colors[idx] = col;
+                    t->dirty = 1;
+                }
+            }
+        }
+        idx_s = strtok_r(NULL, ";", &save);
+    }
+}
+
+static void
+osc_palette_reset(Term *t, const char *rest)
+{
+    if (rest == NULL || rest[0] == '\0') {
+        for (int i = 0; i < 16; i++)
+            t->colors[i] = t->default_colors[i];
+        t->dirty = 1;
+        return;
+    }
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", rest);
+    char *save = NULL;
+    char *tok = strtok_r(buf, ";", &save);
+    while (tok != NULL) {
+        char *end = NULL;
+        long idx = strtol(tok, &end, 10);
+        if (end != tok && idx >= 0 && idx < 16) {
+            t->colors[idx] = t->default_colors[idx];
+            t->dirty = 1;
+        }
+        tok = strtok_r(NULL, ";", &save);
+    }
+}
+
 static void
 osc_dispatch(Term *t)
 {
@@ -3609,6 +3983,10 @@ osc_dispatch(Term *t)
         }
     } else if (code == 52) {
         osc_clip(t, rest);
+    } else if (code == 4) {
+        osc_palette(t, rest);
+    } else if (code == 104) {
+        osc_palette_reset(t, rest);
     } else if ((code == 10 || code == 11) && strcmp(rest, "?") == 0) {
         uint32_t rgb = t->colors[code == 10 ? COLOR_DEF_FG : COLOR_DEF_BG];
         char buf[64];
@@ -3617,12 +3995,21 @@ osc_dispatch(Term *t)
                  (unsigned)(rgb & 0xFF) * 0x101);
         term_write_str(t, buf);
     } else if (code == 133) {
-        if (rest[0] == 'A')
+        if (rest[0] == 'A') {
+            t->prompt_state = 1;
             row_mark(t, ROW_MARK_PROMPT);
-        else if (rest[0] == 'C')
+        } else if (rest[0] == 'C') {
+            t->prompt_state = 2;
             row_mark(t, ROW_MARK_CMD);
-        else if (rest[0] == 'D')
+        } else if (rest[0] == 'D') {
+            t->prompt_state = 1;
+            int st = 0;
+            if (rest[1] == ';' && rest[2] >= '0' && rest[2] <= '9')
+                st = atoi(rest + 2);
+            t->last_exit = st;
+            t->cmd_done_pending = 1;
             row_mark_cmd_end(t);
+        }
     }
 }
 
@@ -3682,6 +4069,322 @@ osc_put_byte(Term *t, unsigned char b)
         t->osc[t->osc_len++] = (char)b;
 }
 
+/* ------------------------------------------------------------------------- */
+/* DCS/APC: Sixel, Kitty-bilder och andra strängar                          */
+/* ------------------------------------------------------------------------- */
+
+#define LT_STR_MAX (8u * 1024u * 1024u)
+#define LT_KITTY_RAW_MAX (24u * 1024u * 1024u)
+
+static void
+str_begin(Term *t, unsigned char kind)
+{
+    t->str_kind = kind;
+    t->str_len = 0;
+    t->str_drop = 0;
+}
+
+static void
+str_put(Term *t, unsigned char b)
+{
+    if (t->str_kind == 0 || t->str_drop)
+        return;
+    if ((size_t)t->str_len >= LT_STR_MAX) {
+        t->str_drop = 1;
+        return;
+    }
+    if (t->str_len + 2 > t->str_cap) {
+        int ncap = t->str_cap == 0 ? 1024 : t->str_cap * 2;
+        if ((size_t)ncap > LT_STR_MAX)
+            ncap = (int)LT_STR_MAX;
+        char *ns = realloc(t->str, (size_t)ncap);
+        if (ns == NULL) {
+            t->str_drop = 1;
+            return;
+        }
+        t->str = ns;
+        t->str_cap = ncap;
+    }
+    t->str[t->str_len++] = (char)b;
+}
+
+static void
+kitty_reset(Term *t)
+{
+    free(t->kit_raw);
+    t->kit_raw = NULL;
+    t->kit_len = t->kit_cap = 0;
+    t->kit_more = 0;
+    t->kit_fmt = 0;
+    t->kit_w = t->kit_h = 0;
+}
+
+static int
+kitty_control_int(const char *s, size_t len, char key, int def, int *found)
+{
+    int v = def;
+    if (found != NULL)
+        *found = 0;
+    for (size_t i = 0; i < len;) {
+        size_t j = i;
+        while (j < len && s[j] != ',')
+            j++;
+        const char *item = s + i;
+        size_t ilen = j - i;
+        const char *eq = memchr(item, '=', ilen);
+        if (eq != NULL && eq - item == 1 && item[0] == key) {
+            char *end = NULL;
+            long nv = strtol(eq + 1, &end, 10);
+            if (end != eq + 1) {
+                v = (int)nv;
+                if (found != NULL)
+                    *found = 1;
+            }
+        }
+        i = j + 1;
+    }
+    return v;
+}
+
+static void
+kitty_handle(Term *t)
+{
+    if (t->str == NULL || t->str_len <= 1 || t->str[0] != 'G' || t->str_drop) {
+        kitty_reset(t);
+        return;
+    }
+    const char *s = t->str + 1;
+    size_t slen = (size_t)t->str_len - 1;
+    const char *semi = memchr(s, ';', slen);
+    size_t clen = semi != NULL ? (size_t)(semi - s) : slen;
+    const char *b64 = semi != NULL ? semi + 1 : s + slen;
+    size_t b64len = semi != NULL ? slen - clen - 1 : 0;
+    char action = 'T';
+    if (clen > 2 && s[0] == 'a' && s[1] == '=')
+        action = s[2];
+    if (action == 'p' || action == 'd' || action == 'f' || action == 'a')
+        return;
+    int has_fmt = 0, has_w = 0, has_h = 0;
+    int fmt = kitty_control_int(s, clen, 'f', 32, &has_fmt);
+    int sw = kitty_control_int(s, clen, 's', 0, &has_w);
+    int sh = kitty_control_int(s, clen, 'v', 0, &has_h);
+    int more = kitty_control_int(s, clen, 'm', 0, NULL);
+    if (!t->kit_more) {
+        t->kit_fmt = fmt;
+        t->kit_w = sw;
+        t->kit_h = sh;
+    } else {
+        if (has_fmt && fmt != 0)
+            t->kit_fmt = fmt;
+        if (has_w && sw > 0)
+            t->kit_w = sw;
+        if (has_h && sh > 0)
+            t->kit_h = sh;
+    }
+    int dlen = 0;
+    unsigned char *dec = lt_b64_decode(b64, b64len, &dlen);
+    if (dec == NULL) {
+        kitty_reset(t);
+        return;
+    }
+    if (dlen > 0) {
+        if ((size_t)t->kit_len + (size_t)dlen > LT_KITTY_RAW_MAX) {
+            free(dec);
+            kitty_reset(t);
+            return;
+        }
+        if ((size_t)t->kit_len + (size_t)dlen > t->kit_cap) {
+            size_t nc = t->kit_cap == 0 ? 4096 : t->kit_cap;
+            while (nc < (size_t)t->kit_len + (size_t)dlen)
+                nc *= 2;
+            if (nc > LT_KITTY_RAW_MAX)
+                nc = LT_KITTY_RAW_MAX;
+            unsigned char *nr = realloc(t->kit_raw, nc);
+            if (nr == NULL) {
+                free(dec);
+                kitty_reset(t);
+                return;
+            }
+            t->kit_raw = nr;
+            t->kit_cap = nc;
+        }
+        memcpy(t->kit_raw + t->kit_len, dec, (size_t)dlen);
+        t->kit_len += (size_t)dlen;
+    }
+    free(dec);
+    if (more == 1) {
+        t->kit_more = 1;
+        return;
+    }
+    if (t->kit_raw == NULL || t->kit_len == 0) {
+        kitty_reset(t);
+        return;
+    }
+    int w = 0, h = 0;
+    unsigned char *rgba = NULL;
+    int ok = 0;
+    if (t->kit_fmt == 100)
+        ok = lt_image_decode_png(t->kit_raw, t->kit_len, &w, &h, &rgba,
+                                 LT_IMAGE_MAX_ONE);
+    else
+        ok = lt_image_decode_kitty_raw(t->kit_fmt, t->kit_w, t->kit_h, t->kit_raw,
+                                       t->kit_len, &w, &h, &rgba, LT_IMAGE_MAX_ONE);
+    if (ok)
+        image_add(t, w, h, rgba);
+    else
+        free(rgba);
+    kitty_reset(t);
+}
+
+static size_t
+hex_encode(const unsigned char *in, size_t len, char *out, size_t outsz)
+{
+    static const char hx[] = "0123456789abcdef";
+    size_t o = 0;
+    for (size_t i = 0; i < len && o + 2 < outsz; i++) {
+        out[o++] = hx[in[i] >> 4];
+        out[o++] = hx[in[i] & 15];
+    }
+    if (outsz > 0)
+        out[o < outsz ? o : outsz - 1] = '\0';
+    return o;
+}
+
+static int
+decrqss_handle(Term *t, const char *req, size_t len)
+{
+    char out[512];
+    size_t o = 0;
+    if (len == 1 && req[0] == 'm') {
+        o += (size_t)snprintf(out + o, sizeof(out) - o, "\x1bP1$r0");
+        if (t->flags & F_BOLD) o += (size_t)snprintf(out + o, sizeof(out) - o, ";1");
+        if (t->flags & F_DIM) o += (size_t)snprintf(out + o, sizeof(out) - o, ";2");
+        if (t->flags & F_ITALIC) o += (size_t)snprintf(out + o, sizeof(out) - o, ";3");
+        if (t->flags & F_UNDER) {
+            if (t->ulstyle > 0)
+                o += (size_t)snprintf(out + o, sizeof(out) - o, ";4:%d", t->ulstyle + 1);
+            else
+                o += (size_t)snprintf(out + o, sizeof(out) - o, ";4");
+        }
+        if (t->flags & F_STRIKE) o += (size_t)snprintf(out + o, sizeof(out) - o, ";9");
+        if (t->flags & F_REVERSE) o += (size_t)snprintf(out + o, sizeof(out) - o, ";7");
+        if (t->flags & F_ULCOLOR)
+            o += (size_t)snprintf(out + o, sizeof(out) - o, ";58:5:%d", t->ulcolor);
+        if (t->fg < 8)
+            o += (size_t)snprintf(out + o, sizeof(out) - o, ";3%d", t->fg);
+        else if (t->fg < 16 && (t->fg & 8))
+            o += (size_t)snprintf(out + o, sizeof(out) - o, ";9%d", t->fg - 8);
+        if (t->bg < 8)
+            o += (size_t)snprintf(out + o, sizeof(out) - o, ";4%d", t->bg);
+        else if (t->bg < 16 && (t->bg & 8))
+            o += (size_t)snprintf(out + o, sizeof(out) - o, ";10%d", t->bg - 8);
+        o += (size_t)snprintf(out + o, sizeof(out) - o, "m\x1b\\");
+        term_write_str(t, out);
+        return 1;
+    }
+    if (len >= 1 && req[len - 1] == 'q' && len <= 3) {
+        int p = t->cursor_style == 2 ? 4 : t->cursor_style == 3 ? 6 : 2;
+        snprintf(out, sizeof(out), "\x1bP1$r%d q\x1b\\", p);
+        term_write_str(t, out);
+        return 1;
+    }
+    if (len == 1 && req[0] == 'r') {
+        snprintf(out, sizeof(out), "\x1bP1$r%d;%dr\x1b\\", t->top + 1, t->bottom + 1);
+        term_write_str(t, out);
+        return 1;
+    }
+    term_write_str(t, "\x1bP0$r\x1b\\");
+    return 0;
+}
+
+static void
+xtgettcap_handle(Term *t, const char *payload, size_t len)
+{
+    size_t i = 0;
+    while (i < len) {
+        size_t j = i;
+        while (j < len && payload[j] != ';')
+            j++;
+        size_t hl = j - i;
+        char name[64];
+        size_t nl = 0;
+        int ok = 1;
+        for (size_t k = i; k + 1 < j + 1 && k < j; k += 2) {
+            int a = hex_val((unsigned char)payload[k]);
+            int b = k + 1 < j ? hex_val((unsigned char)payload[k + 1]) : -1;
+            if (a < 0 || b < 0 || nl + 1 >= sizeof(name)) {
+                ok = 0;
+                break;
+            }
+            name[nl++] = (char)((a << 4) | b);
+        }
+        name[nl] = '\0';
+        if (ok && hl > 0 && (hl % 2) == 0) {
+            const char *val = NULL;
+            if (strcmp(name, "TN") == 0) val = t->term_name;
+            else if (strcmp(name, "Co") == 0) val = "256";
+            else if (strcmp(name, "RGB") == 0) val = "8/8/8";
+            else if (strcmp(name, "Su") == 0) val = "1";
+            else if (strcmp(name, "Ss") == 0) val = "1";
+            else if (strcmp(name, "Smulx") == 0) val = "dump";
+            else if (strcmp(name, "Setulc") == 0) val = "dump";
+            char hname[160], hval[160], out[384];
+            hex_encode((const unsigned char *)name, nl, hname, sizeof(hname));
+            if (val != NULL) {
+                hex_encode((const unsigned char *)val, strlen(val), hval, sizeof(hval));
+                snprintf(out, sizeof(out), "\x1bP1+r%s=%s\x1b\\", hname, hval);
+            } else {
+                snprintf(out, sizeof(out), "\x1bP0+r%s\x1b\\", hname);
+            }
+            term_write_str(t, out);
+        }
+        i = j + 1;
+    }
+}
+
+static void
+str_dispatch(Term *t)
+{
+    if (t->str == NULL || t->str_kind == 0) {
+        t->str_kind = 0;
+        return;
+    }
+    if (!t->str_drop && t->str_len > 0) {
+        if (t->str_kind == 'P') {
+            if (t->str_len >= 2 && t->str[0] == '$' && t->str[1] == 'q') {
+                decrqss_handle(t, t->str + 2, (size_t)(t->str_len - 2));
+            } else if (t->str_len >= 2 && t->str[0] == '+' && t->str[1] == 'q') {
+                xtgettcap_handle(t, t->str + 2, (size_t)(t->str_len - 2));
+            } else {
+                int qi = -1;
+                for (int i = 0; i < t->str_len && i < 32; i++) {
+                    char c = t->str[i];
+                    if (c == 'q') {
+                        qi = i;
+                        break;
+                    }
+                    if (!(c >= '0' && c <= '9') && c != ';' && c != ':' && c != '?')
+                        break;
+                }
+                if (qi >= 0) {
+                    int w = 0, h = 0;
+                    unsigned char *rgba = NULL;
+                    if (lt_image_decode_sixel(t->str + qi + 1, (size_t)(t->str_len - qi - 1),
+                                              &w, &h, &rgba, LT_IMAGE_MAX_ONE))
+                        image_add(t, w, h, rgba);
+                    else
+                        free(rgba);
+                }
+            }
+        } else if (t->str_kind == '_') {
+            kitty_handle(t);
+        }
+    }
+    t->str_kind = 0;
+    t->str_len = 0;
+    t->str_drop = 0;
+}
+
 static void
 feed_byte(Term *t, unsigned char b)
 {
@@ -3737,7 +4440,14 @@ feed_byte(Term *t, unsigned char b)
         } else if (b == ']') {
             t->osc_len = 0;
             t->pstate = PS_OSC;
-        } else if (b == 'P' || b == 'X' || b == '^' || b == '_') {
+        } else if (b == 'P') {
+            str_begin(t, 'P');
+            t->pstate = PS_STR;
+        } else if (b == '_') {
+            str_begin(t, '_');
+            t->pstate = PS_STR;
+        } else if (b == 'X' || b == '^') {
+            str_begin(t, 0);
             t->pstate = PS_STR;
         } else if (b == '(' || b == ')' || b == '*' || b == '+' || b == '#' || b == '%' || b == ' ') {
             t->p_inter = b;
@@ -3797,7 +4507,7 @@ feed_byte(Term *t, unsigned char b)
             t->cur_digits = 1;
             t->pstate = PS_CSI_PARAM;
         } else if (b == ';' || b == ':') {
-            push_param(t);
+            push_param_sub(t, b == ':');
             t->pstate = PS_CSI_PARAM;
         } else if (b == '?' || b == '>' || b == '!' || b == '<' || b == '=') {
             t->p_private = b;
@@ -3819,7 +4529,7 @@ feed_byte(Term *t, unsigned char b)
                 t->cur_val = t->cur_val * 10 + (b - '0');
             t->cur_digits = 1;
         } else if (b == ';' || b == ':') {
-            push_param(t);
+            push_param_sub(t, b == ':');
         } else if (b >= 0x20 && b <= 0x2F) {
             if (t->cur_digits || t->nparams > 0)
                 push_param(t);
@@ -3865,14 +4575,33 @@ feed_byte(Term *t, unsigned char b)
         }
         break;
     case PS_STR:
-        if (b == 0x1B)
+        if (b == 0x1B) {
             t->pstate = PS_STR_ESC;
+        } else if (b == 0x9C) {
+            str_dispatch(t);
+            t->pstate = PS_GROUND;
+        } else if (b == 0x18 || b == 0x1A) {
+            t->str_kind = 0;
+            t->str_len = 0;
+            t->str_drop = 0;
+            t->pstate = PS_GROUND;
+        } else {
+            str_put(t, b);
+        }
         break;
     case PS_STR_ESC:
-        if (b == '\\')
+        if (b == '\\') {
+            str_dispatch(t);
             t->pstate = PS_GROUND;
-        else if (b != 0x1B)
+        } else if (b == 0x1B) {
+            /* stanna i PS_STR_ESC */
+        } else if (b == 0x9C) {
+            str_dispatch(t);
+            t->pstate = PS_GROUND;
+        } else {
             t->pstate = PS_STR;
+            str_put(t, b);
+        }
         break;
     default:
         t->pstate = PS_GROUND;
@@ -3914,6 +4643,8 @@ term_feed(Term *t, const char *data, size_t len)
             l[t->cx].bg = t->bg;
             l[t->cx].flags = t->flags;
             l[t->cx].link = (uint8_t)t->cur_link;
+            l[t->cx].ulstyle = t->ulstyle;
+            l[t->cx].ulcolor = t->ulcolor;
             t->last_cp = b;
             t->cx++;
             if (t->cx >= t->cols) {
@@ -4243,6 +4974,8 @@ term_mouse_motion(Term *t, int button_down, int col, int row, unsigned mods)
 int
 term_spawn(Term *t, char *const argv[], const char *cwd, const char *term_name)
 {
+    if (term_name != NULL && term_name[0] != '\0')
+        snprintf(t->term_name, sizeof(t->term_name), "%.63s", term_name);
     int master = posix_openpt(O_RDWR | O_NOCTTY);
     if (master < 0)
         return -1;
@@ -4497,6 +5230,19 @@ lt_term_busy(Term *t)
         return 0;
     pid_t fg = tcgetpgrp(t->fd);
     return fg > 0 && fg != t->pid;
+}
+
+/* Som lt_term_busy, men använder OSC 133-markeringar när skalet skickar dem. */
+int
+lt_term_working(Term *t)
+{
+    if (t == NULL || t->exited || t->fd < 0)
+        return 0;
+    if (t->prompt_state == 2)
+        return 1;
+    if (t->prompt_state == 1)
+        return 0;
+    return lt_term_busy(t);
 }
 
 /* Enkel procentkodning för fliknamn i sessionsfilen. */

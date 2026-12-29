@@ -28,6 +28,7 @@ struct Terminal {
     Pane *pane;
     Term term;
     char cwd[PATH_MAX];
+    char sess[SESS_NAME_MAX]; /* sessionspanelens namn, tom för lokal panel */
 };
 
 struct Pane {
@@ -67,16 +68,6 @@ typedef struct LFont {
     int size;
     char family[128];
 } LFont;
-
-enum {
-    A_NONE = 0, A_NEW_TAB, A_NEW_WINDOW, A_PREFS, A_COPY, A_PASTE, A_SELECT_ALL,
-    A_FIND, A_CLEAR, A_SPLIT_R, A_SPLIT_D, A_CLOSE_PANE, A_CLOSE_TAB, A_CLOSE_WIN,
-    A_ZOOM_IN, A_ZOOM_OUT, A_ZOOM_RESET, A_FULLSCREEN, A_TAB_NEXT, A_TAB_PREV,
-    A_FOCUS_L, A_FOCUS_R, A_FOCUS_U, A_FOCUS_D, A_SHORTCUTS, A_ABOUT,
-    A_HINT, A_COPY_OUTPUT, A_PROMPT_PREV, A_PROMPT_NEXT, A_SYNC_INPUT,
-    A_RENAME_TAB, A_PANE_MAX, A_PANE_EQUAL, A_PANE_WIDER, A_PANE_NARROWER,
-    A_PANE_TALLER, A_PANE_SHORTER,
-};
 
 typedef struct {
     const char *label;
@@ -156,9 +147,13 @@ struct Win {
     int overlay;
     Config draft;
     int prefs_dd;       /* -1 stängd, 0 tema, 1 teckensnitt, 2 markörform, 3 språk */
-    int prefs_focus;    /* 0 inget, 1 skal-fältet */
+    int prefs_dd_sel;   /* markerad rad i öppen rullgardinslista */
+    int prefs_focus;    /* tangentbordsfokus i inställningarna */
+    int paste_focus;    /* 1 = OK, 0 = Avbryt i inklistringsdialogen */
     char shell_edit[512];
     int shell_len;
+    char theme_filter[64];
+    int theme_filter_len;
 
     /* Bekräftelse av inklistring med flera rader */
     char *paste_buf;
@@ -181,6 +176,7 @@ struct Win {
     int click_x, click_y;
     int mouse_term_btn;
     int blink_on;
+    char session[SESS_NAME_MAX]; /* beständig session, tom för vanligt fönster */
     Win *next;
 };
 
@@ -200,6 +196,8 @@ typedef struct {
     int osc_minus_x, osc_val_x, osc_val_w, osc_plus_x, osc_y;
     int win_minus_x, win_plus_x, win_val_x, win_val_w, win_w_y, win_h_y;
     int reset_x, reset_y, reset_w, reset_h;
+    int filter_x, filter_y, filter_w, filter_h;
+    int preview_x, preview_y, preview_w, preview_h;
 } PrefsLayout;
 
 typedef struct {

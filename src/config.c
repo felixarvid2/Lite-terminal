@@ -4,6 +4,7 @@
 #include "lightterm.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -11,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <X11/keysym.h>
 
 /* Färgpaletterna är valda för att ge god kontrast och tydliga ANSI-färger. */
 static const Theme themes[] = {
@@ -321,6 +323,18 @@ static const Theme themes[] = {
 };
 
 #define N_THEMES ((int)(sizeof(themes) / sizeof(themes[0])))
+#define CUSTOM_THEMES_MAX 32
+
+typedef struct {
+    Theme t;
+    char id[32], label[96];
+    char fg[8], bg[8], cursor[8], selbg[8], selfg[8];
+    char pal[16][8];
+} CustomTheme;
+
+static CustomTheme g_custom[CUSTOM_THEMES_MAX];
+static int g_ncustom;
+static char g_warn_name[160] = "lightterm.ini";
 
 uint32_t
 color_parse_hex(const char *hex, uint32_t fallback)
@@ -349,15 +363,17 @@ color_parse_hex(const char *hex, uint32_t fallback)
 int
 theme_count(void)
 {
-    return N_THEMES;
+    return N_THEMES + g_ncustom;
 }
 
 const Theme *
 theme_at(int index)
 {
-    if (index < 0 || index >= N_THEMES)
-        return NULL;
-    return &themes[index];
+    if (index >= 0 && index < N_THEMES)
+        return &themes[index];
+    if (index >= N_THEMES && index < N_THEMES + g_ncustom)
+        return &g_custom[index - N_THEMES].t;
+    return NULL;
 }
 
 const Theme *
@@ -367,6 +383,10 @@ theme_get(const char *id)
         for (int i = 0; i < N_THEMES; i++) {
             if (strcmp(themes[i].id, id) == 0)
                 return &themes[i];
+        }
+        for (int i = 0; i < g_ncustom; i++) {
+            if (strcmp(g_custom[i].id, id) == 0)
+                return &g_custom[i].t;
         }
     }
     return &themes[0];
@@ -433,6 +453,7 @@ config_set_defaults(Config *cfg)
     cfg->scroll_on_keystroke = 1;
     cfg->shell[0] = '\0';
     cfg->editor[0] = '\0';
+    copy_string(cfg->term_name, sizeof(cfg->term_name), "xterm-256color");
     cfg->window_width = 980;
     cfg->window_height = 620;
     cfg->allow_osc52 = 0;
@@ -441,6 +462,11 @@ config_set_defaults(Config *cfg)
     cfg->notifications = 0;
     cfg->visual_bell = 0;
     copy_string(cfg->language, sizeof(cfg->language), "auto");
+    cfg->opacity = 1.0;
+    cfg->ui_scale = 1.0;
+    cfg->padding = 8;
+    cfg->persistent_sessions = 1;
+    cfg->detach_on_close = 1;
 }
 
 static void
@@ -462,12 +488,28 @@ config_sanitize(Config *cfg)
 
     trim(cfg->shell);
     trim(cfg->editor);
+    {
+        int ok = cfg->term_name[0] != '\0';
+        for (const char *p = cfg->term_name; *p != '\0' && ok; p++) {
+            char c = *p;
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '+'))
+                ok = 0;
+        }
+        if (!ok)
+            copy_string(cfg->term_name, sizeof(cfg->term_name), "xterm-256color");
+    }
     if (strcmp(cfg->language, "auto") != 0 && strcmp(cfg->language, "en") != 0 &&
         strcmp(cfg->language, "sv") != 0) {
         copy_string(cfg->language, sizeof(cfg->language), "auto");
     }
     cfg->window_width = clamp_int(cfg->window_width, 420, 10000);
     cfg->window_height = clamp_int(cfg->window_height, 280, 10000);
+    if (!(cfg->opacity >= 0.3 && cfg->opacity <= 1.0))
+        cfg->opacity = 1.0;
+    if (!(cfg->ui_scale >= 0.5 && cfg->ui_scale <= 3.0))
+        cfg->ui_scale = 1.0;
+    cfg->padding = clamp_int(cfg->padding, 0, 40);
     cfg->osc52_max = clamp_int(cfg->osc52_max, 1024, 16 * 1024 * 1024);
 }
 
@@ -500,7 +542,7 @@ parse_int(const char *v, int *out)
 static void
 config_line_warn(int lineno, const char *key, const char *val, const char *msg)
 {
-    fprintf(stderr, "%s: lightterm.ini:%d: %s=%s: %s\n", LIGHTTERM_NAME, lineno, key, val, msg);
+    fprintf(stderr, "%s: %s:%d: %s=%s: %s\n", LIGHTTERM_NAME, g_warn_name, lineno, key, val, msg);
 }
 
 static void
@@ -524,8 +566,10 @@ load_int(int lineno, const char *key, const char *val, int lo, int hi, int *dst)
     }
 }
 
+static char g_active_profile[64];
+
 static void
-config_path(char *buf, size_t size, int make_dirs)
+config_dir(char *buf, size_t size, int make_dirs)
 {
     const char *base = getenv("XDG_CONFIG_HOME");
     char fallback[512];
@@ -540,7 +584,62 @@ config_path(char *buf, size_t size, int make_dirs)
         mkdir(base, 0700);
         mkdir(dir, 0700);
     }
-    snprintf(buf, size, "%s/lightterm/lightterm.ini", base);
+    snprintf(buf, size, "%s/lightterm", base);
+}
+
+static void
+config_path(char *buf, size_t size, int make_dirs)
+{
+    char dir[640];
+    config_dir(dir, sizeof(dir), make_dirs);
+    if (g_active_profile[0] != '\0') {
+        if (make_dirs) {
+            char pdir[700];
+            snprintf(pdir, sizeof(pdir), "%s/profiles", dir);
+            mkdir(pdir, 0700);
+        }
+        snprintf(buf, size, "%.600s/profiles/%.63s.ini", dir, g_active_profile);
+    } else {
+        snprintf(buf, size, "%s/lightterm.ini", dir);
+    }
+}
+
+int
+config_profile_valid(const char *name)
+{
+    if (name == NULL || name[0] == '\0' || name[0] == '.' || strlen(name) > 63)
+        return 0;
+    for (const char *p = name; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '-' || c == '_' || c == '.'))
+            return 0;
+    }
+    return 1;
+}
+
+const char *
+config_active_profile(void)
+{
+    return g_active_profile;
+}
+
+const char *
+config_active_path(void)
+{
+    static char path[700];
+    config_path(path, sizeof(path), 0);
+    return path;
+}
+
+long long
+config_file_mtime_ns(void)
+{
+    char path[700];
+    config_path(path, sizeof(path), 0);
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return 0;
+    return (long long)st.st_mtim.tv_sec * 1000000000LL + (long long)st.st_mtim.tv_nsec;
 }
 
 static int g_deprecations;
@@ -571,6 +670,437 @@ config_read_file(const char *path, char **out, size_t *len)
     }
     fclose(fp);
     return ok;
+}
+
+static int
+theme_match_query(const char *hay, const char *q)
+{
+    if (hay == NULL)
+        return 0;
+    if (q == NULL || q[0] == '\0')
+        return 1;
+    size_t ql = strlen(q);
+    for (const char *p = hay; *p != '\0'; p++) {
+        size_t i = 0;
+        while (i < ql && p[i] != '\0' &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)q[i]))
+            i++;
+        if (i == ql)
+            return 1;
+    }
+    return 0;
+}
+
+int
+theme_filter_count(const char *query)
+{
+    if (query == NULL || query[0] == '\0')
+        return theme_count();
+    int c = 0;
+    for (int i = 0; i < theme_count(); i++) {
+        const Theme *t = theme_at(i);
+        if (t != NULL && (theme_match_query(t->id, query) || theme_match_query(t->label, query)))
+            c++;
+    }
+    return c;
+}
+
+int
+theme_filter_at(const char *query, int index)
+{
+    if (index < 0)
+        return -1;
+    if (query == NULL || query[0] == '\0')
+        return index < theme_count() ? index : -1;
+    int n = 0;
+    for (int i = 0; i < theme_count(); i++) {
+        const Theme *t = theme_at(i);
+        if (t != NULL && (theme_match_query(t->id, query) || theme_match_query(t->label, query))) {
+            if (n == index)
+                return i;
+            n++;
+        }
+    }
+    return -1;
+}
+
+static int
+theme_color_ok(const char *s)
+{
+    if (s == NULL || s[0] != '#' || strlen(s) != 7)
+        return 0;
+    for (int i = 1; i < 7; i++) {
+        if (!isxdigit((unsigned char)s[i]))
+            return 0;
+    }
+    return 1;
+}
+
+static int
+theme_load_file(const char *path, const char *id)
+{
+    CustomTheme *ct = &g_custom[g_ncustom];
+    memset(ct, 0, sizeof(*ct));
+    snprintf(ct->id, sizeof(ct->id), "%.31s", id);
+    snprintf(ct->label, sizeof(ct->label), "%.95s", id);
+    copy_string(ct->fg, sizeof(ct->fg), themes[0].fg);
+    copy_string(ct->bg, sizeof(ct->bg), themes[0].bg);
+    copy_string(ct->cursor, sizeof(ct->cursor), themes[0].cursor);
+    copy_string(ct->selbg, sizeof(ct->selbg), themes[0].selection_bg);
+    copy_string(ct->selfg, sizeof(ct->selfg), themes[0].selection_fg);
+    for (int i = 0; i < 16; i++)
+        copy_string(ct->pal[i], sizeof(ct->pal[i]), themes[0].palette[i]);
+    int have_dark = -1;
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL)
+        return 0;
+    char line[512];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        trim(line);
+        if (line[0] == '\0' || line[0] == '#' || line[0] == ';' || line[0] == '[')
+            continue;
+        char *eq = strchr(line, '=');
+        if (eq == NULL)
+            continue;
+        *eq = '\0';
+        char *key = line, *val = eq + 1;
+        trim(key);
+        trim(val);
+        if (strcmp(key, "label") == 0 || strcmp(key, "name") == 0) {
+            snprintf(ct->label, sizeof(ct->label), "%.95s", val);
+        } else if (strcmp(key, "fg") == 0) {
+            if (theme_color_ok(val)) copy_string(ct->fg, sizeof(ct->fg), val);
+        } else if (strcmp(key, "bg") == 0) {
+            if (theme_color_ok(val)) copy_string(ct->bg, sizeof(ct->bg), val);
+        } else if (strcmp(key, "cursor") == 0) {
+            if (theme_color_ok(val)) copy_string(ct->cursor, sizeof(ct->cursor), val);
+        } else if (strcmp(key, "selection_bg") == 0) {
+            if (theme_color_ok(val)) copy_string(ct->selbg, sizeof(ct->selbg), val);
+        } else if (strcmp(key, "selection_fg") == 0) {
+            if (theme_color_ok(val)) copy_string(ct->selfg, sizeof(ct->selfg), val);
+        } else if (strncmp(key, "color", 5) == 0 && isdigit((unsigned char)key[5]) &&
+                   key[6] == '\0') {
+            int n = key[5] - '0';
+            if (n >= 0 && n < 16 && theme_color_ok(val))
+                copy_string(ct->pal[n], sizeof(ct->pal[n]), val);
+        } else if (strcmp(key, "dark") == 0) {
+            int b = 0;
+            if (parse_bool(val, &b))
+                have_dark = b;
+        }
+    }
+    fclose(fp);
+    if (ct->label[0] == '\0')
+        snprintf(ct->label, sizeof(ct->label), "%.95s", id);
+    uint32_t bg = color_parse_hex(ct->bg, 0x000000);
+    unsigned r = (bg >> 16) & 255, g = (bg >> 8) & 255, b = bg & 255;
+    int dark = ((r * 299 + g * 587 + b * 114) / 1000) < 128;
+    if (have_dark >= 0)
+        dark = have_dark;
+    ct->t.id = ct->id;
+    ct->t.label = ct->label;
+    ct->t.fg = ct->fg;
+    ct->t.bg = ct->bg;
+    ct->t.cursor = ct->cursor;
+    ct->t.selection_bg = ct->selbg;
+    ct->t.selection_fg = ct->selfg;
+    for (int i = 0; i < 16; i++)
+        ct->t.palette[i] = ct->pal[i];
+    ct->t.dark = dark;
+    g_ncustom++;
+    return 1;
+}
+
+static int
+name_cmp(const void *a, const void *b)
+{
+    return strcmp((const char *)a, (const char *)b);
+}
+
+int
+theme_reload_custom(void)
+{
+    g_ncustom = 0;
+    char dir[640], tdir[700];
+    config_dir(dir, sizeof(dir), 0);
+    snprintf(tdir, sizeof(tdir), "%s/themes", dir);
+    DIR *d = opendir(tdir);
+    if (d == NULL)
+        return 0;
+    static char names[128][64];
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && n < 128) {
+        if (de->d_name[0] == '.')
+            continue;
+        size_t l = strlen(de->d_name);
+        if (l <= 4 || strcmp(de->d_name + l - 4, ".ini") != 0 || l >= 64)
+            continue;
+        snprintf(names[n], sizeof(names[n]), "%.63s", de->d_name);
+        n++;
+    }
+    closedir(d);
+    qsort(names, (size_t)n, sizeof(names[0]), name_cmp);
+    for (int i = 0; i < n; i++) {
+        if (g_ncustom >= CUSTOM_THEMES_MAX)
+            break;
+        char id[32], path[900];
+        size_t l = strlen(names[i]) - 4;
+        snprintf(id, sizeof(id), "%.*s", (int)l, names[i]);
+        snprintf(path, sizeof(path), "%.600s/%.63s", tdir, names[i]);
+        int clash = 0;
+        for (int j = 0; j < N_THEMES; j++) {
+            if (strcmp(themes[j].id, id) == 0)
+                clash = 1;
+        }
+        for (int j = 0; j < g_ncustom; j++) {
+            if (strcmp(g_custom[j].id, id) == 0)
+                clash = 1;
+        }
+        if (clash) {
+            fprintf(stderr, "%s: %s: duplicate theme id '%s', skipped\n", LIGHTTERM_NAME, path, id);
+            continue;
+        }
+        theme_load_file(path, id);
+    }
+    return g_ncustom;
+}
+
+static const struct {
+    const char *name;
+    const char *spec;
+} default_keys[] = {
+    {"new_tab", "ctrl+shift+t"}, {"new_window", "ctrl+shift+n"},
+    {"copy", "ctrl+shift+c"}, {"paste", "ctrl+shift+v"},
+    {"select_all", "ctrl+shift+a"}, {"find", "ctrl+shift+f"},
+    {"clear", "ctrl+shift+k"}, {"hint", "ctrl+shift+u"},
+    {"copy_output", "ctrl+shift+o"}, {"sync_input", "ctrl+shift+m"},
+    {"split_right", "ctrl+shift+r"}, {"split_down", "ctrl+shift+d"},
+    {"close_pane", "ctrl+shift+w"}, {"close_tab", "ctrl+shift+x"},
+    {"close_window", "ctrl+shift+q"},
+    {"focus_left", "ctrl+shift+left"}, {"focus_right", "ctrl+shift+right"},
+    {"focus_up", "ctrl+shift+up"}, {"focus_down", "ctrl+shift+down"},
+    {"prefs", "ctrl+comma"}, {"zoom_in", "ctrl+plus"},
+    {"zoom_in", "ctrl+equal"}, {"zoom_in", "ctrl+shift+plus"},
+    {"zoom_out", "ctrl+minus"}, {"zoom_reset", "ctrl+0"},
+    {"tab_next", "ctrl+page_down"}, {"tab_prev", "ctrl+page_up"},
+    {"pane_narrower", "alt+shift+left"}, {"pane_wider", "alt+shift+right"},
+    {"pane_shorter", "alt+shift+up"}, {"pane_taller", "alt+shift+down"},
+    {"pane_max", "alt+shift+z"}, {"pane_equal", "alt+shift+e"},
+    {"rename_tab", "alt+shift+n"},
+    {"shortcuts", "f1"}, {"fullscreen", "f11"},
+    {"prompt_prev", "alt+page_up"}, {"prompt_next", "alt+page_down"},
+};
+
+#define N_DEFAULT_KEYS ((int)(sizeof(default_keys) / sizeof(default_keys[0])))
+
+static uint32_t
+key_normalize(uint32_t ks)
+{
+    if (ks >= XK_A && ks <= XK_Z)
+        return ks + (XK_a - XK_A);
+    return ks;
+}
+
+const char *
+action_name(int action)
+{
+    for (int i = 0; i < N_DEFAULT_KEYS; i++) {
+        int a = action_from_name(default_keys[i].name);
+        if (a == action)
+            return default_keys[i].name;
+    }
+    return "none";
+}
+
+int
+action_from_name(const char *name)
+{
+    static const char *const names[] = {
+        "none", "new_tab", "new_window", "prefs", "copy", "paste", "select_all",
+        "find", "clear", "split_right", "split_down", "close_pane", "close_tab",
+        "close_window", "zoom_in", "zoom_out", "zoom_reset", "fullscreen",
+        "tab_next", "tab_prev", "focus_left", "focus_right", "focus_up",
+        "focus_down", "shortcuts", "about", "hint", "copy_output", "prompt_prev",
+        "prompt_next", "sync_input", "rename_tab", "pane_max", "pane_equal",
+        "pane_wider", "pane_narrower", "pane_taller", "pane_shorter",
+    };
+    if (name == NULL)
+        return -1;
+    for (int i = 1; i < (int)(sizeof(names) / sizeof(names[0])); i++) {
+        if (strcmp(names[i], name) == 0)
+            return i;
+    }
+    return -1;
+}
+
+int
+keybind_parse(const char *spec, unsigned *mods, uint32_t *keysym, char *norm, size_t n)
+{
+    if (spec == NULL || mods == NULL || keysym == NULL)
+        return 0;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", spec);
+    trim(buf);
+    if (buf[0] == '\0')
+        return 0;
+    unsigned m = 0;
+    char key[48] = "";
+    char *save = NULL;
+    char *tok = strtok_r(buf, "+", &save);
+    while (tok != NULL) {
+        trim(tok);
+        if (tok[0] == '\0') {
+            tok = strtok_r(NULL, "+", &save);
+            continue;
+        }
+        for (char *p = tok; *p != '\0'; p++)
+            *p = (char)tolower((unsigned char)*p);
+        if (strcmp(tok, "ctrl") == 0 || strcmp(tok, "control") == 0) {
+            m |= LT_MOD_CTRL;
+        } else if (strcmp(tok, "shift") == 0) {
+            m |= LT_MOD_SHIFT;
+        } else if (strcmp(tok, "alt") == 0 || strcmp(tok, "meta") == 0) {
+            m |= LT_MOD_ALT;
+        } else if (strcmp(tok, "super") == 0 || strcmp(tok, "win") == 0) {
+            m |= LT_MOD_SUPER;
+        } else {
+            if (key[0] != '\0')
+                return 0;
+            snprintf(key, sizeof(key), "%s", tok);
+        }
+        tok = strtok_r(NULL, "+", &save);
+    }
+    if (key[0] == '\0')
+        return 0;
+    static const struct { const char *name; KeySym ks; } aliases[] = {
+        {"space", XK_space}, {"tab", XK_Tab}, {"enter", XK_Return},
+        {"return", XK_Return}, {"esc", XK_Escape}, {"escape", XK_Escape},
+        {"backspace", XK_BackSpace}, {"delete", XK_Delete}, {"del", XK_Delete},
+        {"insert", XK_Insert}, {"ins", XK_Insert}, {"home", XK_Home},
+        {"end", XK_End}, {"pageup", XK_Page_Up}, {"page_up", XK_Page_Up},
+        {"pagedown", XK_Page_Down}, {"page_down", XK_Page_Down},
+        {"left", XK_Left}, {"right", XK_Right}, {"up", XK_Up}, {"down", XK_Down},
+        {"plus", XK_plus}, {"minus", XK_minus}, {"equal", XK_equal},
+        {"comma", XK_comma}, {"period", XK_period}, {"slash", XK_slash},
+        {"semicolon", XK_semicolon}, {"apostrophe", XK_apostrophe},
+        {"kp_add", XK_KP_Add}, {"kp_subtract", XK_KP_Subtract},
+        {"f1", XK_F1}, {"f2", XK_F2}, {"f3", XK_F3}, {"f4", XK_F4},
+        {"f5", XK_F5}, {"f6", XK_F6}, {"f7", XK_F7}, {"f8", XK_F8},
+        {"f9", XK_F9}, {"f10", XK_F10}, {"f11", XK_F11}, {"f12", XK_F12},
+    };
+    KeySym ks = NoSymbol;
+    const char *canon = key;
+    for (int i = 0; i < (int)(sizeof(aliases) / sizeof(aliases[0])); i++) {
+        if (strcmp(key, aliases[i].name) == 0) {
+            ks = aliases[i].ks;
+            canon = aliases[i].name;
+            break;
+        }
+    }
+    if (ks == NoSymbol) {
+        if (strlen(key) != 1)
+            return 0;
+        ks = (KeySym)(unsigned char)key[0];
+        canon = key;
+        if (ks < 32 || ks > 126)
+            return 0;
+    }
+    *mods = m;
+    *keysym = key_normalize((uint32_t)ks);
+    if (norm != NULL && n > 0) {
+        char out[128];
+        size_t o = 0;
+        out[0] = '\0';
+        if (m & LT_MOD_CTRL) o += (size_t)snprintf(out + o, sizeof(out) - o, "ctrl+");
+        if (m & LT_MOD_SHIFT) o += (size_t)snprintf(out + o, sizeof(out) - o, "shift+");
+        if (m & LT_MOD_ALT) o += (size_t)snprintf(out + o, sizeof(out) - o, "alt+");
+        if (m & LT_MOD_SUPER) o += (size_t)snprintf(out + o, sizeof(out) - o, "super+");
+        snprintf(out + o, sizeof(out) - o, "%s", canon);
+        snprintf(norm, n, "%s", out);
+    }
+    return 1;
+}
+
+static int
+keybind_action_overridden(const Config *cfg, int action)
+{
+    for (int i = 0; i < cfg->nkeys; i++) {
+        if (cfg->keys[i].action == action)
+            return 1;
+    }
+    return 0;
+}
+
+static int
+key_matches(unsigned mods, uint32_t ks, unsigned bmods, uint32_t bks)
+{
+    return mods == bmods && key_normalize(ks) == key_normalize(bks);
+}
+
+int
+keybind_action(const Config *cfg, int shift, int ctrl, int alt, int super, uint32_t keysym)
+{
+    if (cfg == NULL)
+        return -1;
+    unsigned mods = 0;
+    if (ctrl) mods |= LT_MOD_CTRL;
+    if (shift) mods |= LT_MOD_SHIFT;
+    if (alt) mods |= LT_MOD_ALT;
+    if (super) mods |= LT_MOD_SUPER;
+    for (int i = 0; i < cfg->nkeys; i++) {
+        if (key_matches(mods, keysym, cfg->keys[i].mods, cfg->keys[i].keysym))
+            return cfg->keys[i].action;
+    }
+    for (int i = 0; i < N_DEFAULT_KEYS; i++) {
+        int action = action_from_name(default_keys[i].name);
+        if (action < 0 || keybind_action_overridden(cfg, action))
+            continue;
+        unsigned dm = 0;
+        uint32_t dk = 0;
+        if (!keybind_parse(default_keys[i].spec, &dm, &dk, NULL, 0))
+            continue;
+        if (key_matches(mods, keysym, dm, dk))
+            return action;
+    }
+    return -1;
+}
+
+int
+keybind_conflicts(const Config *cfg)
+{
+    if (cfg == NULL)
+        return 0;
+    int conflicts = 0;
+    for (int i = 0; i < cfg->nkeys; i++) {
+        for (int j = 0; j < i; j++) {
+            if (cfg->keys[i].action != cfg->keys[j].action &&
+                key_matches(cfg->keys[i].mods, cfg->keys[i].keysym,
+                            cfg->keys[j].mods, cfg->keys[j].keysym))
+                conflicts++;
+        }
+        for (int d = 0; d < N_DEFAULT_KEYS; d++) {
+            int action = action_from_name(default_keys[d].name);
+            if (action < 0 || action == cfg->keys[i].action ||
+                keybind_action_overridden(cfg, action))
+                continue;
+            unsigned dm = 0;
+            uint32_t dk = 0;
+            if (keybind_parse(default_keys[d].spec, &dm, &dk, NULL, 0) &&
+                key_matches(cfg->keys[i].mods, cfg->keys[i].keysym, dm, dk))
+                conflicts++;
+        }
+    }
+    return conflicts;
+}
+
+void
+config_reset_keybinds(Config *cfg)
+{
+    if (cfg != NULL) {
+        cfg->nkeys = 0;
+        memset(cfg->keys, 0, sizeof(cfg->keys));
+    }
 }
 
 static int
@@ -649,46 +1179,34 @@ config_migrate_dry_run(char *out, size_t outsz)
     return 1;
 }
 
-void
-config_load(Config *cfg)
+static int
+binding_in_use(const Config *cfg, int action, unsigned mods, uint32_t ks)
 {
-    config_set_defaults(cfg);
-
-    char path[700];
-    config_path(path, sizeof(path), 0);
-
-    /* Config v1 saknar version=2: säkerhetskopiera och migrera automatiskt.
-     * Migreringen avbryts om säkerhetskopian eller skrivningen misslyckas. */
-    char *orig = NULL;
-    size_t sz = 0;
-    if (config_read_file(path, &orig, &sz) && !config_text_is_v2(orig)) {
-        char *nw = calloc(1, sz * 2 + 1024);
-        if (nw != NULL) {
-            char report[4096];
-            report[0] = '\0';
-            lt_config_migrate_text(orig, nw, sz * 2 + 1024, report, sizeof(report));
-            char bak[760];
-            snprintf(bak, sizeof(bak), "%s.v1.bak", path);
-            struct stat st;
-            mode_t mode = stat(path, &st) == 0 ? (st.st_mode & 07777) : 0644;
-            if (config_write_atomic(bak, orig, sz, mode) &&
-                config_write_atomic(path, nw, strlen(nw), mode)) {
-                if (report[0] != '\0')
-                    fprintf(stderr, "%s: %s", LIGHTTERM_NAME, report);
-            } else {
-                fprintf(stderr, "%s: warning: could not migrate %s (backup or write failed), keeping the old file\n",
-                        LIGHTTERM_NAME, path);
-            }
-            free(nw);
-        }
+    for (int i = 0; i < cfg->nkeys; i++) {
+        if (cfg->keys[i].action != action &&
+            key_matches(mods, ks, cfg->keys[i].mods, cfg->keys[i].keysym))
+            return 1;
     }
-    free(orig);
+    for (int d = 0; d < N_DEFAULT_KEYS; d++) {
+        int da = action_from_name(default_keys[d].name);
+        if (da < 0 || da == action || keybind_action_overridden(cfg, da))
+            continue;
+        unsigned dm = 0;
+        uint32_t dk = 0;
+        if (keybind_parse(default_keys[d].spec, &dm, &dk, NULL, 0) &&
+            key_matches(mods, ks, dm, dk))
+            return 1;
+    }
+    return 0;
+}
 
+static void
+config_parse_file(Config *cfg, const char *path, const char *label)
+{
+    copy_string(g_warn_name, sizeof(g_warn_name), label);
     FILE *fp = fopen(path, "r");
-    if (fp == NULL) {
-        config_sanitize(cfg);
+    if (fp == NULL)
         return;
-    }
 
     char group[64] = "";
     char line[1024];
@@ -744,6 +1262,28 @@ config_load(Config *cfg)
                 load_bool(lineno, key, val, &cfg->cursor_blink);
             } else if (strcmp(key, "bold_is_bright") == 0) {
                 load_bool(lineno, key, val, &cfg->bold_is_bright);
+            } else if (strcmp(key, "opacity") == 0) {
+                char *ep = NULL;
+                double v = strtod(val, &ep);
+                if (ep != val && ep != NULL && *ep == '\0' && v >= 0.0 && v <= 1.0) {
+                    if (v < 0.3) {
+                        v = 0.3;
+                        config_line_warn(lineno, key, val, "out of range, clamped");
+                    }
+                    cfg->opacity = v;
+                } else {
+                    config_line_warn(lineno, key, val, "invalid value, using default");
+                }
+            } else if (strcmp(key, "ui_scale") == 0) {
+                char *ep = NULL;
+                double v = strtod(val, &ep);
+                if (ep != val && ep != NULL && *ep == '\0' && v >= 0.5 && v <= 3.0) {
+                    cfg->ui_scale = (float)v;
+                } else {
+                    config_line_warn(lineno, key, val, "invalid value, using default");
+                }
+            } else if (strcmp(key, "padding") == 0) {
+                load_int(lineno, key, val, 0, 40, &cfg->padding);
             } else {
                 handled = 0;
             }
@@ -760,6 +1300,15 @@ config_load(Config *cfg)
                 load_bool(lineno, key, val, &cfg->scroll_on_output);
             } else if (strcmp(key, "scroll_on_keystroke") == 0) {
                 load_bool(lineno, key, val, &cfg->scroll_on_keystroke);
+            } else if (strcmp(key, "persistent_sessions") == 0) {
+                load_bool(lineno, key, val, &cfg->persistent_sessions);
+            } else if (strcmp(key, "detach_on_close") == 0) {
+                load_bool(lineno, key, val, &cfg->detach_on_close);
+            } else if (strcmp(key, "term_name") == 0) {
+                if (strlen(val) > 0 && strlen(val) < sizeof(cfg->term_name))
+                    copy_string(cfg->term_name, sizeof(cfg->term_name), val);
+                else
+                    config_line_warn(lineno, key, val, "invalid value, using default");
             } else if (strcmp(key, "shell") == 0) {
                 copy_string(cfg->shell, sizeof(cfg->shell), val);
             } else if (strcmp(key, "editor") == 0) {
@@ -798,6 +1347,38 @@ config_load(Config *cfg)
             } else {
                 handled = 0;
             }
+        } else if (strcmp(group, "keys") == 0) {
+            int action = action_from_name(key);
+            if (action <= 0) {
+                handled = 0;
+            } else {
+                unsigned mods = 0;
+                uint32_t ks = 0;
+                char norm[LT_KEY_SPEC_MAX];
+                if (!keybind_parse(val, &mods, &ks, norm, sizeof(norm))) {
+                    config_line_warn(lineno, key, val, "invalid key binding, skipped");
+                } else if (binding_in_use(cfg, action, mods, ks)) {
+                    config_line_warn(lineno, key, val, "key already bound, skipped");
+                } else {
+                    int found = -1;
+                    for (int i = 0; i < cfg->nkeys; i++) {
+                        if (cfg->keys[i].action == action) {
+                            found = i;
+                            break;
+                        }
+                    }
+                    if (found < 0 && cfg->nkeys < LT_MAX_KEYBINDS)
+                        found = cfg->nkeys++;
+                    if (found >= 0) {
+                        cfg->keys[found].action = action;
+                        cfg->keys[found].mods = mods;
+                        cfg->keys[found].keysym = ks;
+                        copy_string(cfg->keys[found].spec, sizeof(cfg->keys[found].spec), norm);
+                    } else {
+                        config_line_warn(lineno, key, val, "too many key bindings, skipped");
+                    }
+                }
+            }
         } else {
             handled = 0;
         }
@@ -805,6 +1386,80 @@ config_load(Config *cfg)
             config_line_warn(lineno, key, val, "unknown key, skipped");
     }
     fclose(fp);
+}
+
+static void
+config_load_base(Config *cfg)
+{
+    config_set_defaults(cfg);
+    theme_reload_custom();
+
+    char path[700];
+    config_path(path, sizeof(path), 0);
+
+    /* Config v1 saknar version=2: säkerhetskopiera och migrera automatiskt.
+     * Migreringen avbryts om säkerhetskopian eller skrivningen misslyckas. */
+    char *orig = NULL;
+    size_t sz = 0;
+    if (config_read_file(path, &orig, &sz) && !config_text_is_v2(orig)) {
+        char *nw = calloc(1, sz * 2 + 1024);
+        if (nw != NULL) {
+            char report[4096];
+            report[0] = '\0';
+            lt_config_migrate_text(orig, nw, sz * 2 + 1024, report, sizeof(report));
+            char bak[760];
+            snprintf(bak, sizeof(bak), "%s.v1.bak", path);
+            struct stat st;
+            mode_t mode = stat(path, &st) == 0 ? (st.st_mode & 07777) : 0644;
+            if (config_write_atomic(bak, orig, sz, mode) &&
+                config_write_atomic(path, nw, strlen(nw), mode)) {
+                if (report[0] != '\0')
+                    fprintf(stderr, "%s: %s", LIGHTTERM_NAME, report);
+            } else {
+                fprintf(stderr, "%s: warning: could not migrate %s (backup or write failed), keeping the old file\n",
+                        LIGHTTERM_NAME, path);
+            }
+            free(nw);
+        }
+    }
+    free(orig);
+    config_parse_file(cfg, path, "lightterm.ini");
+}
+
+void
+config_load(Config *cfg)
+{
+    g_active_profile[0] = '\0';
+    config_load_base(cfg);
+    config_sanitize(cfg);
+}
+
+void
+config_load_profile(Config *cfg, const char *profile)
+{
+    if (profile == NULL || profile[0] == '\0') {
+        config_load(cfg);
+        return;
+    }
+    if (!config_profile_valid(profile)) {
+        fprintf(stderr, "%s: ogiltigt profilnamn '%s', använder standard\n",
+                LIGHTTERM_NAME, profile);
+        config_load(cfg);
+        return;
+    }
+    copy_string(g_active_profile, sizeof(g_active_profile), profile);
+    config_load_base(cfg);
+    copy_string(cfg->profile, sizeof(cfg->profile), profile);
+    char ppath[700];
+    config_path(ppath, sizeof(ppath), 0);
+    if (access(ppath, R_OK) != 0) {
+        fprintf(stderr, "%s: profil '%s' saknas (%s), använder standard\n",
+                LIGHTTERM_NAME, profile, ppath);
+    } else {
+        char label[160];
+        snprintf(label, sizeof(label), "profiles/%s.ini", profile);
+        config_parse_file(cfg, ppath, label);
+    }
     config_sanitize(cfg);
 }
 
@@ -837,6 +1492,9 @@ config_save(const Config *cfg)
             "cursor_shape=%s\n"
             "cursor_blink=%s\n"
             "bold_is_bright=%s\n"
+            "opacity=%.2f\n"
+            "ui_scale=%.2f\n"
+            "padding=%d\n"
             "\n"
             "[behavior]\n"
             "scrollback=%d\n"
@@ -847,6 +1505,9 @@ config_save(const Config *cfg)
             "scroll_on_keystroke=%s\n"
             "shell=%s\n"
             "editor=%s\n"
+            "term_name=%s\n"
+            "persistent_sessions=%s\n"
+            "detach_on_close=%s\n"
             "allow_osc52=%s\n"
             "osc52_max=%d\n"
             "restore_session=%s\n"
@@ -859,16 +1520,14 @@ config_save(const Config *cfg)
             "window_height=%d\n"
             "\n"
             "[keys]\n"
-            "# egna tangentbindningar (reserverat för 2.2)\n"
-            "\n"
-            "[themes]\n"
-            "# egna teman (reserverat för 2.2)\n",
+            "# egna tangentbindningar, till exempel new_tab=ctrl+alt+t\n",
             tr("# LightTerm – inställningar"),
             tr("# Filen skrivs av programmet. Du kan även redigera den för hand."),
             tr("# Minnesvänligt: håll scrollback måttligt, till exempel 5000 rader."),
             clean.theme, clean.font_family, clean.font_size, clean.cursor_shape,
             clean.cursor_blink ? "true" : "false",
             clean.bold_is_bright ? "true" : "false",
+            clean.opacity, clean.ui_scale, clean.padding,
             clean.scrollback,
             clean.copy_on_select ? "true" : "false",
             clean.audible_bell ? "true" : "false",
@@ -877,6 +1536,9 @@ config_save(const Config *cfg)
             clean.scroll_on_keystroke ? "true" : "false",
             clean.shell,
             clean.editor,
+            clean.term_name,
+            clean.persistent_sessions ? "true" : "false",
+            clean.detach_on_close ? "true" : "false",
             clean.allow_osc52 ? "true" : "false",
             clean.osc52_max,
             clean.restore_session ? "true" : "false",
@@ -884,6 +1546,11 @@ config_save(const Config *cfg)
             clean.visual_bell ? "true" : "false",
             clean.language,
             clean.window_width, clean.window_height);
+    for (int i = 0; i < clean.nkeys; i++) {
+        if (clean.keys[i].spec[0] != '\0')
+            fprintf(fp, "%s=%s\n", action_name(clean.keys[i].action), clean.keys[i].spec);
+    }
+    fprintf(fp, "\n[themes]\n# egna teman ligger som filer i themes/*.ini\n");
     if (fclose(fp) != 0 || rename(tmp, path) != 0) {
         fprintf(stderr, "%s: %s %s: %s\n", LIGHTTERM_NAME,
                 tr("Kunde inte spara inställningarna i"), path, strerror(errno));
@@ -904,11 +1571,17 @@ static const char *const prefs_key_names[] = {
     "cursor_blink",
     "cursor_shape",
     "bold_is_bright",
+    "opacity",
+    "ui_scale",
+    "padding",
     "hyperlinks",
     "scroll_on_output",
     "scroll_on_keystroke",
     "shell",
     "editor",
+    "term_name",
+    "persistent_sessions",
+    "detach_on_close",
     "window_width",
     "window_height",
     "allow_osc52",
@@ -918,6 +1591,102 @@ static const char *const prefs_key_names[] = {
     "visual_bell",
     "language",
 };
+
+/* Tangentbordsnavigering i inställningsdialogen.
+ * 0 tema, 1 skal, 2 redigerare, 3 temafilter, 4 teckensnitt, 5 markörform,
+ * 6 språk, 7 scrollback, 8-18 reglage, 19 OSC 52, 20-21 fönsterstorlek,
+ * 22 återställ, 23 OK, 24 Avbryt.
+ * Returvärde: 0 hanterat, -1 ignorera, 1 spara, 2 stäng, 3 återställ. */
+int
+lt_prefs_key(Config *d, int *focus, int *dd, int *dd_sel, int ks, int shift)
+{
+    (void)dd_sel;
+    if (d == NULL || focus == NULL || dd == NULL)
+        return -1;
+    if (ks == XK_Tab || ks == XK_ISO_Left_Tab) {
+        int dir = (shift || ks == XK_ISO_Left_Tab) ? -1 : 1;
+        *focus += dir;
+        if (*focus < 0) *focus = LT_PREFS_FOCUS_LAST;
+        if (*focus > LT_PREFS_FOCUS_LAST) *focus = 0;
+        *dd = -1;
+        return 0;
+    }
+    int act = (ks == XK_Return || ks == XK_KP_Enter || ks == XK_space);
+    int f = *focus;
+    if (ks == XK_Escape) {
+        if (*dd >= 0) {
+            *dd = -1;
+            return 0;
+        }
+        return 2;
+    }
+    if (f == 0 || f == 4 || f == 5 || f == 6) {
+        if (act || ks == XK_Down || ks == XK_Up) {
+            *dd = f == 0 ? 0 : f == 4 ? 1 : f == 5 ? 2 : 3;
+            return 0;
+        }
+        return -1;
+    }
+    if (f >= 8 && f <= 18) {
+        if (act || ks == XK_Left || ks == XK_Right) {
+            int i = f - 8;
+            int *flag = i == 0 ? &d->cursor_blink : i == 1 ? &d->bold_is_bright :
+                        i == 2 ? &d->copy_on_select : i == 3 ? &d->audible_bell :
+                        i == 4 ? &d->hyperlinks : i == 5 ? &d->scroll_on_output :
+                        i == 6 ? &d->scroll_on_keystroke : i == 7 ? &d->allow_osc52 :
+                        i == 8 ? &d->notifications : i == 9 ? &d->visual_bell :
+                        &d->restore_session;
+            if (act || ks == XK_Right)
+                *flag = !*flag;
+            else
+                *flag = !*flag;
+            return 0;
+        }
+        return -1;
+    }
+    if (ks == XK_Left || ks == XK_Right || act) {
+        int dir = ks == XK_Left ? -1 : ks == XK_Right ? 1 : 0;
+        if (f == 7) {
+            if (dir == 0) dir = 1;
+            d->scrollback += dir * 500;
+            if (d->scrollback < 0) d->scrollback = 0;
+            if (d->scrollback > 200000) d->scrollback = 200000;
+            return 0;
+        }
+        if (f == 19) {
+            if (dir == 0) dir = 1;
+            d->osc52_max += dir * 65536;
+            if (d->osc52_max < 1024) d->osc52_max = 1024;
+            if (d->osc52_max > 16 * 1024 * 1024) d->osc52_max = 16 * 1024 * 1024;
+            return 0;
+        }
+        if (f == 20) {
+            if (dir == 0) dir = 1;
+            d->window_width += dir * 40;
+            if (d->window_width < 420) d->window_width = 420;
+            if (d->window_width > 10000) d->window_width = 10000;
+            return 0;
+        }
+        if (f == 21) {
+            if (dir == 0) dir = 1;
+            d->window_height += dir * 40;
+            if (d->window_height < 280) d->window_height = 280;
+            if (d->window_height > 10000) d->window_height = 10000;
+            return 0;
+        }
+        if (f == 22 && act) {
+            config_set_defaults(d);
+            return 3;
+        }
+        if (f == 23 && act)
+            return 1;
+        if (f == 24 && act)
+            return 2;
+        if (f >= 8 && f <= 21)
+            return 0;
+    }
+    return -1;
+}
 
 int
 lt_prefs_key_count(void)
@@ -981,6 +1750,8 @@ mig_clean(const char *key, const char *val, const Config *d, char *clean, size_t
         {"scroll_on_keystroke", offsetof(Config, scroll_on_keystroke)},
         {"allow_osc52", offsetof(Config, allow_osc52)},
         {"restore_session", offsetof(Config, restore_session)},
+        {"persistent_sessions", offsetof(Config, persistent_sessions)},
+        {"detach_on_close", offsetof(Config, detach_on_close)},
         {"notifications", offsetof(Config, notifications)},
         {"visual_bell", offsetof(Config, visual_bell)},
     };
@@ -1023,6 +1794,45 @@ mig_clean(const char *key, const char *val, const Config *d, char *clean, size_t
         } else {
             *warn = 1;
             snprintf(clean, n, "%d", d->scrollback);
+        }
+        return 1;
+    }
+    if (strcmp(key, "ui_scale") == 0) {
+        char *ep = NULL;
+        double v = strtod(val, &ep);
+        if (ep != val && ep != NULL && *ep == '\0' && v >= 0.5 && v <= 3.0)
+            snprintf(clean, n, "%.2f", v);
+        else {
+            *warn = 1;
+            snprintf(clean, n, "%.2f", d->ui_scale);
+        }
+        return 1;
+    }
+    if (strcmp(key, "padding") == 0) {
+        if (mig_int(val, 0, 10000, &iv)) {
+            if (iv > 40) {
+                iv = 40;
+                *warn = 1;
+            }
+            snprintf(clean, n, "%d", iv);
+        } else {
+            *warn = 1;
+            snprintf(clean, n, "%d", d->padding);
+        }
+        return 1;
+    }
+    if (strcmp(key, "opacity") == 0) {
+        char *ep = NULL;
+        double v = strtod(val, &ep);
+        if (ep != val && ep != NULL && *ep == '\0' && v >= 0.0 && v <= 1.0) {
+            if (v < 0.3) {
+                v = 0.3;
+                *warn = 1;
+            }
+            snprintf(clean, n, "%.2f", v);
+        } else {
+            *warn = 1;
+            snprintf(clean, n, "%.2f", d->opacity);
         }
         return 1;
     }
@@ -1082,6 +1892,22 @@ mig_clean(const char *key, const char *val, const Config *d, char *clean, size_t
         else {
             *warn = 1;
             snprintf(clean, n, "%s", d->cursor_shape);
+        }
+        return 1;
+    }
+    if (strcmp(key, "term_name") == 0) {
+        int ok = val[0] != '\0' && strlen(val) < 64;
+        for (const char *p = val; *p != '\0' && ok; p++) {
+            char c = *p;
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '+'))
+                ok = 0;
+        }
+        if (ok) {
+            snprintf(clean, n, "%s", val);
+        } else {
+            *warn = 1;
+            snprintf(clean, n, "%s", d->term_name);
         }
         return 1;
     }

@@ -1,4 +1,4 @@
-.TH LIGHTTERM 1 "2026-12-29" "LightTerm 2.0.0" "User Commands"
+.TH LIGHTTERM 1 "2026-12-29" "LightTerm 3.0.0" "User Commands"
 .SH NAME
 lightterm \- lightweight terminal for Linux
 .SH SYNOPSIS
@@ -56,6 +56,10 @@ Force a backend instead of choosing from
 Show how an old version 1 configuration would be migrated, with line numbers
 for warnings. The configuration file and any backup file are left unchanged.
 .TP
+.BR \-\-profile " NAME"
+Read the base settings and then override them with
+.IR $XDG_CONFIG_HOME/lightterm/profiles/NAME.ini .
+.TP
 .BR \-h ", " \-\-help
 Show help and exit.
 .TP
@@ -84,7 +88,19 @@ Alt+Page Down to jump between prompts, Ctrl+Shift+O to copy the last command's
 output and inheritance of the shell directory for new tabs. The scripts are
 installed in
 .I $(PREFIX)/share/lightterm/
-and are loaded from the shell's start file, for example:
+for bash, zsh, fish and nushell. Load a script from the shell's start file,
+or run
+.B lightterm --install-integration
+with an optional shell name
+.RB ( bash ,
+.IR zsh ,
+.IR fish ,
+.IR nu ).
+It asks for confirmation, saves
+.IR rc .bak
+and adds nothing when the line is already there.
+.B lightterm --remove-integration
+removes the line. For example:
 .PP
 .nf
 [ -n "$LIGHTTERM" ] && . /usr/local/share/lightterm/lightterm-integration.bash
@@ -98,6 +114,15 @@ Settings. The default location is
 .I $XDG_CONFIG_HOME/lightterm/session
 Saved window, tab, pane layout and working directories for session restore.
 The file is removed when the last window is closed.
+.TP
+.I $XDG_CONFIG_HOME/lightterm/themes/*.ini
+Custom color themes. The file name without
+.I .ini
+is the theme name.
+.TP
+.I $XDG_CONFIG_HOME/lightterm/profiles/*.ini
+Named setting profiles selected with
+.BR \-\-profile .
 .TP
 .I $(PREFIX)/share/lightterm/lightterm-integration.bash
 .TQ
@@ -138,11 +163,81 @@ and
 still work but print a deprecation warning. Old version 1 files are migrated at
 startup, and the original is saved as
 .IR lightterm.ini.v1.bak .
-Invalid values and unknown keys are reported with their line number. The
-interface language is selected with
+Invalid values and unknown keys are reported with their line number. The interface language is selected with
 .I language=auto|en|sv
 .
+.I ui_scale
+(0.5\(en3.0, default 1.0) scales the header, menus, dialogs and search bar
+separately from the terminal font size.
+Tab and Shift+Tab move focus in the preferences dialog; Space and Enter
+activate, Esc closes, and F10 opens the menu.
+.
+The
+.I term_name
+key in the
+.I [behavior]
+section sets the
+.B TERM
+value given to child shells (default
+.IR xterm-256color ).
+The installed terminfo entries are
+.I lightterm
+and
+.IR lightterm-256color .
+.PP
+The
+.I [keys]
+section binds actions to keys, for example
+.I new_tab=ctrl+alt+t
+. Unknown actions, invalid keys and conflicts are skipped with a warning.
+Saving the file applies changes to open windows without a restart. Custom
+themes are read from
+.IR $XDG_CONFIG_HOME/lightterm/themes/*.ini .
+.SH TERMINAL COMPATIBILITY
+LightTerm supports SGR underline styles
+.IR 4:0 " to " 4:5 ,
+SGR 21 and 24, and underline colors with SGR 58 and 59. OSC 4 sets or queries
+palette entries 0\(en15 and OSC 104 resets them to the theme. DECRQSS answers
+queries for SGR (m), cursor style (space q) and scroll region (r).
+XTGETTCAP answers queries for the terminfo capabilities TN, Co, RGB, Su, Ss,
+Smulx and Setulc.
 .SH SEE ALSO
 .BR lightterm-wayland (1)
 .SH AUTHOR
 LightTerm contributors.
+.SH PERSISTENT SESSIONS
+Persistent sessions are on by default. A per-user server in
+.IR $XDG_RUNTIME_DIR
+(or a private directory under /tmp) owns the shells over a Unix socket with
+mode 0600 and a peer user ID check. Closing a window detaches it and all
+shells, tabs and panes keep running. New tabs and panes get their own server
+sessions and the tab and pane layout is restored on attach. Closing a tab or
+pane explicitly ends only that pane. With
+.I detach_on_close=false
+closing a window ends all panes in it.
+.TP
+.BR \-\-no\-session
+Disable persistent sessions for this start.
+.TP
+.BR \-\-experimental\-session
+Force a persistent session start, also with a command.
+.TP
+.BR sessions
+List persistent sessions.
+.TP
+.BR attach " NAME"
+Open a window on session NAME.
+.TP
+.BR detach " NAME"
+Detach windows from session NAME without ending it.
+.TP
+.BR kill " NAME"
+End session NAME.
+.PP
+Session names, sizes, working directories, pane groups and layout (tabs,
+splits, active tab and pane) are stored in
+.IR $XDG_STATE_HOME/lightterm/sessions.state
+and restored after a server restart. The server exits when no client and no
+session remain. If its socket is removed or replaced, or after an unexpected
+shutdown, it exits without writing the state file; only a normal exit with
+no sessions left clears it.

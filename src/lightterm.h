@@ -17,7 +17,7 @@
 #include <time.h>
 
 #define LIGHTTERM_NAME "LightTerm"
-#define LIGHTTERM_VERSION "2.0.0"
+#define LIGHTTERM_VERSION "3.0.0"
 #define LIGHTTERM_APP_ID "se.lightterm.LightTerm"
 
 /* En färgpalett för terminalen. Alla färger är strängar i formatet #rrggbb. */
@@ -32,6 +32,34 @@ typedef struct {
     const char *palette[16];
     int dark;
 } Theme;
+
+/* Åtgärder som kan styras med tangentbordet. */
+enum {
+    A_NONE = 0, A_NEW_TAB, A_NEW_WINDOW, A_PREFS, A_COPY, A_PASTE, A_SELECT_ALL,
+    A_FIND, A_CLEAR, A_SPLIT_R, A_SPLIT_D, A_CLOSE_PANE, A_CLOSE_TAB, A_CLOSE_WIN,
+    A_ZOOM_IN, A_ZOOM_OUT, A_ZOOM_RESET, A_FULLSCREEN, A_TAB_NEXT, A_TAB_PREV,
+    A_FOCUS_L, A_FOCUS_R, A_FOCUS_U, A_FOCUS_D, A_SHORTCUTS, A_ABOUT,
+    A_HINT, A_COPY_OUTPUT, A_PROMPT_PREV, A_PROMPT_NEXT, A_SYNC_INPUT,
+    A_RENAME_TAB, A_PANE_MAX, A_PANE_EQUAL, A_PANE_WIDER, A_PANE_NARROWER,
+    A_PANE_TALLER, A_PANE_SHORTER,
+    A_COUNT
+};
+
+#define LT_MAX_KEYBINDS 64
+#define LT_KEY_SPEC_MAX 48
+enum {
+    LT_MOD_CTRL = 1,
+    LT_MOD_SHIFT = 2,
+    LT_MOD_ALT = 4,
+    LT_MOD_SUPER = 8,
+};
+
+typedef struct {
+    int action;
+    unsigned mods;
+    uint32_t keysym;
+    char spec[LT_KEY_SPEC_MAX];
+} LtKeyBind;
 
 /* Alla inställningar. Strukturen innehåller inga pekare och kan kopieras rakt. */
 typedef struct {
@@ -57,6 +85,15 @@ typedef struct {
     int notifications;    /* skicka OSC 9/777 till skrivbordet när fönstret inte har fokus */
     int visual_bell;      /* visuell klocka i stället för ljud */
     char language[8];     /* auto, en eller sv */
+    double opacity;       /* 0.3–1.0, 1.0 = ogenomskinlig */
+    double ui_scale;      /* 0.5–3.0, skalar gränssnittet, standard 1.0 */
+    int padding;          /* inre marginal i pixlar, standard 8 */
+    char term_name[64];   /* TERM till barnskal, standard xterm-256color */
+    int persistent_sessions; /* 1 = starta beständiga sessioner automatiskt */
+    int detach_on_close;     /* 1 = stäng fönstret utan att avsluta sessionen */
+    char profile[64];     /* aktiv profil, tom = standard */
+    LtKeyBind keys[LT_MAX_KEYBINDS]; /* egna tangentbindningar */
+    int nkeys;
 } Config;
 
 /* i18n.c */
@@ -64,8 +101,28 @@ void i18n_init(const char *setting);
 const char *tr(const char *sv);
 int i18n_is_sv(void);
 
+/* session.c */
+#define SESS_NAME_MAX 64
+#define SESS_MAX_MEMBERS 32
+#define SESS_LAYOUT_MAX (64u * 1024u)
+int session_ensure_server(void);
+void session_server_run(void);
+int session_bridge(const char *name);
+int session_bridge_args(const char *name, char *const args[]);
+int session_list_cmd(void);
+int session_kill_cmd(const char *name);
+int session_detach_cmd(const char *name);
+int session_name_valid(const char *name);
+int session_layout_set(const char *base, const char *data, size_t len);
+char *session_layout_get(const char *base, char members[][SESS_NAME_MAX], int max_members,
+                         int *nmembers);
+int session_new_pane_name(const char *base, char *out, size_t outsz);
+int session_kill_pane(const char *name);
+
 /* config.c */
 void config_set_defaults(Config *cfg);
+#define LT_PREFS_FOCUS_LAST 24
+int lt_prefs_key(Config *d, int *focus, int *dd, int *dd_sel, int ks, int shift);
 int lt_prefs_key_count(void);
 const char *lt_prefs_key_at(int i);
 long long lt_now_ms(void);
@@ -75,24 +132,40 @@ void lt_notify(const char *title, const char *body);
 int config_deprecation_count(void);
 int lt_config_migrate_text(const char *v1, char *out, size_t outsz, char *report, size_t reportsz);
 void config_load(Config *cfg);
+void config_load_profile(Config *cfg, const char *profile);
 int config_save(const Config *cfg);
+int config_profile_valid(const char *name);
+const char *config_active_profile(void);
+const char *config_active_path(void);
+long long config_file_mtime_ns(void);
 const Theme *theme_get(const char *id);
 int theme_count(void);
 const Theme *theme_at(int index);
 int theme_is_dark(const Theme *theme);
+int theme_reload_custom(void);
+int theme_filter_count(const char *query);
+int theme_filter_at(const char *query, int index);
 uint32_t color_parse_hex(const char *hex, uint32_t fallback);
+const char *action_name(int action);
+int action_from_name(const char *name);
+int keybind_parse(const char *spec, unsigned *mods, uint32_t *keysym, char *norm, size_t n);
+int keybind_action(const Config *cfg, int shift, int ctrl, int alt, int super, uint32_t keysym);
+int keybind_conflicts(const Config *cfg);
+void config_reset_keybinds(Config *cfg);
 
 /* ------------------------------------------------------------------------- */
 /* Terminalkärna (term.c)                                                    */
 /* ------------------------------------------------------------------------- */
 
-/* En teckencell. 8 byte per cell gör scrollback mycket minnesbillig. */
+/* En teckencell. 12 byte per cell håller scrollback minnesbillig. */
 typedef struct {
     uint32_t ch;    /* Unicode-kodpunkt, 0 = tom */
     uint8_t fg;     /* index i Term.colors */
     uint8_t bg;     /* index i Term.colors */
-    uint8_t flags;  /* F_* */
+    uint16_t flags; /* F_* */
     uint8_t link;   /* hyperlänk (OSC 8): index i Term.uris, 0 = ingen */
+    uint8_t ulstyle;/* 0 rakt, 1 dubbelt, 2 vågigt, 3 streckat, 4 streck */
+    uint8_t ulcolor;/* index i Term.colors när F_ULCOLOR är satt */
 } Cell;
 
 enum {
@@ -104,6 +177,7 @@ enum {
     F_STRIKE = 32,
     F_WIDE = 64,     /* första cellen i ett brett tecken */
     F_CONT = 128,    /* andra cellen i ett brett tecken */
+    F_ULCOLOR = 256, /* understrykningsfärg i Cell.ulcolor */
 };
 
 enum {
@@ -120,6 +194,17 @@ typedef struct {
     int start;        /* fysiskt index för logisk rad 0 */
     int count;        /* antal rader (historik + skärm) */
 } Buf;
+
+/* En bild placerad på en logisk rad och kolumn i huvudbufferten. */
+typedef struct TermImage {
+    int id;
+    int w, h;        /* bildens pixelstorlek */
+    int col;         /* ankarkolumn i terminalceller */
+    long line;       /* ankrad logisk rad i huvudbufferten */
+    size_t bytes;
+    unsigned char *rgba;
+    struct TermImage *next;
+} TermImage;
 
 /* Tangent- och musmodifierare till term_key/term_mouse. */
 enum { TM_SHIFT = 1, TM_CTRL = 2, TM_ALT = 4 };
@@ -138,7 +223,9 @@ typedef struct Term {
     int top, bottom;             /* rullningsområde, 0-baserat och inklusive */
 
     /* Aktuella attribut */
-    uint8_t fg, bg, flags;
+    uint8_t fg, bg;
+    uint16_t flags;
+    uint8_t ulstyle, ulcolor;
 
     /* Lägen */
     int autowrap, origin, insert_mode, lnm;
@@ -159,11 +246,14 @@ typedef struct Term {
 
     /* Sparad markör (DECSC) */
     int s_cx, s_cy;
-    uint8_t s_fg, s_bg, s_flags;
+    uint8_t s_fg, s_bg;
+    uint16_t s_flags;
+    uint8_t s_ulstyle, s_ulcolor;
     int s_origin, s_autowrap, s_valid;
 
     /* Färger: 0-15 palett, 16 standard-fg, 17 standard-bg, 18- egna */
     uint32_t colors[COLOR_TABLE];
+    uint32_t default_colors[16]; /* temats palett för OSC 104 */
     int ncolors;
 
     /* Tolkare */
@@ -172,6 +262,7 @@ typedef struct Term {
     int p_inter;
     int nparams;
     int params[24];
+    int p_sub[24];
     int cur_val, cur_digits;
     char *osc;
     int osc_len;
@@ -206,6 +297,9 @@ typedef struct Term {
     int title_dirty;
     int bell;
     int notify_pending;
+    int prompt_state;   /* OSC 133: 0 okänd, 1 vid prompt, 2 kommando körs */
+    int last_exit;      /* status från OSC 133;D */
+    int cmd_done_pending; /* visa bakgrundsnotis när kommandot klart */
     char notify_title[128];
     char notify_body[256];
     int exited;
@@ -213,6 +307,7 @@ typedef struct Term {
     int fd;
     pid_t pid;
     char title[256];
+    char term_name[64]; /* TERM-värde till barnskal, standard xterm-256color */
 
     /* Scrollback: trimmade rader, komprimering när fönstret är stilla */
     Cell *scratch;      /* tillfällig rad när en trimmad/komprimerad rad läses */
@@ -232,6 +327,22 @@ typedef struct Term {
     char *clip_req;
     int clip_req_len;
     int clip_req_sel;   /* 0 = CLIPBOARD, 1 = PRIMARY */
+
+    /* Inline-bilder (Sixel och Kitty) */
+    TermImage *images;
+    size_t image_bytes;
+    int next_image_id;
+
+    /* Strängbuffert för DCS/APC (Sixel, Kitty, DECRQSS m.m.) */
+    char *str;
+    int str_len, str_cap;
+    unsigned char str_kind;
+    int str_drop;
+
+    /* Kitty-bilder som skickas i delar */
+    unsigned char *kit_raw;
+    size_t kit_len, kit_cap;
+    int kit_fmt, kit_w, kit_h, kit_more;
 } Term;
 
 /* Livscykel */
@@ -318,12 +429,25 @@ int lt_editor_args(char *editor, const char *path, int line, int col, char *plus
                    char *plus2, size_t p2sz, char **argv, int max);
 int lt_tab_layout(const int *want, int n, int avail, int active, int *first, int *widths);
 int lt_term_busy(Term *t);
+int lt_term_working(Term *t);
 void lt_pct_encode(const char *s, char *out, size_t outsz);
 void lt_pct_decode(const char *s, char *out, size_t outsz);
 
 /* Inbyggda emoji-bilder (emoji.c) */
 int lt_emoji_art(uint32_t cp, const char *const **rows);
 uint32_t lt_emoji_pixel(char c);
+
+/* Inline-bilder (image.c och term.c) */
+int lt_image_decode_sixel(const char *data, size_t len, int *w, int *h,
+                          unsigned char **rgba, size_t maxbytes);
+int lt_image_decode_png(const unsigned char *data, size_t len, int *w, int *h,
+                        unsigned char **rgba, size_t maxbytes);
+int lt_image_decode_kitty_raw(int fmt, int w, int h, const unsigned char *data, size_t len,
+                              int *ow, int *oh, unsigned char **rgba, size_t maxbytes);
+TermImage *term_image_list(const Term *t);
+int term_image_count(const Term *t);
+size_t term_image_bytes(const Term *t);
+void term_image_clear(Term *t);
 
 /* ------------------------------------------------------------------------- */
 /* Gränssnitt (ui.c) och programstart (main.c)                               */
@@ -360,7 +484,10 @@ typedef struct App {
     char sock_path[256];
     int sig_pipe[2];
     struct { char *cwd; char **argv; } pending_init;
+    char self_path[PATH_MAX];
     int session_loading, session_dirty;
+    long long cfg_mtime;
+    long long cfg_check_ms;
     int running;
 } App;
 

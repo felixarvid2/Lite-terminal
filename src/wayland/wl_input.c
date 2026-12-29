@@ -669,8 +669,8 @@ menu_key(WlWin *w, KeySym ks)
         menu_close(w);
         return;
     }
-    if (ks == XK_Down || ks == XK_Up) {
-        int dir = ks == XK_Down ? 1 : -1;
+    if (ks == XK_Down || ks == XK_Up || ks == XK_Tab || ks == XK_ISO_Left_Tab) {
+        int dir = (ks == XK_Down || ks == XK_Tab) ? 1 : -1;
         int cur = w->menu_hover;
         for (int step = 0; step < w->nmenu; step++) {
             cur += dir;
@@ -726,6 +726,8 @@ prefs_open(WlWin *w)
     w->shell_len = (int)strlen(w->shell_edit);
     snprintf(w->editor_edit, sizeof(w->editor_edit), "%s", w->draft.editor);
     w->editor_len = (int)strlen(w->editor_edit);
+    w->theme_filter[0] = '\0';
+    w->theme_filter_len = 0;
     w->prefs_dd = -1;
     w->prefs_focus = 0;
     w->popup = 0;
@@ -796,7 +798,7 @@ wl_pane_tree_busy(WlPane *p)
         return 0;
     if (p->split)
         return wl_pane_tree_busy(p->a) || wl_pane_tree_busy(p->b);
-    return p->term != NULL && lt_term_busy(&p->term->term);
+    return p->term != NULL && lt_term_working(&p->term->term);
 }
 
 static void
@@ -1000,6 +1002,71 @@ hit_rect(int x, int y, int rx, int ry, int rw, int rh)
     return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
 }
 
+static int
+wl_prefs_dd_count(WlWin *w)
+{
+    if (w->prefs_dd == 0) return theme_filter_count(w->theme_filter);
+    if (w->prefs_dd == 1) return wl_font_family_count();
+    return 3;
+}
+
+static int
+wl_prefs_dd_current(WlWin *w)
+{
+    Config *d = &w->draft;
+    if (w->prefs_dd == 0) {
+        int n = theme_filter_count(w->theme_filter);
+        for (int i = 0; i < n; i++) {
+            const Theme *th = theme_at(theme_filter_at(w->theme_filter, i));
+            if (th != NULL && strcmp(th->id, d->theme) == 0)
+                return i;
+        }
+        return 0;
+    }
+    if (w->prefs_dd == 1) {
+        int n = wl_font_family_count();
+        for (int i = 0; i < n; i++)
+            if (strcmp(wl_font_family_at(i), d->font_family) == 0)
+                return i;
+        return 0;
+    }
+    if (w->prefs_dd == 2)
+        return wl_cursor_shape_index(d->cursor_shape);
+    return wl_language_index(d->language);
+}
+
+static void
+wl_prefs_dd_apply(WlWin *w, int idx)
+{
+    Config *d = &w->draft;
+    if (idx < 0 || idx >= wl_prefs_dd_count(w))
+        return;
+    if (w->prefs_dd == 0) {
+        const Theme *th = theme_at(theme_filter_at(w->theme_filter, idx));
+        if (th != NULL)
+            snprintf(d->theme, sizeof(d->theme), "%s", th->id);
+    } else if (w->prefs_dd == 1) {
+        const char *fam = wl_font_family_at(idx);
+        if (fam != NULL && fam[0] != '\0')
+            snprintf(d->font_family, sizeof(d->font_family), "%s", fam);
+    } else if (w->prefs_dd == 2) {
+        static const char *const cur_ids[3] = {"block", "ibeam", "underline"};
+        if (idx >= 0 && idx < 3)
+            snprintf(d->cursor_shape, sizeof(d->cursor_shape), "%s", cur_ids[idx]);
+    } else if (idx >= 0 && idx < 3) {
+        snprintf(d->language, sizeof(d->language), "%s", wl_language_id(idx));
+    }
+    w->dirty = 1;
+}
+
+static void
+wl_prefs_dd_open(WlWin *w, int dd)
+{
+    w->prefs_dd = dd;
+    w->prefs_dd_sel = wl_prefs_dd_current(w);
+    w->dirty = 1;
+}
+
 static void
 prefs_click(WlWin *w, int x, int y)
 {
@@ -1012,49 +1079,36 @@ prefs_click(WlWin *w, int x, int y)
         wl_dropdown_geom(w, items, &n, &dx, &dy, &dw);
         if (hit_rect(x, y, dx, dy, dw, n * 22)) {
             int idx = (y - dy) / 22;
-            if (w->prefs_dd == 0) {
-                const Theme *th = theme_at(idx);
-                if (th != NULL)
-                    snprintf(d->theme, sizeof(d->theme), "%s", th->id);
-            } else if (w->prefs_dd == 1) {
-                const char *fam = wl_font_family_at(idx);
-                if (fam != NULL && fam[0] != '\0')
-                    snprintf(d->font_family, sizeof(d->font_family), "%s", fam);
-            } else if (w->prefs_dd == 2) {
-                static const char *const cur_ids[3] = {"block", "ibeam", "underline"};
-                if (idx >= 0 && idx < 3)
-                    snprintf(d->cursor_shape, sizeof(d->cursor_shape), "%s", cur_ids[idx]);
-            } else {
-                if (idx >= 0 && idx < 3)
-                    snprintf(d->language, sizeof(d->language), "%s", wl_language_id(idx));
-            }
+            wl_prefs_dd_apply(w, idx);
         }
         w->prefs_dd = -1;
         w->dirty = 1;
         return;
     }
-    if (hit_rect(x, y, L.theme_x, L.theme_y, L.theme_w, L.theme_h)) {
-        w->prefs_dd = 0;
-        w->prefs_focus = 0;
+    if (hit_rect(x, y, L.filter_x, L.filter_y, L.filter_w, L.filter_h)) {
+        w->prefs_focus = 3;
+        w->prefs_dd = -1;
         w->dirty = 1;
+        return;
+    }
+    if (hit_rect(x, y, L.theme_x, L.theme_y, L.theme_w, L.theme_h)) {
+        w->prefs_focus = 0;
+        wl_prefs_dd_open(w, 0);
         return;
     }
     if (hit_rect(x, y, L.font_x, L.font_y, L.font_w, L.font_h)) {
-        w->prefs_dd = 1;
-        w->prefs_focus = 0;
-        w->dirty = 1;
+        w->prefs_focus = 4;
+        wl_prefs_dd_open(w, 1);
         return;
     }
     if (hit_rect(x, y, L.cur_x, L.cur_y, L.cur_w, L.cur_h)) {
-        w->prefs_dd = 2;
-        w->prefs_focus = 0;
-        w->dirty = 1;
+        w->prefs_focus = 5;
+        wl_prefs_dd_open(w, 2);
         return;
     }
     if (hit_rect(x, y, L.lang_x, L.lang_y, L.lang_w, L.lang_h)) {
-        w->prefs_dd = 3;
-        w->prefs_focus = 0;
-        w->dirty = 1;
+        w->prefs_focus = 6;
+        wl_prefs_dd_open(w, 3);
         return;
     }
     if (hit_rect(x, y, L.size_minus_x, L.size_y, L.size_btn, 24)) {
@@ -1195,9 +1249,17 @@ overlay_click(WlWin *w, int button, int x, int y)
 static void
 overlay_key(WlWin *w, KeySym ks, const char *buf, int ulen, int shift, int ctrl, int alt)
 {
-    (void)shift;
     if (w->overlay == OV_PASTE_CONFIRM) {
-        if (ks == XK_Return || ks == XK_KP_Enter || ks == XK_y || ks == XK_Y)
+        if (ks == XK_Tab || ks == XK_ISO_Left_Tab || ks == XK_Left || ks == XK_Right) {
+            w->paste_focus = !w->paste_focus;
+            w->dirty = 1;
+            return;
+        }
+        if (ks == XK_Return || ks == XK_KP_Enter || ks == XK_space) {
+            wl_win_paste_confirm(w, w->paste_focus);
+            return;
+        }
+        if (ks == XK_y || ks == XK_Y)
             wl_win_paste_confirm(w, 1);
         else if (ks == XK_Escape || ks == XK_n || ks == XK_N)
             wl_win_paste_confirm(w, 0);
@@ -1266,18 +1328,87 @@ overlay_key(WlWin *w, KeySym ks, const char *buf, int ulen, int shift, int ctrl,
         return;
     }
     if (w->overlay == OV_PREFS) {
-        if (ks == XK_Escape) {
-            overlay_close(w);
+        if (w->prefs_dd >= 0) {
+            if (ks == XK_Escape || ks == XK_Tab || ks == XK_ISO_Left_Tab) {
+                w->prefs_dd = -1;
+                w->dirty = 1;
+                return;
+            }
+            if (ks == XK_Down || ks == XK_Up) {
+                int n = wl_prefs_dd_count(w);
+                if (n > 0) {
+                    w->prefs_dd_sel += ks == XK_Down ? 1 : -1;
+                    if (w->prefs_dd_sel < 0) w->prefs_dd_sel = n - 1;
+                    if (w->prefs_dd_sel >= n) w->prefs_dd_sel = 0;
+                }
+                w->dirty = 1;
+                return;
+            }
+            if (ks == XK_Return || ks == XK_KP_Enter || ks == XK_space) {
+                wl_prefs_dd_apply(w, w->prefs_dd_sel);
+                w->prefs_dd = -1;
+                w->dirty = 1;
+                return;
+            }
+            return;
+        }
+        if (ks == XK_Escape || ks == XK_Tab || ks == XK_ISO_Left_Tab) {
+            int r = lt_prefs_key(&w->draft, &w->prefs_focus, &w->prefs_dd,
+                                 &w->prefs_dd_sel, ks, shift);
+            if (r == 2) overlay_close(w);
+            else w->dirty = 1;
+            return;
+        }
+        if (w->prefs_focus < 1 || w->prefs_focus > 3) {
+            int r = lt_prefs_key(&w->draft, &w->prefs_focus, &w->prefs_dd,
+                                 &w->prefs_dd_sel, ks, shift);
+            if (r == 1) prefs_commit(w);
+            else if (r == 2) overlay_close(w);
+            else if (r == 3) {
+                snprintf(w->shell_edit, sizeof(w->shell_edit), "%s", w->draft.shell);
+                w->shell_len = (int)strlen(w->shell_edit);
+                snprintf(w->editor_edit, sizeof(w->editor_edit), "%s", w->draft.editor);
+                w->editor_len = (int)strlen(w->editor_edit);
+                w->dirty = 1;
+            } else if (r == 0) {
+                if (w->prefs_dd >= 0)
+                    w->prefs_dd_sel = wl_prefs_dd_current(w);
+                w->dirty = 1;
+            }
             return;
         }
         if (ks == XK_Return || ks == XK_KP_Enter) {
             prefs_commit(w);
             return;
         }
-        if (ks == XK_Tab) {
-            w->prefs_focus = w->prefs_focus == 0 ? 1 : w->prefs_focus == 1 ? 2 : 0;
-            w->prefs_dd = -1;
-            w->dirty = 1;
+        if (w->prefs_focus == 3) {
+            if (ks == XK_BackSpace) {
+                if (w->theme_filter_len > 0) {
+                    w->theme_filter_len--;
+                    while (w->theme_filter_len > 0 &&
+                           ((unsigned char)w->theme_filter[w->theme_filter_len] & 0xC0) == 0x80)
+                        w->theme_filter_len--;
+                    w->theme_filter[w->theme_filter_len] = '\0';
+                    w->dirty = 1;
+                }
+                return;
+            }
+            if (ctrl && (ks == XK_a || ks == XK_A || ks == XK_u || ks == XK_U)) {
+                w->theme_filter_len = 0;
+                w->theme_filter[0] = '\0';
+                w->dirty = 1;
+                return;
+            }
+            if (ctrl || alt)
+                return;
+            if (ulen > 0) {
+                if (w->theme_filter_len + ulen < (int)sizeof(w->theme_filter)) {
+                    memcpy(w->theme_filter + w->theme_filter_len, buf, (size_t)ulen);
+                    w->theme_filter_len += ulen;
+                    w->theme_filter[w->theme_filter_len] = '\0';
+                    w->dirty = 1;
+                }
+            }
             return;
         }
         if (w->prefs_focus == 1) {
@@ -1352,62 +1483,12 @@ overlay_key(WlWin *w, KeySym ks, const char *buf, int ulen, int shift, int ctrl,
 static int
 wl_shortcut(WlWin *w, KeySym ks, int shift, int ctrl, int alt)
 {
-    if (ctrl && shift && !alt) {
-        switch (ks) {
-        case XK_t: case XK_T: wl_do_action(w, A_NEW_TAB); return 1;
-        case XK_n: case XK_N: wl_do_action(w, A_NEW_WINDOW); return 1;
-        case XK_c: case XK_C: wl_do_action(w, A_COPY); return 1;
-        case XK_v: case XK_V: wl_do_action(w, A_PASTE); return 1;
-        case XK_a: case XK_A: wl_do_action(w, A_SELECT_ALL); return 1;
-        case XK_f: case XK_F: wl_do_action(w, A_FIND); return 1;
-        case XK_k: case XK_K: wl_do_action(w, A_CLEAR); return 1;
-        case XK_u: case XK_U: wl_do_action(w, A_HINT); return 1;
-        case XK_o: case XK_O: wl_do_action(w, A_COPY_OUTPUT); return 1;
-        case XK_m: case XK_M: wl_do_action(w, A_SYNC_INPUT); return 1;
-        case XK_r: case XK_R: wl_do_action(w, A_SPLIT_R); return 1;
-        case XK_d: case XK_D: wl_do_action(w, A_SPLIT_D); return 1;
-        case XK_w: case XK_W: wl_do_action(w, A_CLOSE_PANE); return 1;
-        case XK_x: case XK_X: wl_do_action(w, A_CLOSE_TAB); return 1;
-        case XK_q: case XK_Q: wl_do_action(w, A_CLOSE_WIN); return 1;
-        case XK_Left: wl_do_action(w, A_FOCUS_L); return 1;
-        case XK_Right: wl_do_action(w, A_FOCUS_R); return 1;
-        case XK_Up: wl_do_action(w, A_FOCUS_U); return 1;
-        case XK_Down: wl_do_action(w, A_FOCUS_D); return 1;
-        default: break;
-        }
-    }
-    if (ctrl && !alt) {
-        switch (ks) {
-        case XK_comma: wl_do_action(w, A_PREFS); return 1;
-        case XK_plus: case XK_equal: case XK_KP_Add: wl_do_action(w, A_ZOOM_IN); return 1;
-        case XK_minus: case XK_KP_Subtract: wl_do_action(w, A_ZOOM_OUT); return 1;
-        case XK_0: wl_do_action(w, A_ZOOM_RESET); return 1;
-        case XK_Page_Down: wl_do_action(w, A_TAB_NEXT); return 1;
-        case XK_Page_Up: wl_do_action(w, A_TAB_PREV); return 1;
-        default: break;
-        }
-    }
-    if (alt && shift && !ctrl) {
-        switch (ks) {
-        case XK_Left: wl_do_action(w, A_PANE_NARROWER); return 1;
-        case XK_Right: wl_do_action(w, A_PANE_WIDER); return 1;
-        case XK_Up: wl_do_action(w, A_PANE_SHORTER); return 1;
-        case XK_Down: wl_do_action(w, A_PANE_TALLER); return 1;
-        case XK_z: case XK_Z: wl_do_action(w, A_PANE_MAX); return 1;
-        case XK_e: case XK_E: wl_do_action(w, A_PANE_EQUAL); return 1;
-        case XK_n: case XK_N: wl_do_action(w, A_RENAME_TAB); return 1;
-        default: break;
-        }
+    int action = keybind_action(&w->app->config, shift, ctrl, alt, 0, (uint32_t)ks);
+    if (action >= 0) {
+        wl_do_action(w, action);
+        return 1;
     }
     if (!ctrl && !alt) {
-        if (ks == XK_F1 && !shift) {
-            wl_do_action(w, A_SHORTCUTS);
-            return 1;
-        }
-        if (ks == XK_F11 && !shift) {
-            wl_do_action(w, A_FULLSCREEN);
-            return 1;
-        }
         if (ks == XK_F3) {
             if (w->search_visible)
                 wl_search_step(w, shift);
@@ -1419,14 +1500,6 @@ wl_shortcut(WlWin *w, KeySym ks, int shift, int ctrl, int alt)
             wl_search_hide(w);
             return 1;
         }
-    }
-    if (alt && !ctrl && !shift && ks == XK_Page_Up) {
-        wl_do_action(w, A_PROMPT_PREV);
-        return 1;
-    }
-    if (alt && !ctrl && !shift && ks == XK_Page_Down) {
-        wl_do_action(w, A_PROMPT_NEXT);
-        return 1;
     }
     if (alt && !ctrl && !shift && ks >= XK_1 && ks <= XK_9) {
         wl_select_tab(w, (int)(ks - XK_1));
@@ -1574,6 +1647,10 @@ wl_win_key(WlWin *w, KeySym ks, const char *buf, int ulen, int shift, int ctrl, 
     }
     if (w->popup) {
         menu_key(w, ks);
+        return;
+    }
+    if (ks == XK_F10 && !ctrl && !alt) {
+        menu_open(w, 0, 0, 0);
         return;
     }
     if (w->hint_mode) {
@@ -2182,6 +2259,7 @@ wl_pty_read(WlApp *app, WlTerm *t)
 {
     char buf[16384];
     int rounds = 0;
+    /* Högst 64 kB per varv så inmatning hinner emellan. */
     for (;;) {
         ssize_t n = read(t->term.fd, buf, sizeof(buf));
         if (n > 0) {
@@ -2200,6 +2278,16 @@ wl_pty_read(WlApp *app, WlTerm *t)
                 if (app->config.notifications && !visible)
                     lt_notify(t->term.notify_title, t->term.notify_body);
             }
+            if (t->term.cmd_done_pending) {
+                t->term.cmd_done_pending = 0;
+                if (app->config.notifications && !visible) {
+                    char nb[96];
+                    snprintf(nb, sizeof(nb),
+                             i18n_is_sv() ? "Kommandot klart, status %d" : "Command finished, status %d",
+                             t->term.last_exit);
+                    lt_notify(t->term.title[0] != '\0' ? t->term.title : LIGHTTERM_NAME, nb);
+                }
+            }
             if (t->term.bell) {
                 if (app->config.visual_bell) {
                     w->bell_until = (long long)lt_now_ms() + 150;
@@ -2215,7 +2303,7 @@ wl_pty_read(WlApp *app, WlTerm *t)
             if (app->config.scroll_on_output && t->term.view_off > 0)
                 t->term.view_off = 0;
             w->dirty = 1;
-            if (++rounds >= 64)
+            if (++rounds >= 4)
                 return 0;
             continue;
         }

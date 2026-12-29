@@ -1,5 +1,9 @@
 # LightTerm roadmap to 3.0.0
 
+Status: 3.0.0 is released. All releases through 3.0.0 are done; see
+`docs/releases/` for the release notes. The stretch goal (SSH attach) is
+not included.
+
 This roadmap describes the planned releases from 1.2.0 to 3.0.0. Versions
 follow semantic versioning: the 1.x line adds features without breaking
 settings or command-line use, while 2.0.0 and 3.0.0 are major releases

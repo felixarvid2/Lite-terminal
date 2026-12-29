@@ -1,4 +1,4 @@
-.TH LIGHTTERM-WAYLAND 1 "2026-12-29" "LightTerm 2.0.0" "User Commands"
+.TH LIGHTTERM-WAYLAND 1 "2026-12-29" "LightTerm 3.0.0" "User Commands"
 .SH NAME
 lightterm-wayland \- launcher alias for the Wayland backend of LightTerm
 .SH SYNOPSIS
@@ -60,6 +60,10 @@ Do not restore the previous session. A fresh window is opened instead.
 .B \-\-migrate\-config
 Show how an old version 1 configuration would be migrated, with line numbers
 for warnings. The configuration file and any backup file are left unchanged.
+.TP
+.BR \-\-profile " NAME"
+Read the base settings and then override them with
+.IR $XDG_CONFIG_HOME/lightterm/profiles/NAME.ini .
 .TP
 .BR \-h ", " \-\-help
 Show help and exit.
@@ -158,6 +162,14 @@ Settings, shared with the X11 backend.
 Saved window, tab, pane layout and working directories for session restore,
 shared with the X11 backend.
 .TP
+.I $XDG_CONFIG_HOME/lightterm/themes/*.ini
+Custom color themes, shared with the X11 backend.
+.TP
+.I $XDG_CONFIG_HOME/lightterm/profiles/*.ini
+Named setting profiles selected with
+.BR \-\-profile ,
+shared with the X11 backend.
+.TP
 .I $(PREFIX)/share/lightterm/lightterm-integration.bash
 .TQ
 .I $(PREFIX)/share/lightterm/lightterm-integration.zsh
@@ -173,3 +185,38 @@ small test compositor in
 It has not yet been verified on a full desktop compositor.
 .SH AUTHOR
 LightTerm contributors.
+.SH PERSISTENT SESSIONS
+Persistent sessions are on by default. A per-user server in
+.IR $XDG_RUNTIME_DIR
+(or a private directory under /tmp) owns the shells over a Unix socket with
+mode 0600 and a peer user ID check. Closing a window detaches it and all
+shells, tabs and panes keep running. New tabs and panes get their own server
+sessions and the tab and pane layout is restored on attach. Closing a tab or
+pane explicitly ends only that pane. With
+.I detach_on_close=false
+closing a window ends all panes in it.
+.TP
+.BR \-\-no\-session
+Disable persistent sessions for this start.
+.TP
+.BR \-\-experimental\-session
+Force a persistent session start, also with a command.
+.TP
+.BR sessions
+List persistent sessions.
+.TP
+.BR attach " NAME"
+Open a window on session NAME.
+.TP
+.BR detach " NAME"
+Detach windows from session NAME without ending it.
+.TP
+.BR kill " NAME"
+End session NAME.
+.PP
+Session names, sizes, working directories, pane groups and layout are stored
+in
+.I $XDG_STATE_HOME/lightterm/sessions.state
+and restored after a server restart. If its socket is removed or replaced, or
+after an unexpected shutdown, the server exits without writing the state
+file; only a normal exit with no sessions left clears it.

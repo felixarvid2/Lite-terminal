@@ -577,6 +577,61 @@ test_emoji_art(void)
 
 
 static void
+test_inline_images(void)
+{
+    Term t;
+    term_init(&t, 20, 4, 10);
+    /* Sixel: två röda pixlar (två kolumner, sex rader). */
+    feed(&t, "\x1bPq#0;2;100;0;0#0~~\x1b\\");
+    CHECK(term_image_count(&t) == 1);
+    TermImage *im = term_image_list(&t);
+    CHECK(im != NULL && im->w == 2 && im->h == 6);
+    if (im != NULL) {
+        CHECK(im->rgba[0] == 255 && im->rgba[1] == 0 && im->rgba[2] == 0 && im->rgba[3] == 255);
+    }
+    /* Kitty råformat RGB 2x2. */
+    feed(&t, "\x1b_Ga=T,f=24,s=2,v=2;/wAAAP8AAAD/////\x1b\\");
+    CHECK(term_image_count(&t) == 2);
+    im = term_image_list(&t);
+    CHECK(im != NULL && im->id == 2 && im->w == 2 && im->h == 2 && im->bytes == 16);
+    if (im != NULL) {
+        CHECK(im->rgba[0] == 255 && im->rgba[1] == 0 && im->rgba[2] == 0 && im->rgba[3] == 255);
+        CHECK(im->rgba[4] == 0 && im->rgba[5] == 255 && im->rgba[6] == 0);
+        CHECK(im->rgba[12] == 255 && im->rgba[13] == 255 && im->rgba[14] == 255);
+    }
+    /* Kitty PNG och delade meddelanden. */
+    feed(&t, "\x1b_Ga=T,f=100,m=1;");
+    feed(&t, "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ");
+    feed(&t, "\x1b\\");
+    CHECK(term_image_count(&t) == 2);
+    feed(&t, "\x1b_Gm=0;");
+    feed(&t, "AAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==");
+    feed(&t, "\x1b\\");
+    CHECK(term_image_count(&t) == 3);
+    im = term_image_list(&t);
+    CHECK(im != NULL && im->w == 1 && im->h == 1 && im->rgba[0] == 255 &&
+          im->rgba[1] == 0 && im->rgba[2] == 0 && im->rgba[3] == 255);
+    CHECK(term_image_bytes(&t) == 48 + 16 + 4);
+    /* Bilden följer med scrollback och tas bort när raden lämnar historiken. */
+    t.scrollback = 0;
+    term_set_scrollback(&t, 0);
+    t.cx = 0;
+    feed(&t, "\r\n");
+    feed(&t, "\r\n");
+    feed(&t, "\r\n");
+    feed(&t, "\r\n");
+    feed(&t, "\r\n");
+    CHECK(term_image_count(&t) == 0);
+    CHECK(term_image_bytes(&t) == 0);
+    /* Fientlig och för stor data ger inga bilder och inga läckor. */
+    feed(&t, "\x1bPq#0;2;100;0;0#0!999999~\x1b\\");
+    feed(&t, "\x1b_Ga=T,f=24,s=99999,v=99999;AAAA\x1b\\");
+    feed(&t, "\x1b_Ga=T,f=100;notbase64!!\x1b\\");
+    CHECK(term_image_count(&t) == 0);
+    term_free(&t);
+}
+
+static void
 test_block_selection(void)
 {
     Term t;
@@ -869,6 +924,71 @@ test_notifications(void)
     rmdir(dir);
 }
 
+static void
+test_underline_queries(void)
+{
+    Term t;
+    term_init(&t, 30, 5, 10);
+    term_set_theme(&t, theme_get("dark"));
+    feed(&t, "\x1b[4:3mA\x1b[4:0mB\x1b[4:5;58:5:2mC\x1b[58:2::10:20:30mD\x1b[59mE\x1b[21mF");
+    Cell *l = term_line(&t, 0);
+    CHECK(l != NULL);
+    CHECK((l[0].flags & F_UNDER) != 0 && l[0].ulstyle == 2);
+    CHECK((l[1].flags & F_UNDER) == 0 && l[1].ulstyle == 0);
+    CHECK((l[2].flags & F_UNDER) != 0 && l[2].ulstyle == 4);
+    CHECK((l[2].flags & F_ULCOLOR) != 0 && l[2].ulcolor == 2);
+    CHECK((l[3].flags & F_ULCOLOR) != 0 && t.colors[l[3].ulcolor] == 0x0A141E);
+    CHECK((l[4].flags & F_ULCOLOR) == 0);
+    CHECK((l[5].flags & F_UNDER) != 0 && l[5].ulstyle == 1);
+
+    uint32_t old1 = t.colors[1];
+    t.out_len = 0;
+    feed(&t, "\x1b]4;1;#ff0000;2;rgb:00/ff/00;3;rgb:0/0/f\x07");
+    CHECK(t.colors[1] == 0xFF0000 && t.colors[2] == 0x00FF00 && t.colors[3] == 0x0000FF);
+    feed(&t, "\x1b]4;1;?\x07");
+    CHECK(t.out != NULL && memmem(t.out, (size_t)t.out_len, "\x1b]4;1;rgb:ffff/0000/0000", 24) != NULL);
+    feed(&t, "\x1b]104;1\x07");
+    CHECK(t.colors[1] == old1 && t.colors[2] == 0x00FF00);
+    feed(&t, "\x1b]104\x07");
+    CHECK(t.colors[2] == t.default_colors[2] && t.colors[3] == t.default_colors[3]);
+    feed(&t, "\x1b]4;bad;notacolor;99;#ffffff\x07");
+
+    t.out_len = 0;
+    feed(&t, "\x1b[1;4:3;31m\x1bP$qm\x1b\\");
+    CHECK(memmem(t.out, (size_t)t.out_len, "\x1bP1$r0", 6) != NULL);
+    CHECK(memmem(t.out, (size_t)t.out_len, ";4:3", 4) != NULL);
+    CHECK(memmem(t.out, (size_t)t.out_len, "\x1bP1$r0", 6) != NULL);
+    CHECK(memmem(t.out, (size_t)t.out_len, ";31m", 4) != NULL);
+    t.out_len = 0;
+    feed(&t, "\x1b[4 q\x1bP$q q\x1b\\");
+    CHECK(memmem(t.out, (size_t)t.out_len, "\x1bP1$r4 q\x1b\\", 10) != NULL);
+    t.out_len = 0;
+    feed(&t, "\x1bP$qZZ\x1b\\");
+    CHECK(memmem(t.out, (size_t)t.out_len, "\x1bP0$r", 5) != NULL);
+    t.out_len = 0;
+    feed(&t, "\x1bP+q544e\x1b\\");
+    CHECK(memmem(t.out, (size_t)t.out_len, "\x1bP1+r544e=787465726d2d323536636f6c6f72", 38) != NULL);
+    t.out_len = 0;
+    feed(&t, "\x1bP+q436f;5a5a\x1b\\");
+    CHECK(memmem(t.out, (size_t)t.out_len, "1+r436f=323536", 14) != NULL);
+    CHECK(memmem(t.out, (size_t)t.out_len, "0+r5a5a", 7) != NULL);
+    t.out_len = 0;
+    feed(&t, "\x1bP+qzz\x1b\\");
+    CHECK(t.out_len == 0);
+
+    /* OSC 133: prompt- och kommandoläge med utgångsstatus. */
+    CHECK(t.prompt_state == 0 && t.last_exit == 0);
+    feed(&t, "\x1b]133;A\x07");
+    CHECK(t.prompt_state == 1);
+    feed(&t, "\x1b]133;C\x07");
+    CHECK(t.prompt_state == 2);
+    feed(&t, "\x1b]133;D;7\x07");
+    CHECK(t.prompt_state == 1 && t.last_exit == 7 && t.cmd_done_pending == 1);
+    feed(&t, "\x1b]133;D\x07");
+    CHECK(t.last_exit == 0);
+    term_free(&t);
+}
+
 int
 main(void)
 {
@@ -891,11 +1011,13 @@ main(void)
     test_key_protocols();
     test_osc52_stream();
     test_emoji_art();
+    test_inline_images();
     test_block_selection();
     test_search_count();
     test_editor_links();
     test_tab_layout();
     test_notifications();
+    test_underline_queries();
     if (g_fail > 0) {
         fprintf(stderr, "%d av %d kontroller misslyckades\n", g_fail, g_run);
         return 1;

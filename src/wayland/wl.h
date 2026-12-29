@@ -71,16 +71,6 @@ typedef struct WlLinkHint {
     char label[4];
 } WlLinkHint;
 
-enum {
-    A_NONE = 0, A_NEW_TAB, A_NEW_WINDOW, A_PREFS, A_COPY, A_PASTE, A_SELECT_ALL,
-    A_FIND, A_CLEAR, A_SPLIT_R, A_SPLIT_D, A_CLOSE_PANE, A_CLOSE_TAB, A_CLOSE_WIN,
-    A_ZOOM_IN, A_ZOOM_OUT, A_ZOOM_RESET, A_FULLSCREEN, A_TAB_NEXT, A_TAB_PREV,
-    A_FOCUS_L, A_FOCUS_R, A_FOCUS_U, A_FOCUS_D, A_SHORTCUTS, A_ABOUT,
-    A_HINT, A_COPY_OUTPUT, A_PROMPT_PREV, A_PROMPT_NEXT, A_SYNC_INPUT,
-    A_RENAME_TAB, A_PANE_MAX, A_PANE_EQUAL, A_PANE_WIDER, A_PANE_NARROWER,
-    A_PANE_TALLER, A_PANE_SHORTER,
-};
-
 enum { OV_NONE = 0, OV_PREFS, OV_SHORTCUTS, OV_ABOUT, OV_PASTE_CONFIRM, OV_RENAME, OV_CLOSE_CONFIRM };
 enum { DRAG_NONE = 0, DRAG_SELECT, DRAG_DIVIDER, DRAG_SCROLL, DRAG_TAB };
 
@@ -114,6 +104,8 @@ typedef struct WlPrefsLayout {
     int osc_minus_x, osc_val_x, osc_val_w, osc_plus_x, osc_y;
     int win_minus_x, win_plus_x, win_val_x, win_val_w, win_w_y, win_h_y;
     int reset_x, reset_y, reset_w, reset_h;
+    int filter_x, filter_y, filter_w, filter_h;
+    int preview_x, preview_y, preview_w, preview_h;
 } WlPrefsLayout;
 
 typedef struct WlPasteLayout {
@@ -159,6 +151,7 @@ struct WlTerm {
     WlPane *pane;
     Term term;
     char cwd[PATH_MAX];
+    char sess[SESS_NAME_MAX]; /* sessionspanelens namn, tom för lokal panel */
 };
 
 struct WlPane {
@@ -214,6 +207,7 @@ struct WlWin {
     int cw, ch, asc;
     WlTab *tabs, *active_tab, *last_tab;
     WlTerm *active;
+    char session[SESS_NAME_MAX]; /* beständig session, tom för vanligt fönster */
 
     /* Sökfält */
     int search_visible, search_focus;
@@ -255,9 +249,13 @@ struct WlWin {
     int overlay;
     Config draft;
     int prefs_dd;
+    int prefs_dd_sel;
     int prefs_focus;
+    int paste_focus;
     char shell_edit[512];
     int shell_len;
+    char theme_filter[64];
+    int theme_filter_len;
 
     /* Inklistring av flera rader */
     char *paste_buf;
@@ -358,10 +356,15 @@ struct WlApp {
 
     int listen_fd;
     char sock_path[256];
+    char self_path[PATH_MAX];
 
     /* Startargument från wl_main.c */
     const char *start_cwd;
     char **start_cmd;
+
+    /* Live-omladdning av lightterm.ini */
+    long long cfg_mtime;
+    uint64_t cfg_check_ms;
 };
 
 /* wl_gfx.c */
@@ -371,6 +374,7 @@ int wl_font_load(WlApp *app, WlFont *f, const char *family, int px);
 void wl_font_free(WlFont *f);
 uint32_t wl_rgb_mix(uint32_t a, uint32_t b, double t);
 void wl_fill(WlWin *w, int x, int y, int ww, int hh, uint32_t rgb);
+void wl_fill_alpha(WlWin *w, int x, int y, int ww, int hh, uint32_t rgb, double alpha);
 void wl_disc(WlWin *w, int cx, int cy, int r, uint32_t rgb);
 int wl_text_w(WlWin *w, const WlFont *f, int bold, const char *s, int len);
 void wl_draw_text(WlWin *w, const WlFont *f, int bold, int italic, uint32_t rgb, int x,

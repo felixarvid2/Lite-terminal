@@ -137,7 +137,7 @@ wait "$PID" 2>/dev/null
 # 4. Återställ sessionen: starta utan kommando, kontrollera att delningen finns kvar
 if [ -f "$SESSION" ]; then
     BEFORE=$(cat "$SESSION")
-    "$BIN" >/dev/null 2>&1 &
+    "$BIN" --no-session >/dev/null 2>&1 &
     PID=$!
     if WID=$(wait_window 40); then
         sleep 1.0
@@ -256,6 +256,140 @@ if WID=$(wait_window 40); then
 fi
 kill -9 "$PID" 2>/dev/null
 wait "$PID" 2>/dev/null
+
+# 7. Beständiga sessioner i X11: nya flikar och paneler följer med efter stäng
+# och attach. Riktiga LightTerm-fönster mot Xvfb; servern äger alla panel-PTY:er.
+export XDG_STATE_HOME=$TMP/state
+mkdir -p "$XDG_STATE_HOME"
+ST=$XDG_STATE_HOME/lightterm/sessions.state
+cat > "$HOME/tt.sh" <<'TT'
+printf '\033]0;%s\007' "$1"
+TT
+
+x11_sess_open() {
+    "$BIN" attach xflow -e sh >/dev/null 2>&1 &
+    XPID=$!
+    if ! WID=$(wait_window "${1:-40}"); then
+        kill -9 "$XPID" 2>/dev/null
+        wait "$XPID" 2>/dev/null
+        return 1
+    fi
+    xdotool windowfocus --sync "$WID" 2>/dev/null || xdotool windowfocus "$WID" 2>/dev/null
+    sleep 0.8
+    return 0
+}
+
+x11_sess_close() {
+    xdotool key --clearmodifiers ctrl+shift+q
+    for _ in $(seq 1 40); do kill -0 "$XPID" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$XPID" 2>/dev/null; then
+        kill -9 "$XPID" 2>/dev/null
+        wait "$XPID" 2>/dev/null
+        return 1
+    fi
+    wait "$XPID" 2>/dev/null
+    return 0
+}
+
+x11_sess_title() {
+    xdotool getwindowname "$WID" 2>/dev/null
+}
+
+x11_sess_set_title() {
+    xdotool type --delay 20 --clearmodifiers "sh $HOME/tt.sh $1"
+    xdotool key Return
+    sleep 0.7
+}
+
+x11_sess_expect() {
+    local what=$1 want=$2 got
+    got=$(x11_sess_title)
+    case "$got" in
+    *"$want"*) pass "$what" ;;
+    *) fail "$what: väntade '$want', fick '$got'" ;;
+    esac
+}
+
+rm -f "$ST"
+if x11_sess_open 40; then
+    x11_sess_set_title BASEONE
+    x11_sess_expect "X11 session: flik 1" 'BASEONE'
+    xdotool key --clearmodifiers ctrl+shift+t
+    sleep 0.6
+    x11_sess_set_title TABTWO
+    x11_sess_expect "X11 session: ny flik" 'TABTWO'
+    xdotool key --clearmodifiers ctrl+shift+r
+    sleep 0.6
+    x11_sess_set_title SPLITONE
+    x11_sess_expect "X11 session: ny panel" 'SPLITONE'
+    sleep 0.4
+    NS=$(grep -c '^S ' "$ST" 2>/dev/null || true)
+    NL=$(grep -c '^L xflow ' "$ST" 2>/dev/null || true)
+    [ "$NS" = "3" ] && pass "X11 session: 3 paneler i tillståndet" || fail "X11 session: väntade 3 paneler, fick $NS"
+    [ "$NL" = "1" ] && pass "X11 session: layout sparas" || fail "X11 session: layout saknas i tillståndet"
+    PIDS=$(grep '^S ' "$ST" | awk '{print $4}' | tr '\n' ' ')
+    x11_sess_close && pass "X11 session: stängning avslutade fönstret" || fail "X11 session: stängning avslutade inte fönstret"
+    sleep 0.3
+    NS=$(grep -c '^S ' "$ST" 2>/dev/null || true)
+    PIDS2=$(grep '^S ' "$ST" | awk '{print $4}' | tr '\n' ' ')
+    [ "$NS" = "3" ] && [ "$PIDS2" = "$PIDS" ] && pass "X11 session: stängning behåller panelerna" || \
+        fail "X11 session: stängning ändrade tillståndet ($NS paneler)"
+    if x11_sess_open 40; then
+        x11_sess_expect "X11 attach: aktiv panel" 'SPLITONE'
+        xdotool key --clearmodifiers ctrl+Prior
+        sleep 0.6
+        x11_sess_expect "X11 attach: flik 1" 'BASEONE'
+        xdotool key --clearmodifiers ctrl+Next
+        sleep 0.6
+        x11_sess_expect "X11 attach: flik 2" 'SPLITONE'
+        xdotool mousemove 150 150 click 1
+        sleep 0.6
+        x11_sess_expect "X11 attach: delad panel" 'TABTWO'
+        x11_sess_set_title RESTORED
+        x11_sess_expect "X11 attach: skalet lever" 'RESTORED'
+        x11_sess_close
+        # Serveravslut: borttagen socket får inte skriva över tillståndet.
+        BEFORE=$(cat "$ST" 2>/dev/null)
+        rm -f "$XDG_RUNTIME_DIR"/lightterm-session-*.sock
+        sleep 2.2
+        AFTER=$(cat "$ST" 2>/dev/null)
+        [ -n "$BEFORE" ] && [ "$AFTER" = "$BEFORE" ] && pass "X11 serveravslut behåller tillståndet" || \
+            fail "X11 serveravslut: tillståndet ändrades"
+        if x11_sess_open 60; then
+            x11_sess_set_title NEW1
+            x11_sess_expect "X11 återställning: aktiv panel" 'NEW1'
+            xdotool key --clearmodifiers ctrl+Prior
+            sleep 0.6
+            x11_sess_set_title NEW2
+            x11_sess_expect "X11 återställning: flik 1" 'NEW2'
+            xdotool key --clearmodifiers ctrl+Next
+            sleep 0.6
+            x11_sess_expect "X11 återställning: flik 2" 'NEW1'
+            xdotool mousemove 150 150 click 1
+            sleep 0.6
+            x11_sess_set_title NEW3
+            x11_sess_expect "X11 återställning: vänster skal" 'NEW3'
+            NS=$(grep -c '^S ' "$ST" 2>/dev/null || true)
+            [ "$NS" = "3" ] && pass "X11 återställning: 3 paneler" || fail "X11 återställning: väntade 3 paneler, fick $NS"
+            x11_sess_close
+        fi
+        "$BIN" kill xflow >/dev/null 2>&1 && pass "X11 session: kill" || fail "X11 session: kill"
+    fi
+fi
+
+# Session commands (kräver ingen skärm)
+OUT=$("$BIN" sessions 2>/dev/null)
+case "$OUT" in *"No sessions"*) pass "sessions utan server" ;; *) fail "sessions utan server: $OUT" ;; esac
+DISPLAY= "$BIN" attach smoke-sess >/dev/null 2>&1 || true
+sleep 0.3
+SO=$(stat -c '%a' "$XDG_RUNTIME_DIR"/lightterm-session-*.sock 2>/dev/null | head -n1)
+[ "$SO" = "600" ] && pass "sessionssocket 0600" || fail "sessionssocket rättighet: $SO"
+(printf 'echo SMOKE_SESSION_OK\n'; sleep 0.4) |
+    timeout 2 "$BIN" --session-bridge smoke-sess >"$TMP/sess.out" 2>&1 || true
+grep -aq "SMOKE_SESSION_OK" "$TMP/sess.out" && pass "session bridge" || fail "session bridge"
+"$BIN" sessions 2>/dev/null | grep -q "smoke-sess" && pass "sessions listar" || fail "sessions listar inte"
+"$BIN" detach smoke-sess >/dev/null 2>&1 && pass "detach" || fail "detach"
+"$BIN" kill smoke-sess >/dev/null 2>&1 && pass "kill" || fail "kill"
 
 if [ "$FAILS" -gt 0 ]; then
     echo "smoke: $FAILS fel" >&2

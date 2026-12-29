@@ -44,6 +44,7 @@ test_defaults(void)
     CHECK(strcmp(c.language, "auto") == 0);
     CHECK(strcmp(c.cursor_shape, "block") == 0);
     CHECK(c.window_width == 980 && c.window_height == 620);
+    CHECK(c.opacity == 1.0 && c.padding == 8);
 }
 
 static void
@@ -128,15 +129,23 @@ test_load_save(void)
     CHECK(c.scroll_on_output == 1 && c.scroll_on_keystroke == 0);
     CHECK(strcmp(c.shell, "/bin/dash") == 0);
     CHECK(strcmp(c.editor, "/usr/bin/vim -f") == 0);
+    CHECK(strcmp(c.term_name, "xterm-256color") == 0);
     CHECK(c.allow_osc52 == 1 && c.restore_session == 0);
     CHECK(strcmp(c.language, "sv") == 0);
     CHECK(c.window_width == 420 && c.window_height == 10000);
 
     /* Ogiltigt språk och tema faller tillbaka */
-    CHECK(write_text(path, "[appearance]\ntheme=nope\n[behavior]\nlanguage=de\n"));
+    CHECK(write_text(path, "[appearance]\ntheme=nope\n[behavior]\nlanguage=de\nterm_name=lightterm-256color\n"));
     config_load(&c);
     CHECK(strcmp(c.theme, "dark") == 0);
     CHECK(strcmp(c.language, "auto") == 0);
+    CHECK(strcmp(c.term_name, "lightterm-256color") == 0);
+    CHECK(write_text(path, "[behavior]\nterm_name=bad name!\n"));
+    config_load(&c);
+    CHECK(strcmp(c.term_name, "xterm-256color") == 0);
+    CHECK(write_text(path, "[behavior]\nterm_name=\n"));
+    config_load(&c);
+    CHECK(strcmp(c.term_name, "xterm-256color") == 0);
 
     /* Spara och läs tillbaka */
     config_set_defaults(&c);
@@ -144,6 +153,7 @@ test_load_save(void)
     c.allow_osc52 = 1;
     c.restore_session = 0;
     snprintf(c.language, sizeof(c.language), "en");
+    snprintf(c.term_name, sizeof(c.term_name), "lightterm-256color");
     c.scrollback = 4321;
     CHECK(config_save(&c) == 1);
     Config d;
@@ -151,6 +161,7 @@ test_load_save(void)
     CHECK(strcmp(d.theme, "gruvbox-dark") == 0);
     CHECK(d.allow_osc52 == 1 && d.restore_session == 0);
     CHECK(strcmp(d.language, "en") == 0);
+    CHECK(strcmp(d.term_name, "lightterm-256color") == 0);
     CHECK(d.scrollback == 4321);
     FILE *fp = fopen(path, "r");
     CHECK(fp != NULL);
@@ -162,6 +173,7 @@ test_load_save(void)
         CHECK(strstr(buf, "allow_osc52=true") != NULL);
         CHECK(strstr(buf, "restore_session=false") != NULL);
         CHECK(strstr(buf, "language=en") != NULL);
+        CHECK(strstr(buf, "term_name=lightterm-256color") != NULL);
     }
     unlink(path);
     rmdir(ldir);
@@ -203,10 +215,31 @@ test_i18n(void)
 static void
 test_prefs_keys(void)
 {
-    CHECK(lt_prefs_key_count() == 22);
+    CHECK(lt_prefs_key_count() == 28);
     CHECK(strcmp(lt_prefs_key_at(0), "theme") == 0);
-    CHECK(lt_prefs_key_at(21) != NULL);
-    CHECK(lt_prefs_key_at(22) == NULL);
+    CHECK(lt_prefs_key_at(27) != NULL);
+    CHECK(lt_prefs_key_at(28) == NULL);
+    {
+        Config p;
+        config_set_defaults(&p);
+        int focus = 0, dd = -1, dsel = 0;
+        CHECK(lt_prefs_key(&p, &focus, &dd, &dsel, XK_Tab, 0) == 0 && focus == 1);
+        CHECK(lt_prefs_key(&p, &focus, &dd, &dsel, XK_ISO_Left_Tab, 1) == 0 && focus == 0);
+        CHECK(lt_prefs_key(&p, &focus, &dd, &dsel, XK_space, 0) == 0 && dd == 0);
+        dd = -1;
+        focus = 8;
+        CHECK(p.cursor_blink == 1);
+        CHECK(lt_prefs_key(&p, &focus, &dd, &dsel, XK_space, 0) == 0 && p.cursor_blink == 0);
+        focus = 7;
+        int sb = p.scrollback;
+        CHECK(lt_prefs_key(&p, &focus, &dd, &dsel, XK_Left, 0) == 0 && p.scrollback == sb - 500);
+        focus = 23;
+        CHECK(lt_prefs_key(&p, &focus, &dd, &dsel, XK_Return, 0) == 1);
+        focus = 24;
+        CHECK(lt_prefs_key(&p, &focus, &dd, &dsel, XK_space, 0) == 2);
+        focus = 22;
+        CHECK(lt_prefs_key(&p, &focus, &dd, &dsel, XK_Return, 0) == 3);
+    }
 
     char dir[] = "/tmp/lt-cfgkeys-XXXXXX";
     CHECK(mkdtemp(dir) != NULL);
@@ -419,6 +452,113 @@ test_migration_and_deprecation(void)
     CHECK(strstr(dry, "Ingen konfigurationsfil") != NULL);
 }
 
+static void
+test_profiles_keys_themes(void)
+{
+    char tmpl[] = "/tmp/lt-22-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    if (dir == NULL)
+        return;
+    setenv("XDG_CONFIG_HOME", dir, 1);
+    char ldir[512], tdir[600], pdir[600];
+    snprintf(ldir, sizeof(ldir), "%s/lightterm", dir);
+    snprintf(tdir, sizeof(tdir), "%s/themes", ldir);
+    snprintf(pdir, sizeof(pdir), "%s/profiles", ldir);
+    mkdir(ldir, 0700);
+    mkdir(tdir, 0700);
+    mkdir(pdir, 0700);
+    char tpath[700], path[700], ppath[700];
+    snprintf(tpath, sizeof(tpath), "%s/ocean.ini", tdir);
+    snprintf(path, sizeof(path), "%s/lightterm.ini", ldir);
+    snprintf(ppath, sizeof(ppath), "%s/work.ini", pdir);
+    CHECK(write_text(tpath,
+                     "label=Ocean\nbg=#001122\nfg=#eeffdd\ndark=true\ncolor0=#010203\ncolor15=#f0f0f0\n"));
+    CHECK(write_text(path,
+                     "version=2\n[appearance]\ntheme=ocean\nfont_size=14\n"
+                     "[keys]\nnew_tab=ctrl+alt+t\ncopy=ctrl+alt+t\n"
+                     "not_an_action=ctrl+x\nzoom_out=inte+giltig\n"));
+    CHECK(write_text(ppath,
+                     "version=2\n[appearance]\ntheme=light\nfont_size=18\n"
+                     "[keys]\nnew_tab=ctrl+t\n"));
+
+    CHECK(config_profile_valid("work") == 1);
+    CHECK(config_profile_valid("../evil") == 0);
+    CHECK(config_profile_valid("a/b") == 0);
+    Config c;
+    config_load(&c);
+    CHECK(theme_count() == 20);
+    const Theme *o = theme_get("ocean");
+    CHECK(strcmp(o->id, "ocean") == 0);
+    CHECK(strcmp(o->label, "Ocean") == 0);
+    CHECK(strcmp(o->bg, "#001122") == 0);
+    CHECK(strcmp(o->palette[0], "#010203") == 0);
+    CHECK(strcmp(theme_at(19)->id, "ocean") == 0);
+    CHECK(strcmp(c.theme, "ocean") == 0 && c.font_size == 14);
+    CHECK(c.nkeys == 1);
+    CHECK(c.keys[0].action == A_NEW_TAB && strcmp(c.keys[0].spec, "ctrl+alt+t") == 0);
+    CHECK(keybind_conflicts(&c) == 0);
+    CHECK(keybind_action(&c, 0, 1, 1, 0, 't') == A_NEW_TAB);
+    CHECK(keybind_action(&c, 1, 1, 0, 0, 't') == -1);
+    CHECK(keybind_action(&c, 1, 1, 0, 0, 'c') == A_COPY);
+    unsigned km = 0;
+    uint32_t kk = 0;
+    char norm[LT_KEY_SPEC_MAX];
+    CHECK(keybind_parse("Ctrl+Shift+Page_Up", &km, &kk, norm, sizeof(norm)) == 1);
+    CHECK(km == (LT_MOD_CTRL | LT_MOD_SHIFT) && kk == (uint32_t)XK_Page_Up);
+    CHECK(strcmp(norm, "ctrl+shift+page_up") == 0);
+    CHECK(keybind_parse("ctrl+", &km, &kk, norm, sizeof(norm)) == 0);
+    CHECK(keybind_parse("ctrl+nonsense", &km, &kk, norm, sizeof(norm)) == 0);
+
+    config_load_profile(&c, "work");
+    CHECK(strcmp(c.profile, "work") == 0);
+    CHECK(strcmp(c.theme, "light") == 0 && c.font_size == 18);
+    CHECK(c.nkeys == 1 && c.keys[0].action == A_NEW_TAB &&
+          strcmp(c.keys[0].spec, "ctrl+t") == 0);
+    CHECK(keybind_action(&c, 0, 1, 0, 0, 't') == A_NEW_TAB);
+    CHECK(config_save(&c) == 1);
+    char buf[4096] = "";
+    FILE *fp = fopen(ppath, "r");
+    if (fp != NULL) {
+        size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+        buf[n] = '\0';
+        fclose(fp);
+    }
+    CHECK(strstr(buf, "new_tab=ctrl+t") != NULL);
+    config_load_profile(&c, "work");
+    CHECK(c.font_size == 18 && c.nkeys == 1);
+    config_reset_keybinds(&c);
+    CHECK(c.nkeys == 0);
+    CHECK(keybind_action(&c, 1, 1, 0, 0, 't') == A_NEW_TAB);
+    config_load_profile(&c, "../evil");
+    CHECK(c.profile[0] == '\0');
+
+    /* Opacitet, marginal och temafilter. */
+    CHECK(write_text(path, "version=2\n[appearance]\nopacity=0.55\npadding=14\n"));
+    config_load(&c);
+    CHECK(c.opacity > 0.54 && c.opacity < 0.56);
+    CHECK(c.ui_scale == 1.0f);
+    CHECK(c.padding == 14);
+    CHECK(write_text(path, "version=2\n[appearance]\nui_scale=1.5\n"));
+    config_load(&c);
+    CHECK(c.ui_scale > 1.49f && c.ui_scale < 1.51f);
+    CHECK(write_text(path, "version=2\n[appearance]\nui_scale=9\n"));
+    config_load(&c);
+    CHECK(c.ui_scale == 1.0f);
+    CHECK(write_text(path, "version=2\n[appearance]\nopacity=0.1\npadding=999\n"));
+    config_load(&c);
+    CHECK(c.opacity == 0.3);
+    CHECK(c.padding == 40);
+    CHECK(write_text(path, "version=2\n[appearance]\nopacity=abc\npadding=-5\n"));
+    config_load(&c);
+    CHECK(c.opacity == 1.0 && c.padding == 0);
+    CHECK(theme_filter_count("") == theme_count());
+    CHECK(theme_filter_count("ocean") == 1);
+    CHECK(theme_filter_at("ocean", 0) >= 19);
+    CHECK(theme_filter_count("ZZZ-nope") == 0);
+    CHECK(theme_filter_at("ZZZ-nope", 0) == -1);
+}
+
 int
 main(void)
 {
@@ -428,6 +568,7 @@ main(void)
     test_i18n();
     test_prefs_keys();
     test_migration_and_deprecation();
+    test_profiles_keys_themes();
     if (g_fail > 0) {
         fprintf(stderr, "%d av %d kontroller misslyckades\n", g_fail, g_run);
         return 1;

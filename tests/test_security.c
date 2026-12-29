@@ -374,9 +374,59 @@ test_config_hostile(void)
     CHECK(d.restore_session == 0);
 }
 
+/* Inline-bilder: fientliga dekodare, minnesgränser och återhämtning. */
+static void
+test_image_hostile(void)
+{
+    Term t;
+    term_init(&t, 40, 10, 100);
+    /* För långa och trasiga sexel- och kitty-strömmar avvisas. */
+    feed(&t, "\x1bPq#0;2;100;0;0#0!999999~\x1b\\");
+    feed(&t, "\x1bPq\"1;1;1;1#0!100000000~\x1b\\");
+    feed(&t, "\x1bPq\"1;1;1;1\x1b\\");
+    feed(&t, "\x1b_Ga=T,f=24,s=100000,v=100000;AAAA\x1b\\");
+    feed(&t, "\x1b_Ga=T,f=32,s=10,v=10;!!!\x1b\\");
+    feed(&t, "\x1b_Ga=T,f=100;notpng\x1b\\");
+    CHECK(term_image_count(&t) == 0);
+    /* Delat meddelande avbrutet av en ny bild får inte läcka eller hänga. */
+    feed(&t, "\x1b_Ga=T,f=24,m=1,s=2,v=2;AAAA");
+    feed(&t, "\x1b\\\x1bPq#0;2;0;100;0#0~\x1b\\");
+    CHECK(term_image_count(&t) == 1);
+    /* Över 64 MiB bilddata kastar äldsta bilderna. */
+    size_t cap = 4096 + 1024 * 180;
+    char *six = malloc(cap);
+    CHECK(six != NULL);
+    if (six != NULL) {
+        size_t n = (size_t)snprintf(six, cap, "\x1bPq#0;2;100;0;0#0!1024~");
+        for (int i = 0; i < 174; i++)
+            n += (size_t)snprintf(six + n, cap - n, "-!1024~");
+        snprintf(six + n, cap - n, "\x1b\\");
+        for (int i = 0; i < 18; i++)
+            term_feed(&t, six, strlen(six));
+        free(six);
+        CHECK(term_image_count(&t) >= 1);
+        CHECK(term_image_bytes(&t) <= 64u * 1024u * 1024u);
+    }
+    /* För lång DCS-sträng (över 8 MiB) kastas utan att växa fritt. */
+    size_t biglen = 9u * 1024u * 1024u;
+    char *big = malloc(biglen + 16);
+    CHECK(big != NULL);
+    if (big != NULL) {
+        memcpy(big, "\x1bPq#0;2;100;0;0#0", 16);
+        memset(big + 16, '~', biglen - 16);
+        size_t before = term_image_bytes(&t);
+        term_feed(&t, big, biglen);
+        feed(&t, "\x1b\\");
+        CHECK(term_image_bytes(&t) == before);
+        free(big);
+    }
+    term_free(&t);
+}
+
 int
 main(void)
 {
+    test_image_hostile();
     test_osc8_flood();
     test_osc8_oversized();
     test_osc52();

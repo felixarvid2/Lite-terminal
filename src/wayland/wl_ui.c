@@ -148,7 +148,11 @@ wl_load_fonts(WlWin *w, int terminal_only)
     w->asc = w->font.asc;
     if (!terminal_only) {
         wl_font_free(&w->uifont);
-        wl_font_load(app, &w->uifont, "Sans", 13);
+        double us = app->config.ui_scale > 0 ? app->config.ui_scale : 1.0;
+        int ufs = (int)(13.0 * us + 0.5);
+        if (ufs < 6) ufs = 6;
+        if (ufs > 96) ufs = 96;
+        wl_font_load(app, &w->uifont, "Sans", ufs);
     }
 }
 
@@ -324,6 +328,8 @@ wl_prefs_layout(WlWin *w, WlPrefsLayout *L)
     L->win_minus_x = cx; L->win_val_x = cx + 28; L->win_val_w = 60;
     L->win_plus_x = cx + 92; L->win_w_y = py + 566; L->win_h_y = py + 596;
     L->reset_x = px + 20; L->reset_y = py + ph - 42; L->reset_w = 150; L->reset_h = 26;
+    L->filter_x = px + 20; L->filter_y = py + 78; L->filter_w = 208; L->filter_h = 24;
+    L->preview_x = px + 20; L->preview_y = py + 114; L->preview_w = 208; L->preview_h = 92;
     L->ok_w = 80; L->ok_h = 26;
     L->ok_x = px + pw - 20 - 80;
     L->ok_y = py + ph - 42;
@@ -364,9 +370,11 @@ wl_dropdown_geom(WlWin *w, const char **items, int *n, int *x, int *y, int *wide
     int cx, cy, cw, ch;
     if (w->prefs_dd == 0) {
         cx = L.theme_x; cy = L.theme_y; cw = L.theme_w; ch = L.theme_h;
-        *n = theme_count();
-        for (int i = 0; i < *n && i < 32; i++)
-            items[i] = wl_theme_label_at(i);
+        *n = theme_filter_count(w->theme_filter);
+        for (int i = 0; i < *n && i < 32; i++) {
+            int ti = theme_filter_at(w->theme_filter, i);
+            items[i] = ti >= 0 ? wl_theme_label_at(ti) : "";
+        }
     } else if (w->prefs_dd == 1) {
         cx = L.font_x; cy = L.font_y; cw = L.font_w; ch = L.font_h;
         *n = wl_font_family_count();
@@ -491,10 +499,12 @@ layout_pane(WlWin *w, WlPane *p, int x, int y, int ww, int hh)
     WlTerm *t = p->term;
     if (t == NULL)
         return;
-    int gw = ww - W_SB_W - W_PAD_X;
+    int padx = w->app->config.padding;
+    int pada = w->app->config.padding / 2;
+    int gw = ww - W_SB_W - padx;
     if (gw < 1)
         gw = 1;
-    int gh = hh - W_PAD_TOP - W_PAD_BOTTOM;
+    int gh = hh - padx - pada;
     if (gh < 1)
         gh = 1;
     int cols = gw / w->cw;
@@ -503,8 +513,8 @@ layout_pane(WlWin *w, WlPane *p, int x, int y, int ww, int hh)
         cols = 1;
     if (rows < 1)
         rows = 1;
-    p->gx = x + W_PAD_X;
-    p->gy = y + W_PAD_TOP;
+    p->gx = x + padx;
+    p->gy = y + padx;
     p->gw = gw;
     p->gh = gh;
     p->cols = cols;
@@ -700,10 +710,52 @@ title_for_dir(const char *cwd, char *out, size_t outsz)
         snprintf(out, outsz, "Terminal");
 }
 
+/* Startar en brygga i panelen mot en beständig session på servern. */
+static WlTerm *
+term_ui_new_bridge(WlWin *w, WlTab *tab, WlPane *pane, const char *pane_name,
+                   char *const extra_cmd[])
+{
+    WlApp *app = w->app;
+    WlTerm *t = calloc(1, sizeof(*t));
+    if (t == NULL)
+        abort();
+    t->win = w;
+    t->tab = tab;
+    t->pane = pane;
+    snprintf(t->sess, sizeof(t->sess), "%s", pane_name);
+    const char *home = getenv("HOME");
+    const char *cwd = home != NULL ? home : "/";
+    snprintf(t->cwd, sizeof(t->cwd), "%s", cwd);
+    term_init(&t->term, 80, 24, app->config.scrollback);
+    term_set_osc52_max(&t->term, (size_t)app->config.osc52_max);
+    term_set_theme(&t->term, app->theme);
+    title_for_dir(cwd, t->term.title, sizeof(t->term.title));
+    char *argv[34];
+    int an = 0;
+    argv[an++] = app->self_path[0] != '\0' ? app->self_path : (char *)"lightterm-wayland";
+    argv[an++] = (char *)"--session-bridge";
+    argv[an++] = (char *)pane_name;
+    if (extra_cmd != NULL) {
+        for (int i = 0; extra_cmd[i] != NULL && an < 33; i++)
+            argv[an++] = extra_cmd[i];
+    }
+    argv[an] = NULL;
+    if (term_spawn(&t->term, argv, cwd, app->config.term_name) != 0) {
+        fprintf(stderr, "%s: Kunde inte starta terminalen i %s: %s\n", LIGHTTERM_NAME, cwd,
+                strerror(errno));
+    }
+    return t;
+}
+
 static WlTerm *
 term_ui_new(WlWin *w, WlTab *tab, WlPane *pane, const char *cwd, char **cmd)
 {
     WlApp *app = w->app;
+    if (cmd == NULL && w->session[0] != '\0') {
+        char pname[SESS_NAME_MAX];
+        if (session_new_pane_name(w->session, pname, sizeof(pname)) == 0)
+            return term_ui_new_bridge(w, tab, pane, pname, NULL);
+    }
     WlTerm *t = calloc(1, sizeof(*t));
     if (t == NULL)
         abort();
@@ -717,7 +769,7 @@ term_ui_new(WlWin *w, WlTab *tab, WlPane *pane, const char *cwd, char **cmd)
     title_for_dir(cwd, t->term.title, sizeof(t->term.title));
     int argc = 0;
     char **argv = build_argv(&app->config, cmd, &argc);
-    if (term_spawn(&t->term, argv, cwd, "xterm-256color") != 0) {
+    if (term_spawn(&t->term, argv, cwd, app->config.term_name) != 0) {
         fprintf(stderr, "%s: Kunde inte starta terminalen i %s: %s\n", LIGHTTERM_NAME, cwd,
                 strerror(errno));
     }
@@ -739,6 +791,110 @@ pane_destroy(WlPane *p)
         free(p->term);
     }
     free(p);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Beständiga sessionsfönster: layout till och från servern                   */
+/* ------------------------------------------------------------------------- */
+
+static void
+layout_buf_add(char **buf, size_t *len, size_t *cap, const char *txt)
+{
+    size_t n = strlen(txt);
+    if (*len + n + 1 > *cap) {
+        size_t nc = *cap == 0 ? 256 : *cap;
+        while (nc < *len + n + 1)
+            nc *= 2;
+        char *nb = realloc(*buf, nc);
+        if (nb == NULL)
+            return;
+        *buf = nb;
+        *cap = nc;
+    }
+    memcpy(*buf + *len, txt, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+}
+
+static void
+session_pane_write(WlPane *p, char **buf, size_t *len, size_t *cap)
+{
+    if (p == NULL)
+        return;
+    char line[SESS_NAME_MAX + 32];
+    if (p->split) {
+        snprintf(line, sizeof(line), "S %d %.4f\n", p->dir, p->ratio);
+        layout_buf_add(buf, len, cap, line);
+        session_pane_write(p->a, buf, len, cap);
+        session_pane_write(p->b, buf, len, cap);
+    } else if (p->term != NULL) {
+        if (p->term->sess[0] != '\0')
+            snprintf(line, sizeof(line), "L %s\n", p->term->sess);
+        else
+            snprintf(line, sizeof(line), "L -\n");
+        layout_buf_add(buf, len, cap, line);
+    }
+}
+
+static char *
+wl_win_session_layout(WlWin *w)
+{
+    if (w == NULL || w->session[0] == '\0' || w->tabs == NULL)
+        return NULL;
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    int active = 0, idx = 0;
+    for (WlTab *t = w->tabs; t != NULL; t = t->next, idx++)
+        if (t == w->active_tab)
+            active = idx;
+    char line[320];
+    snprintf(line, sizeof(line), "A %d\n", active);
+    layout_buf_add(&buf, &len, &cap, line);
+    for (WlTab *t = w->tabs; t != NULL; t = t->next) {
+        WlPane *ps[64];
+        int pn = 0, aleaf = 0;
+        collect_panes(t->root, ps, &pn, 64);
+        for (int i = 0; i < pn; i++)
+            if (ps[i]->term == t->active)
+                aleaf = i;
+        if (t->custom[0] != '\0') {
+            char enc[300];
+            lt_pct_encode(t->custom, enc, sizeof(enc));
+            snprintf(line, sizeof(line), "T %d %s\n", aleaf, enc);
+        } else {
+            snprintf(line, sizeof(line), "T %d\n", aleaf);
+        }
+        layout_buf_add(&buf, &len, &cap, line);
+        session_pane_write(t->root, &buf, &len, &cap);
+    }
+    layout_buf_add(&buf, &len, &cap, "E\n");
+    return buf;
+}
+
+static void
+wl_session_sync(WlWin *w)
+{
+    if (w == NULL || w->session[0] == '\0' || w->tabs == NULL)
+        return;
+    char *lay = wl_win_session_layout(w);
+    if (lay == NULL)
+        return;
+    (void)session_layout_set(w->session, lay, strlen(lay));
+    free(lay);
+}
+
+static void
+wl_session_kill_panes(WlWin *w)
+{
+    for (WlTab *t = w->tabs; t != NULL; t = t->next) {
+        WlPane *ps[64];
+        int pn = 0;
+        collect_panes(t->root, ps, &pn, 64);
+        for (int i = 0; i < pn; i++) {
+            if (ps[i]->term != NULL && ps[i]->term->sess[0] != '\0')
+                (void)session_kill_pane(ps[i]->term->sess);
+        }
+    }
 }
 
 void
@@ -860,6 +1016,7 @@ wl_add_tab(WlWin *w, const char *cwd_in, char **cmd)
 
     wl_layout(w);
     wl_make_active(w, tab->active);
+    wl_session_sync(w);
     return tab;
 }
 
@@ -869,6 +1026,13 @@ wl_win_close(WlWin *w)
     if (w == NULL || w->closed)
         return;
     WlApp *app = w->app;
+    int was_session = w->session[0] != '\0';
+    if (was_session && w->tabs != NULL) {
+        if (getenv("LIGHTTERM_SESSION_KILL_ON_CLOSE") != NULL)
+            wl_session_kill_panes(w);
+        else
+            wl_session_sync(w);
+    }
     w->closed = 1;
     if (!w->fullscreen) {
         if (w->width >= 420 && w->height >= 280) {
@@ -903,7 +1067,7 @@ wl_win_close(WlWin *w)
     free(w);
     if (app->windows == NULL) {
         app->running = 0;
-        if (!app->session_loading)
+        if (!app->session_loading && !was_session)
             wl_session_clear();
     } else if (!app->session_loading) {
         app->session_dirty = 1;
@@ -932,6 +1096,14 @@ wl_close_tab(WlWin *w, WlTab *tab)
         tab->next->prev = tab->prev;
     else
         w->last_tab = tab->prev;
+    if (w->session[0] != '\0') {
+        WlPane *ps[64];
+        int pn = 0;
+        collect_panes(tab->root, ps, &pn, 64);
+        for (int i = 0; i < pn; i++)
+            if (ps[i]->term != NULL && ps[i]->term->sess[0] != '\0')
+                (void)session_kill_pane(ps[i]->term->sess);
+    }
     pane_destroy(tab->root);
     free(tab);
     if (w->tabs == NULL) {
@@ -941,6 +1113,7 @@ wl_close_tab(WlWin *w, WlTab *tab)
     if (w->active_tab == NULL && nxt != NULL)
         wl_make_active(w, nxt->active);
     wl_layout(w);
+    wl_session_sync(w);
     w->dirty = 1;
 }
 
@@ -954,6 +1127,8 @@ wl_terminal_close(WlTerm *t)
     WlPane *leaf = t->pane;
     wl_hint_stop(w);
     t->term.closing = 1;
+    if (w->session[0] != '\0' && t->sess[0] != '\0')
+        (void)session_kill_pane(t->sess);
     if (w->drag_term == t) {
         w->drag = DRAG_NONE;
         w->drag_term = NULL;
@@ -997,6 +1172,7 @@ wl_terminal_close(WlTerm *t)
     if (w->active_tab == tab)
         wl_make_active(w, next);
     wl_layout(w);
+    wl_session_sync(w);
     w->dirty = 1;
 }
 
@@ -1040,6 +1216,7 @@ wl_split(WlWin *w, int dir)
     nl->term = term_ui_new(w, tab, nl, cwd, NULL);
     wl_layout(w);
     wl_make_active(w, nl->term);
+    wl_session_sync(w);
     w->dirty = 1;
 }
 
@@ -1206,10 +1383,20 @@ wl_session_save(WlApp *app)
     if (app == NULL || app->session_loading)
         return;
     app->session_dirty = 0;
+    int local = 0;
+    for (WlWin *w = app->windows; w != NULL; w = w->next) {
+        if (w->tabs == NULL)
+            continue;
+        if (w->session[0] != '\0')
+            wl_session_sync(w);
+        else
+            local = 1;
+    }
     char path[700], tmp[720];
     session_path(path, sizeof(path));
-    if (app->windows == NULL) {
-        unlink(path);
+    if (!local) {
+        if (app->windows == NULL)
+            unlink(path);
         return;
     }
     {
@@ -1231,7 +1418,7 @@ wl_session_save(WlApp *app)
         return;
     fprintf(fp, "lightterm-session 1\n");
     for (WlWin *w = app->windows; w != NULL; w = w->next) {
-        if (w->tabs == NULL)
+        if (w->tabs == NULL || w->session[0] != '\0')
             continue;
         int active = 0, idx = 0;
         for (WlTab *t = w->tabs; t != NULL; t = t->next, idx++) {
@@ -1569,8 +1756,8 @@ render_search(WlWin *w, const Pal *P)
 /* ------------------------------------------------------------------------- */
 
 typedef struct {
-    uint32_t fg, bg;
-    int bold, italic, under, strike;
+    uint32_t fg, bg, ul;
+    int bold, italic, under, strike, ulstyle;
 } Style;
 
 static Style
@@ -1598,6 +1785,8 @@ style_for(WlWin *w, const Pal *P, Term *T, const Cell *c, int selected, int hl)
     Style s;
     s.fg = fg;
     s.bg = bg;
+    s.ul = (flags & F_ULCOLOR) && !selected && !hl ? T->colors[c->ulcolor] : fg;
+    s.ulstyle = c->ulstyle;
     s.bold = (flags & F_BOLD) != 0 && !selected && !hl;
     s.italic = (flags & F_ITALIC) != 0;
     s.under = (flags & F_UNDER) != 0 && !selected && !hl;
@@ -1681,16 +1870,62 @@ draw_emoji_sprite(WlWin *w, uint32_t cp, int x, int y, int ww, int hh)
 }
 
 static void
+draw_images_wl(WlWin *w, Term *T, WlPane *p, long top)
+{
+    if (T->in_alt || T->images == NULL || w->cr == NULL || w->cw < 1 || w->ch < 1)
+        return;
+    cairo_save(w->cr);
+    cairo_rectangle(w->cr, p->gx, p->gy, p->gw, p->gh);
+    cairo_clip(w->cr);
+    for (TermImage *im = T->images; im != NULL; im = im->next) {
+        int iw = im->w, ih = im->h;
+        if (iw <= 0 || ih <= 0 || im->rgba == NULL)
+            continue;
+        int x = p->gx + im->col * w->cw;
+        int y = p->gy + (int)(im->line - top) * w->ch;
+        if (x >= p->gx + p->gw || y >= p->gy + p->gh || x + iw <= p->gx || y + ih <= p->gy)
+            continue;
+        uint32_t *pix = malloc((size_t)iw * (size_t)ih * sizeof(uint32_t));
+        if (pix == NULL)
+            continue;
+        for (int yy = 0; yy < ih; yy++) {
+            for (int xx = 0; xx < iw; xx++) {
+                const unsigned char *s = &im->rgba[((size_t)yy * (size_t)iw + (size_t)xx) * 4];
+                unsigned a = s[3];
+                unsigned r = (s[0] * a + 127) / 255;
+                unsigned g = (s[1] * a + 127) / 255;
+                unsigned b = (s[2] * a + 127) / 255;
+                pix[(size_t)yy * (size_t)iw + (size_t)xx] =
+                    (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        cairo_surface_t *s = cairo_image_surface_create_for_data(
+            (unsigned char *)pix, CAIRO_FORMAT_ARGB32, iw, ih, iw * 4);
+        if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
+            cairo_set_source_surface(w->cr, s, x, y);
+            cairo_paint(w->cr);
+        }
+        cairo_surface_destroy(s);
+        free(pix);
+    }
+    cairo_restore(w->cr);
+}
+
+static void
 render_term(WlWin *w, WlTerm *t, const Pal *P)
 {
     Term *T = &t->term;
     WlPane *p = t->pane;
     uint32_t defbg = T->colors[COLOR_DEF_BG];
-    wl_fill(w, p->x, p->y, p->w, p->h, defbg);
+    if (w->app->config.opacity < 0.999)
+        wl_fill_alpha(w, p->x, p->y, p->w, p->h, defbg, w->app->config.opacity);
+    else
+        wl_fill(w, p->x, p->y, p->w, p->h, defbg);
     int cw = w->cw, ch = w->ch, asc = w->asc;
     if (cw < 1 || ch < 1)
         return;
     long top = term_top_line(T);
+    draw_images_wl(w, T, p, top);
     char run[1024];
     int sel_any = T->sel_active;
 
@@ -1714,6 +1949,8 @@ render_term(WlWin *w, WlTerm *t, const Pal *P)
             int hl = hlrow && cell_highlighted(T, lineno, x);
             Style s = style_for(w, P, T, c, sel, hl);
             uint8_t cls = (uint8_t)(c->flags & STYLE_FLAGS);
+            uint8_t cul = c->ulstyle;
+            uint8_t cuc = (c->flags & F_ULCOLOR) ? c->ulcolor : 0;
             uint8_t cfg = c->fg, cbg = c->bg;
             int wide = (c->flags & F_WIDE) && (x + 1 < T->cols);
             int xe = x + (wide ? 2 : 1);
@@ -1726,7 +1963,8 @@ render_term(WlWin *w, WlTerm *t, const Pal *P)
                     }
                     if (n->flags & F_WIDE)
                         break;
-                    if (n->fg != cfg || n->bg != cbg || (n->flags & STYLE_FLAGS) != cls)
+                    if (n->fg != cfg || n->bg != cbg || (n->flags & STYLE_FLAGS) != cls ||
+                        n->ulstyle != cul || ((n->flags & F_ULCOLOR) ? n->ulcolor : 0) != cuc)
                         break;
                     if (selrow && cell_selected(T, lineno, xe) != sel)
                         break;
@@ -1799,8 +2037,25 @@ render_term(WlWin *w, WlTerm *t, const Pal *P)
                     wl_draw_text(w, &w->font, s.bold, s.italic, s.fg, p->gx + run_start * cw,
                                  base, run, blen);
                 }
-                if (rw > 0 && s.under)
-                    wl_fill(w, rx, py + ch - 2, rw, 1, s.fg);
+                if (rw > 0 && s.under) {
+                    if (s.ulstyle == 1) {
+                        wl_fill(w, rx, py + ch - 4, rw, 1, s.ul);
+                        wl_fill(w, rx, py + ch - 1, rw, 1, s.ul);
+                    } else if (s.ulstyle == 2) {
+                        for (int xx = 0; xx < rw; xx += 4) {
+                            wl_fill(w, rx + xx, py + ch - 3, 2, 1, s.ul);
+                            wl_fill(w, rx + xx + 2, py + ch - 2, 2, 1, s.ul);
+                        }
+                    } else if (s.ulstyle == 3) {
+                        for (int xx = 0; xx < rw; xx += 2)
+                            wl_fill(w, rx + xx, py + ch - 2, 1, 1, s.ul);
+                    } else if (s.ulstyle == 4) {
+                        for (int xx = 0; xx < rw; xx += 6)
+                            wl_fill(w, rx + xx, py + ch - 2, 3, 1, s.ul);
+                    } else {
+                        wl_fill(w, rx, py + ch - 2, rw, 1, s.ul);
+                    }
+                }
                 if (rw > 0 && s.strike)
                     wl_fill(w, rx, py + asc + 1, rw, 1, s.fg);
             }
@@ -1932,17 +2187,20 @@ render_dropdown(WlWin *w, const Pal *P)
         current = theme_get(w->draft.theme)->id;
     for (int i = 0; i < n; i++) {
         int selected = 0;
-        if (w->prefs_dd == 0)
-            selected = strcmp(theme_at(i)->id, current) == 0;
-        else if (w->prefs_dd == 1)
+        if (w->prefs_dd == 0) {
+            int ti = theme_filter_at(w->theme_filter, i);
+            selected = ti >= 0 && strcmp(theme_at(ti)->id, current) == 0;
+        } else if (w->prefs_dd == 1)
             selected = strcmp(items[i], w->draft.font_family) == 0;
         else if (w->prefs_dd == 2)
             selected = wl_cursor_shape_index(w->draft.cursor_shape) == i;
         else
             selected = wl_language_index(w->draft.language) == i;
         int iy = y + i * 22;
+        if (i == w->prefs_dd_sel)
+            wl_fill(w, x + 2, iy, wide - 4, 22, P->btn_hover);
         if (selected)
-            wl_fill(w, x + 2, iy, wide - 4, 22, P->accent);
+            wl_fill(w, x + 2, iy, wide - 4, 2, P->accent);
         int base = iy + (22 - w->uifont.ch) / 2 + w->uifont.asc;
         wl_draw_text(w, &w->uifont, 0, 0, selected ? P->accent_fg : P->fg, x + 8, base,
                      items[i], -1);
@@ -1978,6 +2236,43 @@ render_prefs(WlWin *w, const Pal *P)
     wl_draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 52, TR("Utseende"), -1);
     wl_draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 237, TR("Beteende"), -1);
     wl_draw_text(w, &w->uifont, 1, 0, P->accent, lx, L.py + 462, TR("Start"), -1);
+
+    /* Temafilter och förhandsvisning */
+    wl_fill(w, L.filter_x, L.filter_y, L.filter_w, L.filter_h, P->entry);
+    wl_fill(w, L.filter_x, L.filter_y + L.filter_h - 1, L.filter_w, 1,
+            w->prefs_focus == 3 ? P->accent : P->border);
+    if (w->theme_filter_len == 0 && w->prefs_focus != 3) {
+        wl_draw_text(w, &w->uifont, 0, 0, P->dim, L.filter_x + 8, L.filter_y + mid,
+                     TR("Filtrera teman…"), -1);
+    } else {
+        wl_draw_text(w, &w->uifont, 0, 0, P->fg, L.filter_x + 8, L.filter_y + mid,
+                     w->theme_filter, w->theme_filter_len);
+        if (w->prefs_focus == 3) {
+            int cxp = L.filter_x + 8 + wl_text_w(w, &w->uifont, 0, w->theme_filter,
+                                                 w->theme_filter_len);
+            wl_fill(w, cxp, L.filter_y + 3, 1, L.filter_h - 6, P->fg);
+        }
+    }
+    {
+        const Theme *pv = theme_get(w->draft.theme);
+        int vx = L.preview_x, vy = L.preview_y, vw = L.preview_w;
+        uint32_t pbg = color_parse_hex(pv->bg, 0x000000);
+        uint32_t pfg = color_parse_hex(pv->fg, 0xFFFFFF);
+        uint32_t pcur = color_parse_hex(pv->cursor, 0xFFFFFF);
+        wl_fill(w, vx, vy, vw, 36, pbg);
+        wl_fill(w, vx + 6, vy + 9, 54, 4, pfg);
+        wl_fill(w, vx + 6, vy + 19, 34, 3, pfg);
+        wl_fill(w, vx + 68, vy + 8, 8, 13, pcur);
+        for (int i = 0; i < 16; i++) {
+            int col = i % 8, row = i / 8;
+            wl_fill(w, vx + 6 + col * 25, vy + 44 + row * 20, 21, 14,
+                    color_parse_hex(pv->palette[i], 0xCCCCCC));
+        }
+        wl_fill(w, vx, vy, vw, 1, P->border);
+        wl_fill(w, vx, vy + 35, vw, 1, P->border);
+        wl_fill(w, vx, vy, 1, 36, P->border);
+        wl_fill(w, vx + vw - 1, vy, 1, 36, P->border);
+    }
 
     wl_draw_text(w, &w->uifont, 0, 0, P->fg, lx, L.theme_y + mid, TR("Tema"), -1);
     draw_combo(w, P, L.theme_x, L.theme_y, L.theme_w, L.theme_h,
@@ -2081,6 +2376,32 @@ render_prefs(WlWin *w, const Pal *P)
 
     draw_button(w, P, L.cancel_x, L.cancel_y, L.cancel_w, L.cancel_h, TR("Avbryt"), 0);
     draw_button(w, P, L.ok_x, L.ok_y, L.ok_w, L.ok_h, TR("Spara"), 1);
+    {
+        int fx = 0, fy = 0, fw = 0, fh = 0, have = 1;
+        int f = w->prefs_focus;
+        if (f == 0) { fx = L.theme_x; fy = L.theme_y; fw = L.theme_w; fh = L.theme_h; }
+        else if (f == 1) { fx = L.shell_x; fy = L.shell_y; fw = L.shell_w; fh = L.shell_h; }
+        else if (f == 2) { fx = L.ed_x; fy = L.ed_y; fw = L.ed_w; fh = L.ed_h; }
+        else if (f == 3) { fx = L.filter_x; fy = L.filter_y; fw = L.filter_w; fh = L.filter_h; }
+        else if (f == 4) { fx = L.font_x; fy = L.font_y; fw = L.font_w; fh = L.font_h; }
+        else if (f == 5) { fx = L.cur_x; fy = L.cur_y; fw = L.cur_w; fh = L.cur_h; }
+        else if (f == 6) { fx = L.lang_x; fy = L.lang_y; fw = L.lang_w; fh = L.lang_h; }
+        else if (f == 7) { fx = L.sb_minus_x; fy = L.sb_y; fw = L.sb_plus_x + L.sb_btn - L.sb_minus_x; fh = 24; }
+        else if (f >= 8 && f <= 18) { int i = f - 8; fx = L.sw_x - 3; fy = L.sw_y[i] - 3; fw = L.sw_w + 6; fh = 18; }
+        else if (f == 19) { fx = L.osc_minus_x; fy = L.osc_y; fw = L.osc_plus_x + 24 - L.osc_minus_x; fh = 24; }
+        else if (f == 20) { fx = L.win_minus_x; fy = L.win_w_y; fw = L.win_plus_x + 24 - L.win_minus_x; fh = 24; }
+        else if (f == 21) { fx = L.win_minus_x; fy = L.win_h_y; fw = L.win_plus_x + 24 - L.win_minus_x; fh = 24; }
+        else if (f == 22) { fx = L.reset_x; fy = L.reset_y; fw = L.reset_w; fh = L.reset_h; }
+        else if (f == 23) { fx = L.ok_x; fy = L.ok_y; fw = L.ok_w; fh = L.ok_h; }
+        else if (f == 24) { fx = L.cancel_x; fy = L.cancel_y; fw = L.cancel_w; fh = L.cancel_h; }
+        else have = 0;
+        if (have) {
+            wl_fill(w, fx - 1, fy - 1, fw + 2, 2, P->accent);
+            wl_fill(w, fx - 1, fy + fh - 1, fw + 2, 2, P->accent);
+            wl_fill(w, fx - 1, fy - 1, 2, fh + 2, P->accent);
+            wl_fill(w, fx + fw - 1, fy - 1, 2, fh + 2, P->accent);
+        }
+    }
 
     render_dropdown(w, P);
 }
@@ -2210,6 +2531,11 @@ render_paste(WlWin *w, const Pal *P)
                  TR("Retur = klistra in, Esc = avbryt"), -1);
     draw_button(w, P, L.cancel_x, L.cancel_y, L.bw, L.bh, TR("Avbryt"), 0);
     draw_button(w, P, L.ok_x, L.ok_y, L.bw, L.bh, TR("Klistra in"), 1);
+    int bx = w->paste_focus ? L.ok_x : L.cancel_x;
+    wl_fill(w, bx - 2, L.ok_y - 2, L.bw + 4, 2, P->accent);
+    wl_fill(w, bx - 2, L.ok_y + L.bh, L.bw + 4, 2, P->accent);
+    wl_fill(w, bx - 2, L.ok_y - 2, 2, L.bh + 4, P->accent);
+    wl_fill(w, bx + L.bw, L.ok_y - 2, 2, L.bh + 4, P->accent);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2233,6 +2559,7 @@ wl_win_paste_text(WlWin *w, const char *txt, size_t len)
         w->paste_lines = lt_count_lines(txt, len);
         w->popup = 0;
         w->overlay = OV_PASTE_CONFIRM;
+        w->paste_focus = 1;
         w->dirty = 1;
         return;
     }
@@ -2347,9 +2674,144 @@ wl_app_apply_settings(WlApp *app)
     }
 }
 
+/* ------------------------------------------------------------------------- */
+/* Beständiga sessionsfönster: bygg fönstret från serverns layout            */
+/* ------------------------------------------------------------------------- */
+
+static const char *
+lay_next_line(const char **pp, char *buf, size_t sz)
+{
+    const char *p = *pp;
+    if (p == NULL || *p == '\0')
+        return NULL;
+    size_t n = 0;
+    while (*p != '\0' && *p != '\n') {
+        if (n + 1 < sz)
+            buf[n++] = *p;
+        p++;
+    }
+    if (*p == '\n')
+        p++;
+    *pp = p;
+    while (n > 0 && buf[n - 1] == '\r')
+        n--;
+    buf[n] = '\0';
+    return buf;
+}
+
+static int
+sess_name_alive(char members[][SESS_NAME_MAX], int nmembers, const char *name)
+{
+    for (int i = 0; i < nmembers; i++)
+        if (strcmp(members[i], name) == 0)
+            return 1;
+    return 0;
+}
+
+typedef struct {
+    WlWin *w;
+    WlTab *tab;
+    char (*members)[SESS_NAME_MAX];
+    int nmembers;
+    int leaf_idx;
+    int want_active;
+    WlTerm *active_found;
+} SessParse;
+
+static WlPane *
+sess_read_pane_lay(SessParse *sp, const char **pp, int depth)
+{
+    if (depth >= 64)
+        return NULL;
+    char line[PATH_MAX + SESS_NAME_MAX + 64];
+    if (lay_next_line(pp, line, sizeof(line)) == NULL)
+        return NULL;
+    if (line[0] == 'L' && (line[1] == ' ' || line[1] == '\0')) {
+        int idx = sp->leaf_idx++;
+        const char *name = line[1] == ' ' ? line + 2 : "";
+        WlPane *p = calloc(1, sizeof(*p));
+        if (p == NULL)
+            abort();
+        p->ratio = 0.5;
+        WlTerm *t = NULL;
+        if (strcmp(name, "-") == 0) {
+            const char *h = getenv("HOME");
+            const char *dir = h != NULL ? h : "/";
+            t = term_ui_new(sp->w, sp->tab, p, dir, NULL);
+        } else if (name[0] != '\0' && session_name_valid(name) &&
+                   sess_name_alive(sp->members, sp->nmembers, name)) {
+            t = term_ui_new_bridge(sp->w, sp->tab, p, name, NULL);
+        } else {
+            free(p);
+            return NULL;
+        }
+        p->term = t;
+        if (idx == sp->want_active)
+            sp->active_found = t;
+        return p;
+    }
+    if (line[0] == 'S' && line[1] == ' ') {
+        int dir = 0;
+        double ratio = 0.5;
+        if (sscanf(line + 2, "%d %lf", &dir, &ratio) != 2 || (dir != 0 && dir != 1))
+            return NULL;
+        if (!(ratio >= 0.05))
+            ratio = 0.05;
+        if (ratio > 0.95)
+            ratio = 0.95;
+        WlPane *spn = calloc(1, sizeof(*spn));
+        if (spn == NULL)
+            abort();
+        spn->split = 1;
+        spn->dir = dir;
+        spn->ratio = ratio;
+        WlPane *a = sess_read_pane_lay(sp, pp, depth + 1);
+        WlPane *b = sess_read_pane_lay(sp, pp, depth + 1);
+        if (a == NULL && b == NULL) {
+            free(spn);
+            return NULL;
+        }
+        if (a == NULL) {
+            free(spn);
+            return b;
+        }
+        if (b == NULL) {
+            free(spn);
+            return a;
+        }
+        spn->a = a;
+        spn->b = b;
+        a->parent = spn;
+        b->parent = spn;
+        return spn;
+    }
+    return NULL;
+}
+
+static int
+session_bridge_cmd(char **cmd, const char **name_out, char ***extra_out)
+{
+    if (cmd == NULL || cmd[0] == NULL || cmd[1] == NULL || cmd[2] == NULL)
+        return 0;
+    if (strcmp(cmd[1], "--session-bridge") != 0)
+        return 0;
+    if (!session_name_valid(cmd[2]))
+        return 0;
+    *name_out = cmd[2];
+    *extra_out = &cmd[3];
+    return 1;
+}
+
+static WlWin *wl_window_new_session(WlApp *app, const char *cwd, const char *base,
+                                    char **extra_cmd, int ww, int wh);
+
 WlWin *
 wl_window_new(WlApp *app, const char *cwd, char **cmd, int ww, int wh, int skip_tab)
 {
+    const char *sbase = NULL;
+    char **extra = NULL;
+    if (!skip_tab && session_bridge_cmd(cmd, &sbase, &extra))
+        return wl_window_new_session(app, cwd, sbase, extra, ww, wh);
     WlWin *w = calloc(1, sizeof(*w));
     if (w == NULL)
         abort();
@@ -2376,6 +2838,107 @@ wl_window_new(WlApp *app, const char *cwd, char **cmd, int ww, int wh, int skip_
     const char *start = (cwd != NULL && wl_is_directory(cwd)) ? cwd : (home != NULL ? home : "/");
     if (!skip_tab)
         wl_add_tab(w, start, cmd);
+    w->dirty = 1;
+    return w;
+}
+
+static WlWin *
+wl_window_new_session(WlApp *app, const char *cwd, const char *base, char **extra_cmd,
+                       int ww, int wh)
+{
+    char members[SESS_MAX_MEMBERS][SESS_NAME_MAX];
+    int nmembers = 0;
+    char *lay = session_layout_get(base, members, SESS_MAX_MEMBERS, &nmembers);
+    WlWin *w = wl_window_new(app, cwd, NULL, ww, wh, 1);
+    snprintf(w->session, sizeof(w->session), "%s", base);
+    int have_tab = 0;
+    if (lay != NULL && lay[0] != '\0') {
+        const char *p = lay;
+        char line[320];
+        int active = 0;
+        const char *savep = p;
+        if (lay_next_line(&p, line, sizeof(line)) != NULL && line[0] == 'A' && line[1] == ' ')
+            active = atoi(line + 2);
+        else
+            p = savep;
+        int tab_idx = 0;
+        for (;;) {
+            if (lay_next_line(&p, line, sizeof(line)) == NULL)
+                break;
+            if (strcmp(line, "E") == 0)
+                break;
+            if (line[0] != 'T' || line[1] != ' ')
+                break;
+            int aleaf = 0;
+            char ename[256];
+            ename[0] = '\0';
+            sscanf(line + 2, "%d %255s", &aleaf, ename);
+            WlTab *tab = calloc(1, sizeof(*tab));
+            if (tab == NULL)
+                abort();
+            tab->win = w;
+            if (ename[0] != '\0')
+                lt_pct_decode(ename, tab->custom, sizeof(tab->custom));
+            SessParse sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.w = w;
+            sp.tab = tab;
+            sp.members = members;
+            sp.nmembers = nmembers;
+            sp.want_active = aleaf;
+            sp.active_found = NULL;
+            WlPane *root = sess_read_pane_lay(&sp, &p, 0);
+            WlPane *ps[64];
+            int pn = 0;
+            if (root != NULL)
+                collect_panes(root, ps, &pn, 64);
+            if (root == NULL || pn == 0) {
+                if (root != NULL)
+                    pane_destroy(root);
+                free(tab);
+                continue;
+            }
+            root->parent = NULL;
+            tab->root = root;
+            tab->active = sp.active_found != NULL ? sp.active_found : ps[0]->term;
+            tab->prev = w->last_tab;
+            tab->next = NULL;
+            if (w->last_tab != NULL)
+                w->last_tab->next = tab;
+            else
+                w->tabs = tab;
+            w->last_tab = tab;
+            if (tab_idx == active)
+                w->active_tab = tab;
+            tab_idx++;
+            have_tab = 1;
+        }
+    }
+    free(lay);
+    if (!have_tab) {
+        WlTab *tab = calloc(1, sizeof(*tab));
+        if (tab == NULL)
+            abort();
+        tab->win = w;
+        WlPane *root = calloc(1, sizeof(*root));
+        if (root == NULL)
+            abort();
+        root->ratio = 0.5;
+        tab->root = root;
+        root->term = term_ui_new_bridge(w, tab, root, base, extra_cmd);
+        tab->active = root->term;
+        tab->prev = NULL;
+        tab->next = NULL;
+        w->tabs = tab;
+        w->last_tab = tab;
+        w->active_tab = tab;
+    } else if (w->active_tab == NULL) {
+        w->active_tab = w->tabs;
+    }
+    wl_layout(w);
+    if (w->active_tab != NULL && w->active_tab->active != NULL)
+        wl_make_active(w, w->active_tab->active);
+    wl_session_sync(w);
     w->dirty = 1;
     return w;
 }
@@ -2558,7 +3121,10 @@ wl_win_paint(WlWin *w, WlShmBuf *b)
     cairo_clip(cr);
     cairo_scale(cr, (double)b->w / (double)w->width, (double)b->h / (double)w->height);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    wl_fill(w, 0, 0, w->width, w->height, P.bg);
+    if (app->config.opacity < 0.999)
+        wl_fill_alpha(w, 0, 0, w->width, w->height, P.bg, 0.0);
+    else
+        wl_fill(w, 0, 0, w->width, w->height, P.bg);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     render_header(w, &P);
     if (w->search_visible)

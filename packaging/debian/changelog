@@ -1,3 +1,120 @@
+lightterm (3.0.0-1) unstable; urgency=medium
+
+  * Persistent sessions are now on by default: closing a window detaches it,
+    shells keep running in the per-user server, and reopen replays output.
+  * New --no-session flag; --experimental-session accepted for compatibility.
+  * Session state on disk for recovery after a server restart, session file
+    format 2 with automatic migration from format 1.
+  * Tabs, splits and panes in a session window survive window close and are
+    rebuilt on attach; explicit tab or pane close ends only that pane, and
+    detach_on_close=false ends all panes when the window closes.
+  * Server shutdown no longer overwrites saved session state when its socket
+    is removed or replaced or on unexpected exit; only a clean idle exit with
+    no sessions clears the state file.
+  * Session commands are covered in the X11 and Wayland smoke scripts; both
+    also cover close-start-attach, layout restore and socket-loss state
+    protection with real windows.
+  * Fixed a use-after-free when a pane closed while scrollback compaction
+    ran in the X11 event loop.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 15:00:00 +0000
+
+lightterm (2.9.0-1) unstable; urgency=medium
+
+  * Stabilize the experimental session server: stale socket and dead shell
+    cleanup, atomic state writes, bounded messages, safer detach handling.
+  * Add persistent_sessions and detach_on_close config keys with safe
+    defaults and migration validation.
+  * Session file format 2; files in format 1 are read and rewritten.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 14:00:00 +0000
+
+lightterm (2.8.0-1) unstable; urgency=medium
+
+  * Experimental session server behind --experimental-session: per-user
+    Unix socket mode 0600 with peer UID check and bounded messages.
+  * Commands sessions, attach, detach and kill; windows run a PTY bridge
+    so shells keep running after a window closes and replay output on
+    reattach.
+  * Persist session names, sizes and working directories on disk for
+    recovery after a server restart; clean shutdown with no orphans.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 13:00:00 +0000
+
+lightterm (2.7.0-1) unstable; urgency=medium
+
+  * Limit terminal input to 64 KiB per event-loop turn on X11 and Wayland
+    so keys, pointer and redraws stay responsive under heavy output.
+  * Time-slice scrollback compaction to 16 rows per busy turn.
+  * Benchmark script adds sustained output, image-heavy scrollback, split
+    panes and search in full scrollback.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 12:00:00 +0000
+
+lightterm (2.6.0-1) unstable; urgency=medium
+
+  * Keyboard navigation in preferences, menus, dropdowns, search bar and
+    paste confirmation with a visible focus ring; F10 opens the menu.
+  * ui_scale setting (0.5-3.0) scales the interface separately from the
+    terminal font size; Wayland multiplies the compositor scale.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 12:00:00 +0000
+
+lightterm (2.5.0-1) unstable; urgency=medium
+
+  * Setup helper: lightterm --install-integration [bash|zsh|fish|nu] and
+    --remove-integration with confirmation, backup, and idempotent edits.
+  * Nushell integration script lightterm-integration.nu.
+  * OSC 133;D exit status drives prompt state for close confirmation and
+    background command-finished notifications.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 12:00:00 +0000
+
+lightterm (2.4.0-1) unstable; urgency=medium
+
+  * Terminfo entries lightterm and lightterm-256color installed with
+    make install, plus term_name setting for TERM given to child shells.
+  * SGR 4:0-4:5 underline styles, SGR 21/24 and SGR 58/59 underline colors
+    rendered on both X11 and Wayland.
+  * OSC 4 palette set/query, OSC 104 palette reset, DECRQSS for SGR, cursor
+    style and scroll region, and XTGETTCAP for terminfo capabilities.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 12:00:00 +0000
+
+lightterm (2.3.0-1) unstable; urgency=medium
+
+  * Window opacity setting (0.3-1.0): X11 uses _NET_WM_WINDOW_OPACITY only
+    with a compositing manager; Wayland paints the terminal background with
+    alpha while text and cursor stay opaque.
+  * Adjustable inner window padding (0-40, default 8) on both backends.
+  * Theme picker preview with foreground, background, cursor and all 16
+    palette colors, plus a filter field for theme id and label.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 12:00:00 +0000
+
+lightterm (2.2.0-1) unstable; urgency=medium
+
+  * Custom themes from ~/.config/lightterm/themes/*.ini listed in the theme
+    picker, with validation and duplicate-id handling.
+  * Configurable key bindings in the [keys] section with conflict detection,
+    defaults replaced per action and reset via Restore defaults.
+  * Live reload: lightterm.ini changes apply to open windows within 500 ms.
+  * Named profiles: lightterm --profile NAME overlays
+    ~/.config/lightterm/profiles/NAME.ini on the base settings.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 12:00:00 +0000
+
+lightterm (2.1.0-1) unstable; urgency=medium
+
+  * Inline images: Sixel and Kitty graphics (raw RGB/RGBA and PNG) decoded in
+    src/image.c and drawn in the terminal grid on X11 and Wayland.
+  * Bounded memory: 16 MiB per image, 64 MiB total, 8 MiB DCS/APC buffer and
+    24 MiB Kitty transfer buffer; oldest images are evicted first.
+  * Image anchors follow scrollback, trim and reflow; tests cover decoding,
+    limits and hostile input, and the fuzz corpus includes image sequences.
+
+ -- Freebuff <cloud@freebuff.local>  Tue, 29 Dec 2026 12:00:00 +0000
+
 lightterm (2.0.0-1) unstable; urgency=medium
 
   * One entry point: lightterm is a small launcher that selects Wayland when

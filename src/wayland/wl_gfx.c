@@ -108,6 +108,19 @@ wl_fill(WlWin *w, int x, int y, int ww, int hh, uint32_t rgb)
 }
 
 void
+wl_fill_alpha(WlWin *w, int x, int y, int ww, int hh, uint32_t rgb, double alpha)
+{
+    if (w == NULL || w->cr == NULL || ww <= 0 || hh <= 0)
+        return;
+    if (alpha < 0.0) alpha = 0.0;
+    if (alpha > 1.0) alpha = 1.0;
+    cairo_set_source_rgba(w->cr, ((rgb >> 16) & 255) / 255.0,
+                          ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0, alpha);
+    cairo_rectangle(w->cr, x, y, ww, hh);
+    cairo_fill(w->cr);
+}
+
+void
 wl_disc(WlWin *w, int cx, int cy, int r, uint32_t rgb)
 {
     if (w == NULL || w->cr == NULL || r <= 0)

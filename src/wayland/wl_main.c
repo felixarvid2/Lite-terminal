@@ -1724,7 +1724,14 @@ print_help(void)
                "  -d, --directory=KATALOG     Starta i den här katalogen\n"
                "  -e, --execute               Kör ett kommando i stället för skalet; resten av argumenten blir kommandot\n"
                "      --no-restore            Återställ inte föregående session\n"
+               "      --experimental-session  Starta i en beständig session\n"
+               "      --no-session            Stäng av beständiga sessioner för den här starten\n"
+               "  sessions                    Lista beständiga sessioner\n"
+               "  attach NAMN                 Öppna ett fönster mot sessionen NAMN\n"
+               "  detach NAMN                 Koppla loss fönstren från sessionen NAMN\n"
+               "  kill NAMN                   Avsluta sessionen NAMN\n"
                "      --migrate-config        Visa hur konfigurationen skulle migreras (torrkörning)\n"
+               "      --profile NAMN          Använd inställningsprofilen NAMN\n"
                "  -h, --help                  Visa den här hjälpen\n"
                "  -V, --version               Visa version och avsluta\n"
                "\n"
@@ -1744,7 +1751,14 @@ print_help(void)
                "  -d, --directory=DIR         Start in this directory\n"
                "  -e, --execute               Run a command instead of the shell; the rest of the arguments become the command\n"
                "      --no-restore            Do not restore the previous session\n"
+               "      --experimental-session  Start in a persistent session\n"
+               "      --no-session            Disable persistent sessions for this start\n"
+               "  sessions                    List persistent sessions\n"
+               "  attach NAME                 Open a window on session NAME\n"
+               "  detach NAME                 Detach windows from session NAME\n"
+               "  kill NAME                   End session NAME\n"
                "      --migrate-config        Show how the configuration would be migrated (dry run)\n"
+               "      --profile NAME          Use the settings profile NAME\n"
                "  -h, --help                  Show this help\n"
                "  -V, --version               Show version and exit\n"
                "\n"
@@ -1766,6 +1780,7 @@ main(int argc, char **argv)
     if (slash != NULL && slash[1] != '\0')
         g_prog = slash + 1;
 
+    const char *profile = NULL;
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
         if (strcmp(a, "--migrate-config") == 0) {
@@ -1776,16 +1791,25 @@ main(int argc, char **argv)
         }
         if (strcmp(a, "--") == 0 || strcmp(a, "-e") == 0 || strcmp(a, "--execute") == 0)
             break;
+        if (strcmp(a, "--profile") == 0 && i + 1 < argc) {
+            profile = argv[++i];
+            continue;
+        }
+        if (strncmp(a, "--profile=", 10) == 0) {
+            profile = a + 10;
+            continue;
+        }
         if ((strcmp(a, "-d") == 0 || strcmp(a, "--directory") == 0) && i + 1 < argc)
             i++;
     }
     Config bootcfg;
-    config_load(&bootcfg);
+    config_load_profile(&bootcfg, profile);
     i18n_init(bootcfg.language);
 
     const char *dir = NULL;
     char **cmd = NULL;
-    int no_restore = 0;
+    int no_restore = 0, session_flag = 0, no_session = 0;
+    const char *attach_name = NULL;
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
         if (strcmp(a, "--") == 0) {
@@ -1806,6 +1830,48 @@ main(int argc, char **argv)
             no_restore = 1;
             continue;
         }
+        if (strcmp(a, "--experimental-session") == 0) {
+            session_flag = 1;
+            continue;
+        }
+        if (strcmp(a, "--no-session") == 0) {
+            no_session = 1;
+            continue;
+        }
+        if (strcmp(a, "--session-bridge") == 0) {
+            if (i + 1 >= argc)
+                return option_error("Missing session name after --session-bridge");
+            return session_bridge_args(argv[i + 1], &argv[i + 2]);
+        }
+        if (strcmp(a, "sessions") == 0)
+            return session_list_cmd();
+        if (strcmp(a, "attach") == 0) {
+            if (i + 1 >= argc)
+                return option_error("Missing session name after attach");
+            attach_name = argv[++i];
+            continue;
+        }
+        if (strcmp(a, "detach") == 0) {
+            if (i + 1 >= argc)
+                return option_error("Missing session name after detach");
+            return session_detach_cmd(argv[++i]);
+        }
+        if (strcmp(a, "kill") == 0) {
+            if (i + 1 >= argc)
+                return option_error("Missing session name after kill");
+            return session_kill_cmd(argv[++i]);
+        }
+        if (strcmp(a, "--profile") == 0) {
+            if (i + 1 >= argc) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "Missing argument for %s", a);
+                return option_error(msg);
+            }
+            i++;
+            continue;
+        }
+        if (strncmp(a, "--profile=", 10) == 0)
+            continue;
         if (strcmp(a, "-t") == 0 || strcmp(a, "--toggle") == 0) {
             /* Wayland saknar motsvarighet till att dölja/visa; behandlas som vanlig start. */
             continue;
@@ -1871,6 +1937,40 @@ main(int argc, char **argv)
         snprintf(workdir, sizeof(workdir), "%s", cwd);
     }
 
+    const char *sess_name = attach_name;
+    if (sess_name == NULL &&
+        (session_flag || (!no_session && bootcfg.persistent_sessions && cmd == NULL)))
+        sess_name = "default";
+    char self_path[PATH_MAX];
+    ssize_t self_len = readlink("/proc/self/exe", self_path, sizeof(self_path) - 1);
+    if (self_len > 0)
+        self_path[self_len] = '\0';
+    else
+        snprintf(self_path, sizeof(self_path), "%s", argv[0] != NULL ? argv[0] : "lightterm-wayland");
+    char *bargv[32];
+    if (sess_name != NULL) {
+        if (!session_name_valid(sess_name))
+            return option_error("Invalid session name");
+        if (session_ensure_server() != 0) {
+            fprintf(stderr, "%s: could not start session server\n", LIGHTTERM_NAME);
+            return 1;
+        }
+        if (!bootcfg.detach_on_close)
+            setenv("LIGHTTERM_SESSION_KILL_ON_CLOSE", "1", 1);
+        int bn = 0;
+        bargv[bn++] = self_path;
+        bargv[bn++] = (char *)"--session-bridge";
+        bargv[bn++] = (char *)sess_name;
+        if (cmd != NULL) {
+            for (int j = 0; cmd[j] != NULL && bn < 31; j++)
+                bargv[bn++] = cmd[j];
+        }
+        bargv[bn] = NULL;
+        cmd = bargv;
+        dir = NULL;
+        no_restore = 1;
+    }
+
     char sock[256];
     wl_socket_path(sock, sizeof(sock));
     if (try_send(sock, workdir, cmd))
@@ -1878,7 +1978,9 @@ main(int argc, char **argv)
 
     WlApp app;
     memset(&app, 0, sizeof(app));
+    snprintf(app.self_path, sizeof(app.self_path), "%s", self_path);
     app.config = bootcfg;
+    app.cfg_mtime = config_file_mtime_ns();
     app.sig_pipe[0] = app.sig_pipe[1] = -1;
     app.listen_fd = -1;
     app.repeat_rate = 25;
@@ -1973,7 +2075,7 @@ main(int argc, char **argv)
             break;
 
         /* Läs terminaldata. */
-        for (int iter = 0; iter < 32 && app.running; iter++) {
+        for (int iter = 0; iter < 4 && app.running; iter++) {
             WlTerm *terms[256];
             int nt = 0;
             wl_collect_terms(&app, terms, &nt, 256);
@@ -1994,6 +2096,15 @@ main(int argc, char **argv)
         }
         if (!app.running)
             break;
+        {
+            WlTerm *cterms[256];
+            int cnt = 0;
+            wl_collect_terms(&app, cterms, &cnt, 256);
+            for (int i = 0; i < cnt; i++) {
+                if (term_compact_wants(&cterms[i]->term))
+                    (void)term_compact(&cterms[i]->term, 16);
+            }
+        }
 
         /* Skriv queued terminalutdata (tangentbord, fokusrapporter m.m.). */
         {
@@ -2023,6 +2134,21 @@ main(int argc, char **argv)
             if (interval < 10)
                 interval = 10;
             app.repeat_next_ms = now + (uint64_t)interval;
+        }
+
+        /* Live-omladdning av konfigurationen. */
+        now = now_ms();
+        if (now >= app.cfg_check_ms + 500) {
+            app.cfg_check_ms = now;
+            long long mt = config_file_mtime_ns();
+            if (mt != app.cfg_mtime) {
+                app.cfg_mtime = mt;
+                char prof[64];
+                snprintf(prof, sizeof(prof), "%s", config_active_profile());
+                config_load_profile(&app.config, prof);
+                i18n_init(app.config.language);
+                wl_app_apply_settings(&app);
+            }
         }
 
         /* Markörblinkning. */

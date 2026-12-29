@@ -57,6 +57,18 @@ static const char *const corpus[] = {
     "\xff\xfe\xc3\x28\xe2\x82\xf0\x9f\x98\x80\xed\xa0\x80\xf4\x90\x80\x80",
     "a\x1b[1;2;3;4;5;6;7;8;9;10;11;12b",
     "\x1b[?1049h\x1b[2Jlots of alt screen text\r\n\x1b[?1049l",
+    "\x1bPq#0;2;100;0;0#0~~\x1b\\",
+    "\x1bPq#0;2;100;0;0#0!999999~-!5~\x1b\\",
+    "\x1bPq\"1;1;1;1#1!10~\x1b\\\x1bPq#0!3~\x1b\\",
+    "\x1b_Ga=T,f=24,s=2,v=2;/wAAAP8AAAD/////\x1b\\",
+    "\x1b_Ga=T,f=100,m=1;iVBORw0KGgo\x1b\\\x1b_Gm=0;AAAA\x1b\\",
+    "\x1b_Ga=T,f=32,s=2,v=2;////AAAA\x1b\\\x1b_Ga=T,f=24;!!\x1b\\",
+    "\x1b[4:0m\x1b[4:1m\x1b[4:5m\x1b[21m\x1b[24m\x1b[58:5:3m\x1b[58:2::1:2:3m\x1b[59m",
+    "\x1b[58;5;1m\x1b[58;2;1;2;3m\x1b[58:2:1:2m\x1b[4:99m",
+    "\x1b]4;1;?\x07\x1b]4;1;#ff0000;2;rgb:00/f/f\x07\x1b]104;1\x07\x1b]104\x07",
+    "\x1b]4;bad;\x07\x1b]4;999;rgb:zz\x07\x1b]104;bad;99\x07",
+    "\x1bP$qm\x1b\\\x1bP$q q\x1b\\\x1bP$q\x1b\\",
+    "\x1bP+q544e\x1b\\\x1bP+q436f;5a5a;52;5353\x1b\\\x1bP+q\x1b\\\x1bP+qzz\x1b\\",
 };
 
 static void

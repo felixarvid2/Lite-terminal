@@ -322,7 +322,8 @@ its tabs, the pane split tree (direction and ratio), the active pane and the
 working directory of each pane to `$XDG_CONFIG_HOME/lightterm/session`
 (`~/.config/lightterm/session` by default). On the next start without a command
 argument, the layout is rebuilt and each pane starts your default shell in its
-saved directory. Closing all windows removes the session file. Use
+saved directory. Closing the last window without persistent sessions removes
+the session file; session windows keep their state in the server instead. Use
 `--no-restore`, `-e`, `-d` or `restore_session=false` to skip restoring.
 
 Running programs are not restored; only the layout and directories are.
@@ -384,6 +385,8 @@ scroll_on_keystroke=true
 shell=
 allow_osc52=false
 restore_session=true
+persistent_sessions=true
+detach_on_close=true
 notifications=false
 visual_bell=false
 language=auto
@@ -421,6 +424,9 @@ window_height=620
 - `osc52_max`: largest OSC 52 clipboard write in bytes of decoded text
   (default: 65536, range 1024–16777216).
 - `restore_session`: restore tabs, panes and directories at start (default: on).
+- `persistent_sessions`: use the session server automatically (default: on).
+  Turn off with `--no-session` for one start.
+- `detach_on_close`: closing a window keeps its session alive (default: on).
 - `notifications`: send OSC 9 and OSC 777 notifications to the desktop when
   the window is not focused (default: off). Uses `notify-send` or `gdbus`.
 - `visual_bell`: flash the header on BEL instead of an audible bell (default:
@@ -455,6 +461,8 @@ LightTerm is built to use as little memory as possible:
   (up to 32) and released when fonts are reloaded or the window closes.
 - The scrollback ring grows only when history fills and shrinks again when
   scrollback is cleared.
+- Inline images (Sixel and Kitty graphics) are bounded: 16 MiB per image,
+  64 MiB total, and the oldest image is dropped first.
 - The stripped binary is about 210 KB.
 
 Measurements on 2026-12-28 (`make bench`, Xvfb 1280×800, DejaVu Sans Mono 11,
@@ -524,5 +532,106 @@ automatically at startup: the original is saved as
 default and reported with their line number, and unknown keys are skipped.
 Run `lightterm --migrate-config` to do a dry run: it prints the report and
 does not change the file or create a backup. Saved files include empty
-`[keys]` and `[themes]` sections for future
-custom bindings and themes.
+`[keys]` and `[themes]` sections.
+
+## Your LightTerm (2.2.0)
+
+- Custom themes live in `~/.config/lightterm/themes/*.ini` and are listed in
+  the theme picker. Keys: `label`, `dark`, `fg`, `bg`, `cursor`,
+  `selection_bg`, `selection_fg`, `color0`–`color15`.
+- Bind actions in `[keys]`, for example `new_tab=ctrl+alt+t`. Bindings
+  override the default key for that action; invalid keys and conflicts are
+  reported with line numbers and skipped. Reset to defaults clears them.
+- Saving `lightterm.ini` applies changes to open windows within about half a
+  second, without a restart.
+- Profiles: `lightterm --profile work` reads `lightterm.ini` and then
+  `~/.config/lightterm/profiles/work.ini`. Saved settings go to the active
+  profile file.
+
+## Appearance (2.3.0)
+
+- `opacity=0.95` (0.3–1.0) makes the terminal background see-through on a
+  compositing desktop. On X11 the window stays opaque when no compositing
+  manager is present. On Wayland only the terminal background gets alpha;
+  text and cursor stay opaque.
+- `padding=8` (0–40) sets the inner padding around the terminal text.
+- The theme picker has a filter field and a preview of the background,
+  foreground, cursor and all 16 palette colors.
+
+## Terminal compatibility (2.4.0)
+
+- Terminfo entries `lightterm` and `lightterm-256color` are installed under
+  `share/terminfo`. Set `term_name` in `[behavior]` to choose the `TERM` value
+  given to child shells; the default stays `xterm-256color`.
+- SGR `4:0`–`4:5` select no, straight, double, curly, dotted and dashed
+  underline. SGR `21` gives double underline and `24` turns it off. SGR `58`
+  and `59` set and reset the underline color.
+- OSC 4 sets or queries palette entries 0–15, and OSC 104 resets one entry or
+  the whole palette to the theme. DECRQSS answers SGR, cursor style and
+  scroll region queries. XTGETTCAP answers terminfo capability queries for
+  `TN`, `Co`, `RGB`, `Su`, `Ss`, `Smulx` and `Setulc`.
+
+## Shell integration (2.5.0)
+
+- `lightterm --install-integration [bash|zsh|fish|nu]` adds the integration
+  source line to the shell's rc file after confirmation and saves a `.bak`
+  copy. It does nothing if the line is already there.
+  `--remove-integration` removes the line again.
+- Nushell integration is available in `lightterm-integration.nu` alongside
+  the bash, zsh and fish scripts. The scripts send OSC 7 and OSC 133; other
+  shells can do the same.
+- OSC 133;D exit status separates an idle prompt from a running command.
+  Close confirmation and background notifications use that state.
+
+## Keyboard access and scale (2.6.0)
+
+- Tab and Shift+Tab move focus through the preferences dialog with a visible
+  focus ring. Space and Enter activate the focused control, arrow keys change
+  values and move in lists, and Esc closes the dialog or dropdown. F10 opens
+  the menu; menus, dropdowns, the search bar and the paste confirmation work
+  from the keyboard.
+- `ui_scale` (0.5–3.0, default 1.0) scales the header, menus, dialogs and
+  search bar text separately from the terminal font size. On Wayland the
+  compositor scale still applies on top.
+
+## Fast under load (2.7.0)
+
+- Each event-loop turn reads at most 64 KiB from a terminal (both backends), so
+  keys, pointer events and redraws run between reads while a program writes
+  large output.
+- Scrollback compression is time-sliced: when the terminal is busy, up to 16
+  rows are compacted per turn instead of waiting for idle.
+- The benchmark script adds sustained output (`yes`), an image-heavy
+  scrollback, split panes and search in a full scrollback. Peak memory, time,
+  idle CPU and key-to-paint latency are reported for X11 and Wayland.
+
+## Persistent sessions (3.0.0)
+
+Persistent sessions are on by default. One background process per user owns
+the terminals; closing the window detaches it. Use `--no-session` to get the
+old window-local behaviour, or `--experimental-session` to force a session
+start with a command.
+
+```sh
+lightterm --experimental-session   # attach to session "default"
+lightterm attach work              # open a window on session "work"
+lightterm sessions                 # list sessions
+lightterm detach work              # close the window, keep the shell
+lightterm kill work                # end the session
+```
+
+Closing a window detaches it. All shells and panes in the window keep
+running in the server, and the next attach replays the output log (up to
+4 MiB) for every pane so the same screen, tab layout and directories come
+back. New tabs and new panes get their own server sessions (`NAME`, `NAME.1`,
+`NAME.2`, ...). Closing a tab or a pane explicitly ends only that pane's
+shell; with `detach_on_close=false` closing the window ends all panes in the
+window. The socket is in `$XDG_RUNTIME_DIR` (or a private directory under
+`/tmp`), mode 0600, with peer UID check and bounded messages. Session names,
+sizes, working directories, pane groups and the layout of each session (tabs,
+splits, active tab and active pane) are saved in
+`$XDG_STATE_HOME/lightterm/sessions.state` (format 2) for recovery after a
+server restart. The server exits when no client and no session remain. A
+removed or replaced socket, or an unexpected shutdown, makes the server exit
+without writing the state file, so saved sessions are not overwritten; only a
+normal exit with no sessions left clears it.

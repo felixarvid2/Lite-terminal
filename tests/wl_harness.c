@@ -1641,6 +1641,17 @@ handle_line(char *line)
         fflush(stdout);
         return;
     }
+    if (strcmp(line, "close") == 0) {
+        if (g_toplevel_res != NULL) {
+            xdg_toplevel_send_close(g_toplevel_res);
+            flush_clients();
+            printf("close:sent\n");
+        } else {
+            printf("close:none\n");
+        }
+        fflush(stdout);
+        return;
+    }
     if (strcmp(line, "getclip") == 0) {
         do_getclip();
         return;

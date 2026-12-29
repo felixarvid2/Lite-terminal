@@ -124,6 +124,13 @@ else
     BIG_MS=$(( ($(date +%s%N) - BIG_START) / 1000000 ))
     printf '%-38s %10s %10s %10s\n' "100 000 rader (högsta RSS)" "$BPERM" "-" "$BIG_MS"
 
+    # 4b. Ihållande utdata: yes i två sekunder.
+    measure "Ihållande utdata (yes 2 s)" sh -c 'yes 2>/dev/null | head -c 40000000; true; sleep 0'
+
+    # 4c. Bildtung scrollback: många små Sixel-bilder.
+    measure "Bildtung scrollback (300 Sixel)" sh -c \
+        'i=0; while [ $i -lt 300 ]; do printf "\033Pq\\"1;1;1;1#1!4~\033\\\\"; i=$((i+1)); done; sleep 1'
+
     # 5. Många flikar: öppna 3 extra flikar med xdotool och mät minnet
     "$BIN" --no-restore -e sh -c 'sleep 6' >/dev/null 2>&1 &
     MPID=$!
@@ -146,6 +153,35 @@ else
     fi
     kill -9 "$MPID" 2>/dev/null
     wait "$MPID" 2>/dev/null
+
+    # 5b. Åtta paneler och sökning i full scrollback.
+    "$BIN" --no-restore -e sh -c 'sleep 8' >/dev/null 2>&1 &
+    PPID8=$!
+    WID=""
+    for _ in $(seq 1 40); do
+        WID=$(xdotool search --onlyvisible --class LightTerm 2>/dev/null | head -n 1)
+        [ -n "$WID" ] && break
+        sleep 0.1
+    done
+    if [ -n "$WID" ] && command -v xdotool >/dev/null 2>&1; then
+        xdotool windowfocus --sync "$WID" 2>/dev/null || true
+        sleep 0.2
+        for _ in 1 2 3; do
+            xdotool key --clearmodifiers ctrl+shift+r
+            sleep 0.3
+        done
+        xdotool key --clearmodifiers ctrl+shift+d
+        sleep 0.3
+        printf '%-38s %10s %10s %10s\n' "5 paneler (delade)" "$(rss_kb "$PPID8")" "$(pss_kb "$PPID8")" "-"
+        xdotool key --clearmodifiers ctrl+shift+f
+        sleep 0.3
+        xdotool type --delay 5 'rad 99999'
+        sleep 0.5
+        printf '%-38s %10s %10s %10s\n' "Sökning i full scrollback" "$(rss_kb "$PPID8")" "$(pss_kb "$PPID8")" "-"
+        xdotool key Escape
+    fi
+    kill -9 "$PPID8" 2>/dev/null
+    wait "$PPID8" 2>/dev/null
 
     # 6. Ledig CPU: markören blinkar, inget annat händer.
     "$BIN" --no-restore -e sh -c 'sleep 6' >/dev/null 2>&1 &

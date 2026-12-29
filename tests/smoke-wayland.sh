@@ -21,6 +21,11 @@ cleanup() {
     if [ -n "${SMOKE_OUT:-}" ] && [ -d "$SMOKE_OUT" ]; then
         cp -f "$WORK"/*.png "$WORK"/*.log "$WORK"/*.exit "$SMOKE_OUT"/ 2>/dev/null || true
     fi
+    if [ -n "${APP:-}" ] && [ -x "$APP" ] && [ -S "$XDG_RUNTIME_DIR/lightterm-session-$(id -u).sock" ]; then
+        "$APP" sessions 2>/dev/null | while IFS=$'\t' read -r n _; do
+            [ -n "$n" ] && [ "$n" != "No" ] && "$APP" kill "$n" >/dev/null 2>&1
+        done
+    fi
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -654,6 +659,165 @@ sleep 0.3
 send 'move 300 15' 'scroll -2'
 sleep 0.3
 finish_case
+
+# 29. Beständiga sessioner: nya flikar och paneler följer med efter stäng och attach.
+# Riktiga LightTerm-fönster mot wl_harness; servern äger alla panel-PTY:er.
+SESS_STATE_DIR=$WORK/state
+export XDG_STATE_HOME=$SESS_STATE_DIR
+mkdir -p "$XDG_STATE_HOME"
+ST=$XDG_STATE_HOME/lightterm/sessions.state
+cat > "$HOME/tt.sh" <<'TT'
+printf '\033]0;%s\007' "$1"
+TT
+
+SESS_PID=""
+HS_PID=""
+sess_start() {
+    SESS_NAME=$1
+    shift
+    SESS_SOCK="wl-sess-$SESS_NAME-$$"
+    coproc HS { "$HARNESS" "$SESS_SOCK"; }
+    HS_PID=$HS_PID
+    local ready=""
+    read -r -t 5 ready <&${HS[0]} || true
+    if [ "$ready" != "READY $SESS_SOCK" ]; then
+        fail "$SESS_NAME: harness startade inte (fick: $ready)"
+        return 1
+    fi
+    (
+        WAYLAND_DISPLAY=$SESS_SOCK \
+        timeout 20 "$APP" "$@" >"$WORK/$SESS_NAME.log" 2>&1
+        echo $? >"$WORK/$SESS_NAME.exit"
+    ) &
+    SESS_PID=$!
+    sleep 1.8
+}
+
+sess_send() {
+    printf '%s\n' "$@" >&${HS[1]} 2>/dev/null || true
+}
+
+sess_title() {
+    sess_send title
+    local t=""
+    read -r -t 3 t <&${HS[0]} || true
+    printf '%s' "$t"
+}
+
+sess_close() {
+    local name=$1
+    sess_send close
+    local r=""
+    read -r -t 3 r <&${HS[0]} || true
+    wait "$SESS_PID" 2>/dev/null || true
+    local rc=""
+    [ -f "$WORK/$name.exit" ] && rc=$(cat "$WORK/$name.exit")
+    if [ "$rc" != "0" ]; then
+        fail "$name: app avslutade med $rc"
+        sed 's/^/  app: /' "$WORK/$name.log" 2>/dev/null | head -5 >&2
+    fi
+    sess_send quit
+    wait "$HS_PID" 2>/dev/null || true
+}
+
+sess_expect() {
+    local what=$1 want=$2
+    local got
+    got=$(sess_title)
+    if [ "$got" != "$want" ]; then
+        fail "$what: väntade '$want', fick '$got'"
+    else
+        echo "ok: $what"
+    fi
+}
+
+rm -f "$ST"
+if sess_start sflow1 attach flow -e sh; then
+    sess_send 'type sh $HOME/tt.sh BASEONE' 'key 28 1 0' 'key 28 0 0'
+    sleep 0.6
+    sess_expect "sessionflöde: flik 1" 'title:BASEONE — LightTerm'
+    sess_send 'combo 5 20'
+    sleep 0.6
+    sess_send 'type sh $HOME/tt.sh TABTWO' 'key 28 1 0' 'key 28 0 0'
+    sleep 0.6
+    sess_expect "sessionflöde: ny flik" 'title:TABTWO — LightTerm'
+    sess_send 'combo 5 19'
+    sleep 0.6
+    sess_send 'type sh $HOME/tt.sh SPLITONE' 'key 28 1 0' 'key 28 0 0'
+    sleep 0.6
+    sess_expect "sessionflöde: ny panel" 'title:SPLITONE — LightTerm'
+    sleep 0.4
+    NS=$(grep -c '^S ' "$ST" 2>/dev/null || true)
+    NL=$(grep -c '^L flow ' "$ST" 2>/dev/null || true)
+    [ "$NS" = "3" ] && echo "ok: sessionflöde: 3 paneler i tillståndet" || fail "sessionflöde: väntade 3 paneler, fick $NS"
+    [ "$NL" = "1" ] && echo "ok: sessionflöde: layout sparas" || fail "sessionflöde: layout saknas i tillståndet"
+    PIDS=$(grep '^S ' "$ST" | awk '{print $4}' | tr '\n' ' ')
+    sess_close sflow1
+    sleep 0.3
+    NS=$(grep -c '^S ' "$ST" 2>/dev/null || true)
+    PIDS2=$(grep '^S ' "$ST" | awk '{print $4}' | tr '\n' ' ')
+    [ "$NS" = "3" ] && [ "$PIDS2" = "$PIDS" ] && echo "ok: sessionflöde: stängning behåller panelerna" || \
+        fail "sessionflöde: stängning ändrade tillståndet ($NS paneler)"
+    if sess_start sflow2 attach flow -e sh; then
+        sess_expect "attach: aktiv panel" 'title:SPLITONE — LightTerm'
+        sess_send 'combo 4 104'
+        sleep 0.5
+        sess_expect "attach: flik 1" 'title:BASEONE — LightTerm'
+        sess_send 'combo 4 109'
+        sleep 0.5
+        sess_expect "attach: flik 2" 'title:SPLITONE — LightTerm'
+        sess_send 'click 1 150 150'
+        sleep 0.5
+        sess_expect "attach: delad panel" 'title:TABTWO — LightTerm'
+        sess_send 'type sh $HOME/tt.sh RESTORED' 'key 28 1 0' 'key 28 0 0'
+        sleep 0.6
+        sess_expect "attach: skalet lever" 'title:RESTORED — LightTerm'
+        sess_close sflow2
+        # 29b. Serveravslut: tillståndet får inte skrivas över av misstag.
+        BEFORE=$(cat "$ST" 2>/dev/null)
+        rm -f "$XDG_RUNTIME_DIR"/lightterm-session-*.sock
+        sleep 2.2
+        AFTER=$(cat "$ST" 2>/dev/null)
+        [ -n "$BEFORE" ] && [ "$AFTER" = "$BEFORE" ] && echo "ok: serveravslut behåller tillståndet" || \
+            fail "serveravslut: tillståndet ändrades"
+        if sess_start sflow3 attach flow; then
+            sess_send 'type sh $HOME/tt.sh NEW1' 'key 28 1 0' 'key 28 0 0'
+            sleep 0.7
+            sess_expect "återställning: aktiv panel" 'title:NEW1 — LightTerm'
+            sess_send 'combo 4 104'
+            sleep 0.5
+            sess_send 'type sh $HOME/tt.sh NEW2' 'key 28 1 0' 'key 28 0 0'
+            sleep 0.7
+            sess_expect "återställning: flik 1" 'title:NEW2 — LightTerm'
+            sess_send 'combo 4 109'
+            sleep 0.5
+            sess_expect "återställning: flik 2" 'title:NEW1 — LightTerm'
+            sess_send 'click 1 600 150'
+            sleep 0.5
+            sess_expect "återställning: höger panel" 'title:~ — LightTerm'
+            sess_send 'type sh $HOME/tt.sh NEW3' 'key 28 1 0' 'key 28 0 0'
+            sleep 0.7
+            sess_expect "återställning: höger skal" 'title:NEW3 — LightTerm'
+            NS=$(grep -c '^S ' "$ST" 2>/dev/null || true)
+            [ "$NS" = "3" ] && echo "ok: återställning: 3 paneler" || fail "återställning: väntade 3 paneler, fick $NS"
+            sess_close sflow3
+        fi
+        "$APP" kill flow >/dev/null 2>&1 && echo "ok: sessionflöde: kill" || fail "sessionflöde: kill"
+    fi
+fi
+
+# Session commands utan kompositör (kräver ingen Wayland-skärm)
+SOUT=$("$APP" sessions 2>/dev/null)
+case "$SOUT" in *"No sessions"*) echo "ok: wl sessions utan server" ;; *) fail "wl sessions utan server: $SOUT" ;; esac
+WAYLAND_DISPLAY= "$APP" attach wl-smoke >/dev/null 2>&1 || true
+sleep 0.3
+WSO=$(stat -c '%a' "$XDG_RUNTIME_DIR"/lightterm-session-*.sock 2>/dev/null | head -n1)
+[ "$WSO" = "600" ] && echo "ok: wl sessionssocket 0600" || fail "wl sessionssocket rättighet: $WSO"
+(printf 'echo WL_SMOKE_OK\n'; sleep 0.4) |
+    timeout 2 "$APP" --session-bridge wl-smoke >"$WORK/sess.out" 2>&1 || true
+grep -aq "WL_SMOKE_OK" "$WORK/sess.out" && echo "ok: wl session bridge" || fail "wl session bridge"
+"$APP" sessions 2>/dev/null | grep -q "wl-smoke" && echo "ok: wl sessions listar" || fail "wl sessions listar inte"
+"$APP" kill wl-smoke >/dev/null 2>&1 && echo "ok: wl kill" || fail "wl kill"
 
 if [ "$FAILS" -gt 0 ]; then
     echo "$FAILS fel" >&2

@@ -299,8 +299,9 @@ När sista fönstret stängs sparar LightTerm fönsterstorlek, flikar,
 panelindelning (riktning och andel), aktiv panel och varje panels arbetskatalog i
 `$XDG_CONFIG_HOME/lightterm/session` (`~/.config/lightterm/session` som
 standard). Vid nästa start utan kommando byggs layouten upp igen och varje panel
-startar ditt standardskal i sin sparade katalog. Stängs alla fönster tas
-sessionfilen bort. Använd `--no-restore`, `-e`, `-d` eller
+startar ditt standardskal i sin sparade katalog. Stängs sista fönstret utan
+beständiga sessioner tas sessionfilen bort; sessionsfönster behåller sitt
+tillstånd i servern i stället. Använd `--no-restore`, `-e`, `-d` eller
 `restore_session=false` för att hoppa över återställningen. Pågående program
 återställs inte, bara layout och kataloger.
 
@@ -327,6 +328,8 @@ scroll_on_keystroke=true
 shell=
 allow_osc52=false
 restore_session=true
+persistent_sessions=true
+detach_on_close=true
 notifications=false
 visual_bell=false
 language=auto
@@ -360,6 +363,8 @@ window_height=620
   intervall 1024–16777216).
 - `restore_session`: återställ flikar, paneler och kataloger vid start
   (standard: på).
+- `persistent_sessions`: använder sessionsservern automatiskt (standard: på).
+- `detach_on_close`: att stänga ett fönster behåller sessionen (standard: på).
 - `notifications`: skicka OSC 9- och OSC 777-aviseringar till skrivbordet när
   fönstret inte har fokus (standard: av). Använder `notify-send` eller `gdbus`.
 - `visual_bell`: blinka i sidhuvudet vid BEL i stället för ljud (standard: av).
@@ -386,6 +391,8 @@ fönster stängs.
   är stilla.
 - Feta och kursiva teckensnitt laddas först när de behövs; reservteckensnitt
   cachas (högst 32) och släpps när teckensnitt laddas om eller fönstret stängs.
+- Inline-bilder (Sixel och Kitty-grafik) är begränsade: 16 MiB per bild,
+  64 MiB totalt, och den äldsta bilden kastas först.
 - Den strippade binären är cirka 210 KB.
 
 Mätningar 2026-12-28 (`make bench`, Xvfb 1280×800, DejaVu Sans Mono 11, mörkt
@@ -454,4 +461,107 @@ ogiltiga värden kläms eller ersätts med standardvärdet och rapporteras med
 radnummer, och okända nycklar hoppas över. Kör `lightterm --migrate-config`
 för en torrkörning: den skriver rapporten utan att ändra filen eller skapa
 en säkerhetskopia. Sparade filer innehåller tomma `[keys]` och
-`[themes]`-avsnitt för kommande egna bindningar och teman.
+`[themes]`-avsnitt.
+
+## Din LightTerm (2.2.0)
+
+- Egna teman ligger i `~/.config/lightterm/themes/*.ini` och visas i
+  temaväljaren. Nycklar: `label`, `dark`, `fg`, `bg`, `cursor`,
+  `selection_bg`, `selection_fg`, `color0`–`color15`.
+- Bind om åtgärder i `[keys]`, till exempel `new_tab=ctrl+alt+t`. Bindningen
+  ersätter standardtangenten för åtgärden; ogiltiga tangenter och krockar
+  rapporteras med radnummer och hoppas över. Återställ standard rensar dem.
+- Spara `lightterm.ini` så tillämpas ändringar på öppna fönster inom ungefär
+  en halv sekund, utan omstart.
+- Profiler: `lightterm --profile work` läser `lightterm.ini` och därefter
+  `~/.config/lightterm/profiles/work.ini`. Sparade inställningar hamnar i
+  den aktiva profilfilen.
+
+## Utseende (2.3.0)
+
+- `opacity=0.95` (0,3–1,0) gör terminalbakgrunden genomskinlig på ett skrivbord
+  med compositing. På X11 förblir fönstret ogenomskinligt när ingen
+  compositing-hanterare finns. På Wayland får bara terminalbakgrunden alfa;
+  text och markör är ogenomskinliga.
+- `padding=8` (0–40) styr den inre marginalen runt terminaltexten.
+- Temaväljaren har ett filterfält och en förhandsvisning av bakgrund,
+  förgrund, markör och alla 16 palettfärger.
+
+## Terminalkompatibilitet (2.4.0)
+
+- Terminfoposterna `lightterm` och `lightterm-256color` installeras under
+  `share/terminfo`. Sätt `term_name` i `[behavior]` för att välja `TERM` till
+  barnskalet; standarden är fortfarande `xterm-256color`.
+- SGR `4:0`–`4:5` väljer ingen, rak, dubbel, vågig, streckad och luckerad
+  understrykning. SGR `21` ger dubbel understrykning och `24` stänger av.
+  SGR `58` och `59` sätter och återställer understrykningsfärgen.
+- OSC 4 sätter eller frågar palettindex 0–15, och OSC 104 återställer en post
+  eller hela paletten till temat. DECRQSS svarar på frågor om SGR,
+  markörform och rullningsområde. XTGETTCAP svarar på terminfofrågor för
+  `TN`, `Co`, `RGB`, `Su`, `Ss`, `Smulx` och `Setulc`.
+
+## Skalintegration (2.5.0)
+
+- `lightterm --install-integration [bash|zsh|fish|nu]` lägger till
+  integrationsraden i skalets rc-fil efter bekräftelse och sparar en `.bak`-
+  kopia. Den gör inget om raden redan finns.
+  `--remove-integration` tar bort raden igen.
+- Nushell-integrationen finns i `lightterm-integration.nu` tillsammans med
+  skripten för bash, zsh och fish. Skripten skickar OSC 7 och OSC 133; andra
+  skal kan göra samma sak.
+- Utgångsstatusen från OSC 133;D skiljer en ledig prompt från ett körande
+  kommando. Stängningsbekräftelse och bakgrundsnotiser använder det läget.
+
+## Tangentbord och skalning (2.6.0)
+
+- Tab och Skift+Tab flyttar fokus genom inställningarna med en synlig
+  fokusring. Blanksteg och Retur aktiverar fokuserat reglage, piltangenter
+  ändrar värden och flyttar i listor, och Esc stänger dialogen eller listan.
+  F10 öppnar menyn; menyer, rullgardinslistor, sökfältet och
+  inklistringsdialogen går att styra med tangentbordet.
+- `ui_scale` (0,5–3,0, standard 1,0) skalar texten i sidhuvud, menyer,
+  dialoger och sökfältet separat från terminalens teckenstorlek. På Wayland
+  tillkommer kompositorns skalning ovanpå.
+
+## Snabb under last (2.7.0)
+
+- Varje varv i händelseloopen läser högst 64 KiB från en terminal (båda
+  bakändarna), så tangenter, pekare och ritning hinner emellan när ett
+  program skriver mycket utdata.
+- Komprimeringen av scrollback är tidsdelad: när terminalen är upptagen
+  komprimeras högst 16 rader per varv i stället för att vänta på ledighet.
+- Prestandaskriptet har nya fall för ihållande utdata (`yes`), bildtung
+  scrollback, delade paneler och sökning i full scrollback. Högsta minne,
+  tid, ledig CPU och tangent-till-skärm redovisas för X11 och Wayland.
+
+## Beständiga sessioner (3.0.0)
+
+Beständiga sessioner är på som standard. En bakgrundsprocess per användare
+äger terminalerna; att stänga fönstret kopplar loss det. Använd
+`--no-session` för det gamla lokala beteendet, eller `--experimental-session`
+för att tvinga sessionsstart med ett kommando.
+
+```sh
+lightterm --experimental-session   # koppla till sessionen "default"
+lightterm attach jobb              # öppna ett fönster mot sessionen "jobb"
+lightterm sessions                 # lista sessioner
+lightterm detach jobb              # stäng fönstret, behåll skalet
+lightterm kill jobb                # avsluta sessionen
+```
+
+Att stänga ett fönster kopplar loss det. Alla skal och paneler i fönstret
+fortsätter i servern och nästa anslutning spelar upp utdataloggen (högst
+4 MiB) för varje panel så att samma bild, flikindelning och kataloger kommer
+tillbaka. Nya flikar och nya paneler får egna serversessioner (`NAMN`,
+`NAMN.1`, `NAMN.2`, ...). Att stänga en flik eller panel uttryckligen
+avslutar bara panelens skal; med `detach_on_close=false` avslutar
+fönsterstängningen alla paneler i fönstret. Socketen ligger i
+`$XDG_RUNTIME_DIR` (eller en privat katalog under `/tmp`), har rättighet
+0600, kontrollerar motpartens användar-ID och tar emot begränsade
+meddelanden. Sessionens namn, storlek, arbetskataloger, panelgrupper och
+layout (flikar, delningar, aktiv flik och aktiv panel) sparas i
+`$XDG_STATE_HOME/lightterm/sessions.state` (format 2) för återställning
+efter en serveromstart. Servern avslutas när ingen klient och ingen session
+finns kvar. En borttagen eller ersatt socket, eller ett oväntat avslut, gör
+att servern avslutas utan att skriva tillståndsfilen, så sparade sessioner
+skrivs inte över; bara en normal avslutning utan sessioner rensar den.

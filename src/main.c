@@ -34,6 +34,15 @@ print_help(void)
                "  -t, --toggle                Visa eller dölj fönstret i en redan startad LightTerm\n"
                "      --no-restore            Återställ inte föregående session\n"
                "      --migrate-config        Visa hur konfigurationen skulle migreras (torrkörning)\n"
+               "      --profile NAMN          Använd inställningsprofilen NAMN\n"
+               "      --install-integration [SKAL]  Installera skalintegration (bash, zsh, fish, nu)\n"
+               "      --remove-integration [SKAL]   Ta bort skalintegration\n"
+               "      --experimental-session  Starta i en beständig session\n"
+               "      --no-session            Stäng av beständiga sessioner för den här starten\n"
+               "  sessions                    Lista beständiga sessioner\n"
+               "  attach NAMN                 Öppna ett fönster mot sessionen NAMN\n"
+               "  detach NAMN                 Koppla loss fönstren från sessionen NAMN\n"
+               "  kill NAMN                   Avsluta sessionen NAMN\n"
                "  -h, --help                  Visa den här hjälpen\n"
                "  -V, --version               Visa version och avsluta\n"
                "\n"
@@ -57,6 +66,15 @@ print_help(void)
                "  -t, --toggle                Show or hide the window in an already running LightTerm\n"
                "      --no-restore            Do not restore the previous session\n"
                "      --migrate-config        Show how the configuration would be migrated (dry run)\n"
+               "      --profile NAME          Use the settings profile NAME\n"
+               "      --install-integration [SHELL]  Install shell integration (bash, zsh, fish, nu)\n"
+               "      --remove-integration [SHELL]   Remove shell integration\n"
+               "      --experimental-session  Start in a persistent session\n"
+               "      --no-session            Disable persistent sessions for this start\n"
+               "  sessions                    List persistent sessions\n"
+               "  attach NAME                 Open a window on session NAME\n"
+               "  detach NAME                 Detach windows from session NAME\n"
+               "  kill NAME                   End session NAME\n"
                "  -h, --help                  Show this help\n"
                "  -V, --version               Show version and exit\n"
                "\n"
@@ -195,6 +213,227 @@ listen_socket(const char *path)
     return fd;
 }
 
+static int
+integration_shell_ok(const char *s)
+{
+    return s != NULL && (strcmp(s, "bash") == 0 || strcmp(s, "zsh") == 0 ||
+                         strcmp(s, "fish") == 0 || strcmp(s, "nu") == 0);
+}
+
+static const char *
+integration_script(const char *shell)
+{
+    if (strcmp(shell, "zsh") == 0) return "/usr/local/share/lightterm/lightterm-integration.zsh";
+    if (strcmp(shell, "fish") == 0) return "/usr/local/share/lightterm/lightterm-integration.fish";
+    if (strcmp(shell, "nu") == 0) return "/usr/local/share/lightterm/lightterm-integration.nu";
+    return "/usr/local/share/lightterm/lightterm-integration.bash";
+}
+
+static void
+integration_rc_path(const char *shell, char *out, size_t sz)
+{
+    const char *home = getenv("HOME");
+    if (home == NULL || home[0] == '\0')
+        home = "/";
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (strcmp(shell, "bash") == 0) {
+        snprintf(out, sz, "%s/.bashrc", home);
+    } else if (strcmp(shell, "zsh") == 0) {
+        const char *zd = getenv("ZDOTDIR");
+        snprintf(out, sz, "%s/.zshrc", (zd != NULL && zd[0] != '\0') ? zd : home);
+    } else if (strcmp(shell, "fish") == 0) {
+        if (xdg != NULL && xdg[0] != '\0')
+            snprintf(out, sz, "%s/fish/config.fish", xdg);
+        else
+            snprintf(out, sz, "%s/.config/fish/config.fish", home);
+    } else {
+        if (xdg != NULL && xdg[0] != '\0')
+            snprintf(out, sz, "%s/nushell/config.nu", xdg);
+        else
+            snprintf(out, sz, "%s/.config/nushell/config.nu", home);
+    }
+}
+
+static void
+integration_line(const char *shell, char *out, size_t sz)
+{
+    const char *script = integration_script(shell);
+    if (strcmp(shell, "fish") == 0)
+        snprintf(out, sz, "test -n \"$LIGHTTERM\"; and source %s", script);
+    else if (strcmp(shell, "nu") == 0)
+        snprintf(out, sz, "if ($env.LIGHTTERM? != null) { source \"%s\" }", script);
+    else
+        snprintf(out, sz, "[ -n \"$LIGHTTERM\" ] && . %s", script);
+}
+
+static int
+integration_mkdirs(const char *path)
+{
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    char *slash = strrchr(tmp, '/');
+    if (slash == NULL || slash == tmp)
+        return 0;
+    *slash = '\0';
+    for (char *p = tmp + 1; *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0700);
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
+        return -1;
+    return 0;
+}
+
+static char *
+integration_read(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL)
+        return NULL;
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    char chunk[4096];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+        if (len + n + 1 > cap) {
+            size_t ncap = cap == 0 ? 8192 : cap * 2;
+            while (ncap < len + n + 1)
+                ncap *= 2;
+            char *nb = realloc(buf, ncap);
+            if (nb == NULL) {
+                free(buf);
+                fclose(fp);
+                return NULL;
+            }
+            buf = nb;
+            cap = ncap;
+        }
+        memcpy(buf + len, chunk, n);
+        len += n;
+    }
+    fclose(fp);
+    if (buf == NULL)
+        buf = calloc(1, 1);
+    else
+        buf[len] = '\0';
+    return buf;
+}
+
+static void
+integration_backup(const char *path)
+{
+    char bak[PATH_MAX + 8];
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    char *data = integration_read(path);
+    if (data == NULL)
+        return;
+    FILE *fp = fopen(bak, "wb");
+    if (fp != NULL) {
+        fwrite(data, 1, strlen(data), fp);
+        fclose(fp);
+    }
+    free(data);
+}
+
+static int
+integration_has_line(const char *data, const char *shell)
+{
+    char ext[16];
+    snprintf(ext, sizeof(ext), "lightterm-integration.%s",
+             strcmp(shell, "nu") == 0 ? "nu" : shell);
+    return strstr(data, ext) != NULL;
+}
+
+static int
+integration_edit(const char *shell, int remove)
+{
+    char rc[PATH_MAX];
+    integration_rc_path(shell, rc, sizeof(rc));
+    char line[PATH_MAX + 128];
+    integration_line(shell, line, sizeof(line));
+    char *data = integration_read(rc);
+    if (remove) {
+        if (data == NULL) {
+            printf(i18n_is_sv() ? "Ingen skalintegration i %s.\n" : "No shell integration in %s.\n", rc);
+            return 0;
+        }
+        if (!integration_has_line(data, shell)) {
+            printf(i18n_is_sv() ? "Ingen skalintegration i %s.\n" : "No shell integration in %s.\n", rc);
+            free(data);
+            return 0;
+        }
+        integration_backup(rc);
+        char tmp[PATH_MAX + 8];
+        snprintf(tmp, sizeof(tmp), "%s.tmp", rc);
+        FILE *out = fopen(tmp, "wb");
+        if (out == NULL) {
+            fprintf(stderr, "%s: %s: %s\n", LIGHTTERM_NAME, rc, strerror(errno));
+            free(data);
+            return 1;
+        }
+        char *p = data;
+        while (*p != '\0') {
+            char *nl = strchr(p, '\n');
+            size_t len = nl != NULL ? (size_t)(nl - p) : strlen(p);
+            if (len < 4096 && !(memmem(p, len, "lightterm-integration.", 21) != NULL &&
+                                 memmem(p, len, "LIGHTTERM", 10) != NULL))
+                fwrite(p, 1, len + (nl != NULL ? 1 : 0), out);
+            p += len + (nl != NULL ? 1 : 0);
+        }
+        fclose(out);
+        if (rename(tmp, rc) != 0) {
+            fprintf(stderr, "%s: %s: %s\n", LIGHTTERM_NAME, rc, strerror(errno));
+            unlink(tmp);
+            free(data);
+            return 1;
+        }
+        free(data);
+        printf(i18n_is_sv() ? "Skalintegration borttagen från %s.\n" : "Shell integration removed from %s.\n", rc);
+        return 0;
+    }
+    printf(i18n_is_sv() ? "Installera skalintegration för %s i %s? [j/N] " : "Install shell integration for %s in %s? [y/N] ", shell, rc);
+    fflush(stdout);
+    char ans[32] = "";
+    if (fgets(ans, sizeof(ans), stdin) == NULL) {
+        printf("\n");
+        free(data);
+        return 0;
+    }
+    if (!(ans[0] == 'y' || ans[0] == 'Y' || ans[0] == 'j' || ans[0] == 'J')) {
+        printf(i18n_is_sv() ? "Avbrutet.\n" : "Cancelled.\n");
+        free(data);
+        return 0;
+    }
+    if (data != NULL && integration_has_line(data, shell)) {
+        printf(i18n_is_sv() ? "Skalintegrationen finns redan i %s.\n" : "Shell integration is already in %s.\n", rc);
+        free(data);
+        return 0;
+    }
+    if (integration_mkdirs(rc) != 0) {
+        fprintf(stderr, "%s: %s: %s\n", LIGHTTERM_NAME, rc, strerror(errno));
+        free(data);
+        return 1;
+    }
+    if (data != NULL)
+        integration_backup(rc);
+    int need_nl = data != NULL && data[0] != '\0' && data[strlen(data) - 1] != '\n';
+    free(data);
+    FILE *fp = fopen(rc, "ab");
+    if (fp == NULL) {
+        fprintf(stderr, "%s: %s: %s\n", LIGHTTERM_NAME, rc, strerror(errno));
+        return 1;
+    }
+    if (need_nl)
+        fputc('\n', fp);
+    fprintf(fp, "%s\n", line);
+    fclose(fp);
+    printf(i18n_is_sv() ? "Skalintegration installerad i %s.\n" : "Shell integration installed in %s.\n", rc);
+    return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -204,6 +443,7 @@ main(int argc, char **argv)
     if (slash != NULL && slash[1] != '\0')
         g_prog = slash + 1;
 
+    const char *profile = NULL;
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
         if (strcmp(a, "--migrate-config") == 0) {
@@ -214,16 +454,25 @@ main(int argc, char **argv)
         }
         if (strcmp(a, "--") == 0 || strcmp(a, "-e") == 0 || strcmp(a, "--execute") == 0)
             break;
+        if (strcmp(a, "--profile") == 0 && i + 1 < argc) {
+            profile = argv[++i];
+            continue;
+        }
+        if (strncmp(a, "--profile=", 10) == 0) {
+            profile = a + 10;
+            continue;
+        }
         if ((strcmp(a, "-d") == 0 || strcmp(a, "--directory") == 0) && i + 1 < argc)
             i++;
     }
     Config bootcfg;
-    config_load(&bootcfg);
+    config_load_profile(&bootcfg, profile);
     i18n_init(bootcfg.language);
 
     const char *dir = NULL;
     char **cmd = NULL;
-    int toggle = 0, no_restore = 0;
+    int toggle = 0, no_restore = 0, session_flag = 0, no_session = 0;
+    const char *attach_name = NULL;
     for (int i = 1; i < argc; i++) {
         char *a = argv[i];
         if (strcmp(a, "--") == 0) {
@@ -248,6 +497,78 @@ main(int argc, char **argv)
             no_restore = 1;
             continue;
         }
+        if (strcmp(a, "--experimental-session") == 0) {
+            session_flag = 1;
+            continue;
+        }
+        if (strcmp(a, "--no-session") == 0) {
+            no_session = 1;
+            continue;
+        }
+        if (strcmp(a, "--session-bridge") == 0) {
+            if (i + 1 >= argc)
+                return option_error("Missing session name after --session-bridge");
+            return session_bridge_args(argv[i + 1], &argv[i + 2]);
+        }
+        if (strcmp(a, "sessions") == 0) {
+            return session_list_cmd();
+        }
+        if (strcmp(a, "attach") == 0) {
+            if (i + 1 >= argc)
+                return option_error("Missing session name after attach");
+            attach_name = argv[++i];
+            continue;
+        }
+        if (strcmp(a, "detach") == 0) {
+            if (i + 1 >= argc)
+                return option_error("Missing session name after detach");
+            return session_detach_cmd(argv[++i]);
+        }
+        if (strcmp(a, "kill") == 0) {
+            if (i + 1 >= argc)
+                return option_error("Missing session name after kill");
+            return session_kill_cmd(argv[++i]);
+        }
+        if (strcmp(a, "--install-integration") == 0 ||
+            strncmp(a, "--install-integration=", 22) == 0 ||
+            strcmp(a, "--remove-integration") == 0 ||
+            strncmp(a, "--remove-integration=", 21) == 0) {
+            int remove = a[2] == 'r';
+            const char *sh = NULL;
+            const char *eq = strchr(a, '=');
+            if (eq != NULL)
+                sh = eq + 1;
+            else if (i + 1 < argc && argv[i + 1][0] != '-')
+                sh = argv[++i];
+            if (sh == NULL || sh[0] == '\0') {
+                const char *envsh = getenv("SHELL");
+                if (envsh != NULL) {
+                    const char *sl = strrchr(envsh, '/');
+                    envsh = sl != NULL ? sl + 1 : envsh;
+                }
+                if (integration_shell_ok(envsh))
+                    sh = envsh;
+                else
+                    sh = "bash";
+            }
+            if (!integration_shell_ok(sh)) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "Unknown shell %s (use bash, zsh, fish or nu)", sh);
+                return option_error(msg);
+            }
+            return integration_edit(sh, remove);
+        }
+        if (strcmp(a, "--profile") == 0) {
+            if (i + 1 >= argc) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "Missing argument for %s", a);
+                return option_error(msg);
+            }
+            i++;
+            continue;
+        }
+        if (strncmp(a, "--profile=", 10) == 0)
+            continue;
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             print_help();
             return 0;
@@ -309,6 +630,40 @@ main(int argc, char **argv)
         snprintf(workdir, sizeof(workdir), "%s", cwd);
     }
 
+    const char *sess_name = attach_name;
+    if (sess_name == NULL &&
+        (session_flag || (!no_session && bootcfg.persistent_sessions && cmd == NULL)))
+        sess_name = "default";
+    char self_path[PATH_MAX];
+    ssize_t self_len = readlink("/proc/self/exe", self_path, sizeof(self_path) - 1);
+    if (self_len > 0)
+        self_path[self_len] = '\0';
+    else
+        snprintf(self_path, sizeof(self_path), "%s", argv[0] != NULL ? argv[0] : "lightterm");
+    char *bargv[32];
+    if (sess_name != NULL) {
+        if (!session_name_valid(sess_name))
+            return option_error("Invalid session name");
+        if (session_ensure_server() != 0) {
+            fprintf(stderr, "%s: could not start session server\n", LIGHTTERM_NAME);
+            return 1;
+        }
+        if (!bootcfg.detach_on_close)
+            setenv("LIGHTTERM_SESSION_KILL_ON_CLOSE", "1", 1);
+        int bn = 0;
+        bargv[bn++] = self_path;
+        bargv[bn++] = (char *)"--session-bridge";
+        bargv[bn++] = (char *)sess_name;
+        if (cmd != NULL) {
+            for (int j = 0; cmd[j] != NULL && bn < 31; j++)
+                bargv[bn++] = cmd[j];
+        }
+        bargv[bn] = NULL;
+        cmd = bargv;
+        dir = NULL;
+        no_restore = 1;
+    }
+
     char path[256];
     socket_path(path, sizeof(path));
     if (toggle) {
@@ -321,7 +676,9 @@ main(int argc, char **argv)
 
     App app;
     memset(&app, 0, sizeof(app));
+    snprintf(app.self_path, sizeof(app.self_path), "%s", self_path);
     app.config = bootcfg;
+    app.cfg_mtime = config_file_mtime_ns();
 
     if (ui_init(&app) != 0) {
         fprintf(stderr, "%s: %s\n", LIGHTTERM_NAME,
