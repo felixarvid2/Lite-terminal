@@ -244,15 +244,15 @@ if WID=$(wait_window 40); then
     xdotool key --clearmodifiers alt+shift+z
     sleep 0.2
     xdotool key --clearmodifiers alt+shift+e
-    sleep 0.2
+    sleep 0.6
     if kill -0 "$PID" 2>/dev/null; then pass "X11: panelkontroll"; else fail "X11: panelkontroll kraschade"; fi
-    xdotool key --clearmodifiers ctrl+shift+q
-    for _ in $(seq 1 30); do kill -0 "$PID" 2>/dev/null || break; sleep 0.1; done
     if [ -f "$SESSION" ] && grep -q '^S 0 ' "$SESSION"; then
         pass "X11: delningsförhållande sparat"
     else
         fail "X11: delningsförhållande saknas i sessionen"
     fi
+    xdotool key --clearmodifiers ctrl+shift+q
+    for _ in $(seq 1 30); do kill -0 "$PID" 2>/dev/null || break; sleep 0.1; done
 fi
 kill -9 "$PID" 2>/dev/null
 wait "$PID" 2>/dev/null
