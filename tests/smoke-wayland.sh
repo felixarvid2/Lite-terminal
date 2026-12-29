@@ -456,12 +456,30 @@ fi
 finish_case
 
 # 21. Emoji-reserv: bildbaserad glyf när teckensnittet saknar tecknet.
+# Stäng av installerade emoji-teckensnitt så att reservbilden alltid ritas.
 printf '\360\237\230\200 \360\237\232\200\n' > "$WORK/em.txt"
+FC_OLD_SET=0
+if [ "${FONTCONFIG_FILE+x}" = x ]; then
+    FC_OLD=$FONTCONFIG_FILE
+    FC_OLD_SET=1
+fi
+FC_FONT=$(fc-match -f '%{file}' 'DejaVu Sans Mono' 2>/dev/null || true)
+FC_DIR=$(dirname "${FC_FONT:-/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf}")
+cat > "$WORK/fonts.conf" <<EOF
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <dir>$FC_DIR</dir>
+  <cachedir>$WORK/fc-cache</cachedir>
+</fontconfig>
+EOF
+export FONTCONFIG_FILE=$WORK/fonts.conf
 start_case emoji 3200 -e sh
 sleep 1.0
 send "type cat $WORK/em.txt" 'key 28 1 0' 'key 28 0 0'
 sleep 0.3
 finish_case
+if [ "$FC_OLD_SET" = 1 ]; then export FONTCONFIG_FILE=$FC_OLD; else unset FONTCONFIG_FILE; fi
 if [ -s "$WORK/emoji.png" ] && ! png_has_color "$WORK/emoji.png" 230 57 70 0 40 120 110; then
     fail "emoji: ingen raket-emoji i skärmdumpen"
 fi
