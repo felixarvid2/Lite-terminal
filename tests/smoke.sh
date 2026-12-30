@@ -36,16 +36,12 @@ TMP=$(mktemp -d)
 export HOME=$TMP/home
 export XDG_CONFIG_HOME=$TMP/cfg
 export XDG_RUNTIME_DIR=$TMP/run
+unset LC_ALL LC_MESSAGES
 export LANG=C
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
-DISP=:77
-export DISPLAY=$DISP
-
-# shellcheck disable=SC2086
-"$XVFB" "$DISP" -screen 0 1024x768x24 -nolisten tcp ${LIGHTTERM_TEST_XVFB_OPTS:-} \
-    >"$TMP/xvfb.log" 2>&1 &
-XPID=$!
+source "$ROOT/tests/xvfb.sh"
+lightterm_start_xvfb "$XVFB" "$TMP" 1024x768x24 || { rm -rf "$TMP"; exit 1; }
 cleanup() {
     for p in $(jobs -p); do kill "$p" 2>/dev/null; done
     kill "$XPID" 2>/dev/null
@@ -53,15 +49,6 @@ cleanup() {
     rm -rf "$TMP"
 }
 trap cleanup EXIT
-for _ in $(seq 1 50); do
-    if xdotool getdisplaygeometry >/dev/null 2>&1; then break; fi
-    sleep 0.1
-done
-if ! xdotool getdisplaygeometry >/dev/null 2>&1; then
-    echo "Xvfb startade inte:" >&2
-    cat "$TMP/xvfb.log" >&2
-    exit 1
-fi
 
 SESSION=$XDG_CONFIG_HOME/lightterm/session
 
@@ -98,6 +85,7 @@ if [ -x "$ASAN_BIN" ]; then
     RC=$?
     if [ "$RC" -ne 0 ]; then
         fail "asan-binären avslutades med kod $RC"
+        head -n 10 "$TMP/asan.err" >&2
     fi
     if grep -qE 'AddressSanitizer|LeakSanitizer|runtime error' "$TMP/asan.err"; then
         fail "sanitizer-rapport:"

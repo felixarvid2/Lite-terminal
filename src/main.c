@@ -17,7 +17,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-static const char *g_prog = "lightterm";
+static const char *g_prog = LIGHTTERM_CMD;
 
 static void
 print_help(void)
@@ -47,10 +47,10 @@ print_help(void)
                "  -V, --version               Visa version och avsluta\n"
                "\n"
                "Exempel:\n"
-               "  lightterm\n"
-               "  lightterm -d ~/Projekt\n"
-               "  lightterm -e htop\n"
-               "  lightterm -e bash -c 'echo hej'\n"
+               "  " LIGHTTERM_CMD "\n"
+               "  " LIGHTTERM_CMD " -d ~/Projekt\n"
+               "  " LIGHTTERM_CMD " -e htop\n"
+               "  " LIGHTTERM_CMD " -e bash -c 'echo hej'\n"
                "\n"
                "Efter -e eller -- tolkas resten av argumenten som ett kommando.\n",
                g_prog);
@@ -79,10 +79,10 @@ print_help(void)
                "  -V, --version               Show version and exit\n"
                "\n"
                "Examples:\n"
-               "  lightterm\n"
-               "  lightterm -d ~/Projects\n"
-               "  lightterm -e htop\n"
-               "  lightterm -e bash -c 'echo hello'\n"
+               "  " LIGHTTERM_CMD "\n"
+               "  " LIGHTTERM_CMD " -d ~/Projects\n"
+               "  " LIGHTTERM_CMD " -e htop\n"
+               "  " LIGHTTERM_CMD " -e bash -c 'echo hello'\n"
                "\n"
                "After -e or --, the rest of the arguments are treated as a command.\n",
                g_prog);
@@ -123,9 +123,9 @@ socket_path(char *buf, size_t sz)
         snprintf(clean, sizeof(clean), "0");
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (rt != NULL && rt[0] != '\0')
-        snprintf(buf, sz, "%s/lightterm-%s.sock", rt, clean);
+        snprintf(buf, sz, "%s/" LIGHTTERM_CMD "-%s.sock", rt, clean);
     else
-        snprintf(buf, sz, "/tmp/lightterm-%lu-%s.sock", (unsigned long)getuid(), clean);
+        snprintf(buf, sz, "/tmp/" LIGHTTERM_CMD "-%lu-%s.sock", (unsigned long)getuid(), clean);
 }
 
 /* Skickar katalogen och kommandot till en redan startad process. */
@@ -220,15 +220,6 @@ integration_shell_ok(const char *s)
                          strcmp(s, "fish") == 0 || strcmp(s, "nu") == 0);
 }
 
-static const char *
-integration_script(const char *shell)
-{
-    if (strcmp(shell, "zsh") == 0) return "/usr/local/share/lightterm/lightterm-integration.zsh";
-    if (strcmp(shell, "fish") == 0) return "/usr/local/share/lightterm/lightterm-integration.fish";
-    if (strcmp(shell, "nu") == 0) return "/usr/local/share/lightterm/lightterm-integration.nu";
-    return "/usr/local/share/lightterm/lightterm-integration.bash";
-}
-
 static void
 integration_rc_path(const char *shell, char *out, size_t sz)
 {
@@ -257,7 +248,12 @@ integration_rc_path(const char *shell, char *out, size_t sz)
 static void
 integration_line(const char *shell, char *out, size_t sz)
 {
-    const char *script = integration_script(shell);
+    /* Båda paketen kan vara installerade. Använd bara den egna utgåvans
+     * skript, oavsett om den installerats från källkod eller som deb. */
+    char script[128];
+    snprintf(script, sizeof(script), "/usr/local/share/" LIGHTTERM_CMD "/lightterm-integration.%s", shell);
+    if (access(script, R_OK) != 0)
+        snprintf(script, sizeof(script), "/usr/share/" LIGHTTERM_CMD "/lightterm-integration.%s", shell);
     if (strcmp(shell, "fish") == 0)
         snprintf(out, sz, "test -n \"$LIGHTTERM\"; and source %s", script);
     else if (strcmp(shell, "nu") == 0)
@@ -339,12 +335,16 @@ integration_backup(const char *path)
 }
 
 static int
-integration_has_line(const char *data, const char *shell)
+integration_has_line(const char *data, const char *line)
 {
-    char ext[16];
-    snprintf(ext, sizeof(ext), "lightterm-integration.%s",
-             strcmp(shell, "nu") == 0 ? "nu" : shell);
-    return strstr(data, ext) != NULL;
+    size_t n = strlen(line);
+    while (*data) {
+        size_t len = strcspn(data, "\n");
+        if (len == n && memcmp(data, line, n) == 0)
+            return 1;
+        data += len + (data[len] == '\n');
+    }
+    return 0;
 }
 
 static int
@@ -360,7 +360,7 @@ integration_edit(const char *shell, int remove)
             printf(i18n_is_sv() ? "Ingen skalintegration i %s.\n" : "No shell integration in %s.\n", rc);
             return 0;
         }
-        if (!integration_has_line(data, shell)) {
+        if (!integration_has_line(data, line)) {
             printf(i18n_is_sv() ? "Ingen skalintegration i %s.\n" : "No shell integration in %s.\n", rc);
             free(data);
             return 0;
@@ -378,8 +378,7 @@ integration_edit(const char *shell, int remove)
         while (*p != '\0') {
             char *nl = strchr(p, '\n');
             size_t len = nl != NULL ? (size_t)(nl - p) : strlen(p);
-            if (len < 4096 && !(memmem(p, len, "lightterm-integration.", 21) != NULL &&
-                                 memmem(p, len, "LIGHTTERM", 10) != NULL))
+            if (len != strlen(line) || memcmp(p, line, len) != 0)
                 fwrite(p, 1, len + (nl != NULL ? 1 : 0), out);
             p += len + (nl != NULL ? 1 : 0);
         }
@@ -407,7 +406,7 @@ integration_edit(const char *shell, int remove)
         free(data);
         return 0;
     }
-    if (data != NULL && integration_has_line(data, shell)) {
+    if (data != NULL && integration_has_line(data, line)) {
         printf(i18n_is_sv() ? "Skalintegrationen finns redan i %s.\n" : "Shell integration is already in %s.\n", rc);
         free(data);
         return 0;
@@ -438,7 +437,7 @@ int
 main(int argc, char **argv)
 {
     setlocale(LC_ALL, "");
-    g_prog = argc > 0 ? argv[0] : "lightterm";
+    g_prog = argc > 0 ? argv[0] : LIGHTTERM_CMD;
     const char *slash = strrchr(g_prog, '/');
     if (slash != NULL && slash[1] != '\0')
         g_prog = slash + 1;
@@ -639,7 +638,7 @@ main(int argc, char **argv)
     if (self_len > 0)
         self_path[self_len] = '\0';
     else
-        snprintf(self_path, sizeof(self_path), "%s", argv[0] != NULL ? argv[0] : "lightterm");
+        snprintf(self_path, sizeof(self_path), "%s", argv[0] != NULL ? argv[0] : LIGHTTERM_CMD);
     char *bargv[32];
     if (sess_name != NULL) {
         if (!session_name_valid(sess_name))

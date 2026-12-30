@@ -860,7 +860,7 @@ term_ui_new_bridge(Win *w, Tab *tab, Pane *pane, const char *pane_name, char *co
     title_for_dir(cwd, t->term.title, sizeof(t->term.title));
     char *argv[34];
     int an = 0;
-    argv[an++] = app->self_path[0] != '\0' ? app->self_path : (char *)"lightterm";
+    argv[an++] = app->self_path[0] != '\0' ? app->self_path : (char *)LIGHTTERM_CMD;
     argv[an++] = (char *)"--session-bridge";
     argv[an++] = (char *)pane_name;
     if (extra_cmd != NULL) {
@@ -1660,8 +1660,8 @@ window_new_internal(App *app, const char *cwd, char **cmd, int skip_tab, int ww,
                         (unsigned char *)&xver, 1);
     }
     XClassHint ch;
-    ch.res_name = (char *)"lightterm";
-    ch.res_class = (char *)"LightTerm";
+    ch.res_name = (char *)LIGHTTERM_CMD;
+    ch.res_class = (char *)LIGHTTERM_CLASS;
     XSetClassHint(app->dpy, w->xwin, &ch);
     long pid = (long)getpid();
     XChangeProperty(app->dpy, w->xwin, app->net_wm_pid, XA_CARDINAL, 32, PropModeReplace,

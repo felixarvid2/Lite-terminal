@@ -32,7 +32,11 @@ cleanup() {
 trap cleanup EXIT
 
 rss_kb() { # $1 = pid
-    awk '/^VmRSS:/ {print $2}' "/proc/$1/status" 2>/dev/null || echo 0
+    awk '/^VmRSS:/ {rss=$2} END {print rss+0}' "/proc/$1/status" 2>/dev/null || echo 0
+}
+# GNU timeout startar bakänden i en barnprocess. Mät programmet, inte timeout.
+timed_child() {
+    ps -o pid= --ppid "$1" | awk 'NR == 1 { child = $1 } END { print child+0 }'
 }
 pss_kb() {
     awk '/^Pss:/ {print $2}' "/proc/$1/smaps_rollup" 2>/dev/null || echo 0
@@ -58,14 +62,8 @@ XVFB_OK=1
 if [ -z "$XVFB" ] || [ ! -x "$BIN" ]; then
     XVFB_OK=0
 else
-    DISP=:78
-    export DISPLAY=$DISP
-    # shellcheck disable=SC2086
-    "$XVFB" "$DISP" -screen 0 1280x800x24 -nolisten tcp ${LIGHTTERM_TEST_XVFB_OPTS:-} \
-        >"$TMP/xvfb.log" 2>&1 &
-    XPID=$!
-    sleep 1
-    if ! kill -0 "$XPID" 2>/dev/null; then
+    source "$ROOT/tests/xvfb.sh"
+    if ! lightterm_start_xvfb "$XVFB" "$TMP" 1280x800x24; then
         echo "Xvfb startade inte – hoppar över X11-mätningar."
         echo
         XVFB_OK=0
@@ -99,7 +97,7 @@ else
     }
 
     # 1. Starta och avsluta direkt
-    measure "Start + tom terminal (sh -c true)" sh -c 'sleep 1'
+    measure "Start + tom terminal (sleep 1)" sh -c 'sleep 1'
 
     # 2. Fyll skärmen med färgad text
     measure "1000 rader med färger" sh -c \
@@ -124,12 +122,12 @@ else
     BIG_MS=$(( ($(date +%s%N) - BIG_START) / 1000000 ))
     printf '%-38s %10s %10s %10s\n' "100 000 rader (högsta RSS)" "$BPERM" "-" "$BIG_MS"
 
-    # 4b. Ihållande utdata: yes i två sekunder.
-    measure "Ihållande utdata (yes 2 s)" sh -c 'yes 2>/dev/null | head -c 40000000; true; sleep 0'
+    # 4b. Ihållande utdata: 40 MB från yes.
+    measure "Ihållande utdata (yes 40 MB)" sh -c 'yes 2>/dev/null | head -c 40000000; true; sleep 0'
 
     # 4c. Bildtung scrollback: många små Sixel-bilder.
     measure "Bildtung scrollback (300 Sixel)" sh -c \
-        'i=0; while [ $i -lt 300 ]; do printf "\033Pq\\"1;1;1;1#1!4~\033\\\\"; i=$((i+1)); done; sleep 1'
+        'i=0; while [ $i -lt 300 ]; do printf "\033Pq\0421;1;1;1#1!4~\033\\\\"; i=$((i+1)); done; sleep 1'
 
     # 5. Många flikar: öppna 3 extra flikar med xdotool och mät minnet
     "$BIN" --no-restore -e sh -c 'sleep 6' >/dev/null 2>&1 &
@@ -257,7 +255,7 @@ else
         pid=$!
         while kill -0 "$pid" 2>/dev/null; do
             local r
-            r=$(rss_kb "$pid")
+            r=$(rss_kb "$(timed_child "$pid")")
             [ "$r" -gt "$peak" ] && peak=$r
             sleep 0.05
         done
@@ -275,12 +273,13 @@ else
     WAYLAND_DISPLAY=$SOCK timeout 10 "$WBIN" -e sh -c 'sleep 6' >/dev/null 2>&1 &
     IPID=$!
     sleep 1.5
-    C0=$(cpu_ms "$IPID")
+    CLIENT_PID=$(timed_child "$IPID")
+    C0=$(cpu_ms "$CLIENT_PID")
     sleep 2
-    C1=$(cpu_ms "$IPID")
+    C1=$(cpu_ms "$CLIENT_PID")
     echo
     echo "Ledig CPU (Wayland, 2 s): $(( (C1 - C0) / 20 ))% av en kärna"
-    kill -9 "$IPID" 2>/dev/null
+    kill "$IPID" 2>/dev/null
     wait "$IPID" 2>/dev/null
     kill "$HPID" 2>/dev/null
     wait "$HPID" 2>/dev/null

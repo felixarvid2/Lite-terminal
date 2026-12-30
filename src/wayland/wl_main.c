@@ -28,7 +28,7 @@
 
 static int g_sig_r = -1;
 static int g_sig_w = -1;
-static const char *g_prog = "lightterm-wayland";
+static const char *g_prog = LIGHTTERM_CMD "-wayland";
 
 static uint64_t
 now_ms(void)
@@ -73,7 +73,7 @@ buf_free(WlShmBuf *b)
 static int
 create_anon_file(size_t size)
 {
-    int fd = memfd_create("lightterm-wayland", MFD_CLOEXEC);
+    int fd = memfd_create(LIGHTTERM_CMD "-wayland", MFD_CLOEXEC);
     if (fd < 0)
         return -1;
     if (ftruncate(fd, (off_t)size) < 0) {
@@ -1556,9 +1556,9 @@ wl_socket_path(char *buf, size_t sz)
     clean[n] = '\0';
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (rt != NULL && rt[0] != '\0')
-        snprintf(buf, sz, "%s/lightterm-wayland-%s.sock", rt, clean);
+        snprintf(buf, sz, "%s/" LIGHTTERM_CMD "-wayland-%s.sock", rt, clean);
     else
-        snprintf(buf, sz, "/tmp/lightterm-wayland-%lu-%s.sock", (unsigned long)getuid(), clean);
+        snprintf(buf, sz, "/tmp/" LIGHTTERM_CMD "-wayland-%lu-%s.sock", (unsigned long)getuid(), clean);
 }
 
 static int
@@ -1736,10 +1736,10 @@ print_help(void)
                "  -V, --version               Visa version och avsluta\n"
                "\n"
                "Exempel:\n"
-               "  lightterm-wayland\n"
-               "  lightterm-wayland -d ~/Projekt\n"
-               "  lightterm-wayland -e htop\n"
-               "  lightterm-wayland -e bash -c 'echo hej'\n",
+               "  " LIGHTTERM_CMD "-wayland\n"
+               "  " LIGHTTERM_CMD "-wayland -d ~/Projekt\n"
+               "  " LIGHTTERM_CMD "-wayland -e htop\n"
+               "  " LIGHTTERM_CMD "-wayland -e bash -c 'echo hej'\n",
                g_prog);
     } else {
         printf("Usage:\n"
@@ -1763,10 +1763,10 @@ print_help(void)
                "  -V, --version               Show version and exit\n"
                "\n"
                "Examples:\n"
-               "  lightterm-wayland\n"
-               "  lightterm-wayland -d ~/Projects\n"
-               "  lightterm-wayland -e htop\n"
-               "  lightterm-wayland -e bash -c 'echo hello'\n",
+               "  " LIGHTTERM_CMD "-wayland\n"
+               "  " LIGHTTERM_CMD "-wayland -d ~/Projects\n"
+               "  " LIGHTTERM_CMD "-wayland -e htop\n"
+               "  " LIGHTTERM_CMD "-wayland -e bash -c 'echo hello'\n",
                g_prog);
     }
 }
@@ -1775,7 +1775,7 @@ int
 main(int argc, char **argv)
 {
     setlocale(LC_ALL, "");
-    g_prog = argc > 0 ? argv[0] : "lightterm-wayland";
+    g_prog = argc > 0 ? argv[0] : LIGHTTERM_CMD "-wayland";
     const char *slash = strrchr(g_prog, '/');
     if (slash != NULL && slash[1] != '\0')
         g_prog = slash + 1;
@@ -1946,7 +1946,7 @@ main(int argc, char **argv)
     if (self_len > 0)
         self_path[self_len] = '\0';
     else
-        snprintf(self_path, sizeof(self_path), "%s", argv[0] != NULL ? argv[0] : "lightterm-wayland");
+        snprintf(self_path, sizeof(self_path), "%s", argv[0] != NULL ? argv[0] : LIGHTTERM_CMD "-wayland");
     char *bargv[32];
     if (sess_name != NULL) {
         if (!session_name_valid(sess_name))

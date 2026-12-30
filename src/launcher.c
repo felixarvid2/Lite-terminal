@@ -1,10 +1,11 @@
-/* LightTerm 2.0 – en ingång som väljer Wayland eller X11.
+/* LightTerm – en ingång som väljer Wayland eller X11.
  * SPDX-License-Identifier: MIT
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 
+#include "edition.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,7 +53,7 @@ main(int argc, char **argv)
         }
         if (strcmp(argv[i], "--backend") == 0) {
             if (i + 1 >= argc || strcmp(argv[i + 1], "--") == 0) {
-                fprintf(stderr, "%s: --backend needs a value (x11 or wayland)\n", "LightTerm");
+                fprintf(stderr, "%s: --backend needs a value (x11 or wayland)\n", LIGHTTERM_NAME);
                 free(nargv);
                 return 2;
             }
@@ -64,7 +65,7 @@ main(int argc, char **argv)
     nargv[n] = NULL;
     if (force != NULL && strcmp(force, "x11") != 0 && strcmp(force, "wayland") != 0) {
         fprintf(stderr, "%s: ogiltig bakände '%s' (använd x11 eller wayland)\n",
-                "LightTerm", force);
+                LIGHTTERM_NAME, force);
         free(nargv);
         return 2;
     }
@@ -72,7 +73,7 @@ main(int argc, char **argv)
     char exe[1024];
     ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (len <= 0) {
-        fprintf(stderr, "%s: kan inte hitta programmets sökväg\n", "LightTerm");
+        fprintf(stderr, "%s: kan inte hitta programmets sökväg\n", LIGHTTERM_NAME);
         free(nargv);
         return 127;
     }
@@ -88,8 +89,12 @@ main(int argc, char **argv)
         const char *wd = getenv("WAYLAND_DISPLAY");
         want_wl = wd != NULL && wd[0] != '\0';
     }
+#ifdef LT_BLOOD
+    static const char *const wl_names[] = {LIGHTTERM_CMD "-wayland", NULL};
+#else
     static const char *const wl_names[] = {"lightterm-backend-wayland", "lightterm-wayland", NULL};
-    static const char *const x11_names[] = {"lightterm-x11", NULL};
+#endif
+    static const char *const x11_names[] = {LIGHTTERM_CMD "-x11", NULL};
     int last = 0;
     int passes = force != NULL ? 1 : 2;
     for (int pass = 0; pass < passes; pass++) {
@@ -102,7 +107,7 @@ main(int argc, char **argv)
         }
     }
     fprintf(stderr, "%s: kunde inte starta någon bakände: %s\n",
-            "LightTerm", strerror(last != 0 ? last : ENOENT));
+            LIGHTTERM_NAME, strerror(last != 0 ? last : ENOENT));
     free(nargv);
     return 127;
 }

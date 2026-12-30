@@ -721,7 +721,7 @@ sess_close() {
 }
 
 sess_expect() {
-    local what=$1 want=$2
+    local what=$1 want="title:$2 — ${EXPECTED_NAME:-LightTerm}"
     local got
     got=$(sess_title)
     if [ "$got" != "$want" ]; then
@@ -735,17 +735,17 @@ rm -f "$ST"
 if sess_start sflow1 attach flow -e sh; then
     sess_send 'type sh $HOME/tt.sh BASEONE' 'key 28 1 0' 'key 28 0 0'
     sleep 0.6
-    sess_expect "sessionflöde: flik 1" 'title:BASEONE — LightTerm'
+    sess_expect "sessionflöde: flik 1" 'BASEONE'
     sess_send 'combo 5 20'
     sleep 0.6
     sess_send 'type sh $HOME/tt.sh TABTWO' 'key 28 1 0' 'key 28 0 0'
     sleep 0.6
-    sess_expect "sessionflöde: ny flik" 'title:TABTWO — LightTerm'
+    sess_expect "sessionflöde: ny flik" 'TABTWO'
     sess_send 'combo 5 19'
     sleep 0.6
     sess_send 'type sh $HOME/tt.sh SPLITONE' 'key 28 1 0' 'key 28 0 0'
     sleep 0.6
-    sess_expect "sessionflöde: ny panel" 'title:SPLITONE — LightTerm'
+    sess_expect "sessionflöde: ny panel" 'SPLITONE'
     sleep 0.4
     NS=$(grep -c '^S ' "$ST" 2>/dev/null || true)
     NL=$(grep -c '^L flow ' "$ST" 2>/dev/null || true)
@@ -759,19 +759,19 @@ if sess_start sflow1 attach flow -e sh; then
     [ "$NS" = "3" ] && [ "$PIDS2" = "$PIDS" ] && echo "ok: sessionflöde: stängning behåller panelerna" || \
         fail "sessionflöde: stängning ändrade tillståndet ($NS paneler)"
     if sess_start sflow2 attach flow -e sh; then
-        sess_expect "attach: aktiv panel" 'title:SPLITONE — LightTerm'
+        sess_expect "attach: aktiv panel" 'SPLITONE'
         sess_send 'combo 4 104'
         sleep 0.5
-        sess_expect "attach: flik 1" 'title:BASEONE — LightTerm'
+        sess_expect "attach: flik 1" 'BASEONE'
         sess_send 'combo 4 109'
         sleep 0.5
-        sess_expect "attach: flik 2" 'title:SPLITONE — LightTerm'
+        sess_expect "attach: flik 2" 'SPLITONE'
         sess_send 'click 1 150 150'
         sleep 0.5
-        sess_expect "attach: delad panel" 'title:TABTWO — LightTerm'
+        sess_expect "attach: delad panel" 'TABTWO'
         sess_send 'type sh $HOME/tt.sh RESTORED' 'key 28 1 0' 'key 28 0 0'
         sleep 0.6
-        sess_expect "attach: skalet lever" 'title:RESTORED — LightTerm'
+        sess_expect "attach: skalet lever" 'RESTORED'
         sess_close sflow2
         # 29b. Serveravslut: tillståndet får inte skrivas över av misstag.
         BEFORE=$(cat "$ST" 2>/dev/null)
@@ -783,21 +783,21 @@ if sess_start sflow1 attach flow -e sh; then
         if sess_start sflow3 attach flow; then
             sess_send 'type sh $HOME/tt.sh NEW1' 'key 28 1 0' 'key 28 0 0'
             sleep 0.7
-            sess_expect "återställning: aktiv panel" 'title:NEW1 — LightTerm'
+            sess_expect "återställning: aktiv panel" 'NEW1'
             sess_send 'combo 4 104'
             sleep 0.5
             sess_send 'type sh $HOME/tt.sh NEW2' 'key 28 1 0' 'key 28 0 0'
             sleep 0.7
-            sess_expect "återställning: flik 1" 'title:NEW2 — LightTerm'
+            sess_expect "återställning: flik 1" 'NEW2'
             sess_send 'combo 4 109'
             sleep 0.5
-            sess_expect "återställning: flik 2" 'title:NEW1 — LightTerm'
+            sess_expect "återställning: flik 2" 'NEW1'
             sess_send 'click 1 600 150'
             sleep 0.5
-            sess_expect "återställning: höger panel" 'title:~ — LightTerm'
+            sess_expect "återställning: höger panel" '~'
             sess_send 'type sh $HOME/tt.sh NEW3' 'key 28 1 0' 'key 28 0 0'
             sleep 0.7
-            sess_expect "återställning: höger skal" 'title:NEW3 — LightTerm'
+            sess_expect "återställning: höger skal" 'NEW3'
             NS=$(grep -c '^S ' "$ST" 2>/dev/null || true)
             [ "$NS" = "3" ] && echo "ok: återställning: 3 paneler" || fail "återställning: väntade 3 paneler, fick $NS"
             sess_close sflow3

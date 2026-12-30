@@ -732,7 +732,7 @@ term_ui_new_bridge(WlWin *w, WlTab *tab, WlPane *pane, const char *pane_name,
     title_for_dir(cwd, t->term.title, sizeof(t->term.title));
     char *argv[34];
     int an = 0;
-    argv[an++] = app->self_path[0] != '\0' ? app->self_path : (char *)"lightterm-wayland";
+    argv[an++] = app->self_path[0] != '\0' ? app->self_path : (char *)LIGHTTERM_CMD "-wayland";
     argv[an++] = (char *)"--session-bridge";
     argv[an++] = (char *)pane_name;
     if (extra_cmd != NULL) {
@@ -2437,7 +2437,7 @@ static const char *const shortcut_rows[][2] = {
     {"Kopiera kommandots utdata", "Ctrl+Skift+O"},
     {"Synkronisera skrivning i fliken", "Ctrl+Skift+M"},
     {"Föregående / nästa kommandoprompt", "Alt+Page Up / Alt+Page Down"},
-    {"Visa hjälp för Wayland-versionen", "lightterm-wayland --help"},
+    {"Visa hjälp för Wayland-versionen", LIGHTTERM_CMD "-wayland --help"},
     {"Rensa scrollback", "Ctrl+Skift+K"},
     {"Zooma in / ut", "Ctrl++ / Ctrl+-"},
     {"Återställ zoom", "Ctrl+0"},

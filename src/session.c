@@ -1140,7 +1140,7 @@ session_server_run(void)
                         int created = 0;
                         if (idx < 0) {
                             char base[SESS_NAME_MAX];
-                            snprintf(base, sizeof(base), "%s", arg);
+                            snprintf(base, sizeof(base), "%.*s", SESS_NAME_MAX - 1, arg);
                             time_t nowt = time(NULL);
                             for (int rr = 0; rr < SESS_RES_MAX; rr++) {
                                 if (res[rr].used && nowt - res[rr].when <= 10 &&
