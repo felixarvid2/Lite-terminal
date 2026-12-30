@@ -1,9 +1,8 @@
 /* LightTerm – en lättviktig terminal för Linux.
  * SPDX-License-Identifier: MIT
  *
- * Terminalkärnan (term.c) och konfigurationen (config.c) använder bara
- * standardbiblioteket. Gränssnittet (ui.c) ritar direkt på X11 med Xlib och
- * Xft, utan GTK, GLib eller VTE.
+ * X11 och Wayland delar gränssnittet till terminalkärnan. Välj mellan
+ * term.c och Blood med adaptern term_blood.c vid kompilering.
  */
 #ifndef LIGHTTERM_H
 #define LIGHTTERM_H
@@ -16,9 +15,7 @@
 #include <sys/types.h>
 #include <time.h>
 
-#define LIGHTTERM_NAME "LightTerm"
-#define LIGHTTERM_VERSION "3.0.0"
-#define LIGHTTERM_APP_ID "se.lightterm.LightTerm"
+#include "edition.h"
 
 /* En färgpalett för terminalen. Alla färger är strängar i formatet #rrggbb. */
 typedef struct {
@@ -157,6 +154,10 @@ void config_reset_keybinds(Config *cfg);
 /* Terminalkärna (term.c)                                                    */
 /* ------------------------------------------------------------------------- */
 
+#ifdef LT_BLOOD
+#include "lightterm-blood.h"
+typedef lightterm_Cell Cell;
+#else
 /* En teckencell. 12 byte per cell håller scrollback minnesbillig. */
 typedef struct {
     uint32_t ch;    /* Unicode-kodpunkt, 0 = tom */
@@ -167,6 +168,7 @@ typedef struct {
     uint8_t ulstyle;/* 0 rakt, 1 dubbelt, 2 vågigt, 3 streckat, 4 streck */
     uint8_t ulcolor;/* index i Term.colors när F_ULCOLOR är satt */
 } Cell;
+#endif
 
 enum {
     F_BOLD = 1,
@@ -210,6 +212,9 @@ typedef struct TermImage {
 enum { TM_SHIFT = 1, TM_CTRL = 2, TM_ALT = 4 };
 
 typedef struct Term {
+#ifdef LT_BLOOD
+    uint64_t engine; /* ägt handtag, en terminal per panel */
+#endif
     /* Storlek */
     int cols, rows;
 

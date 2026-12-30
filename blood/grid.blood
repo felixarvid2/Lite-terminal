@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: MIT
+// LightTerm cell layout. The compiler emits the C definition used by both renderers.
+namespace lightterm
+
+priv const BOLD: u16 = 1
+priv const DIM: u16 = 2
+priv const ITALIC: u16 = 4
+priv const UNDER: u16 = 8
+priv const REVERSE: u16 = 16
+priv const STRIKE: u16 = 32
+priv const WIDE: u16 = 64
+priv const CONT: u16 = 128
+priv const ULCOLOR: u16 = 256
+priv const DEFAULT_FOREGROUND: u8 = 16
+priv const DEFAULT_BACKGROUND: u8 = 17
+
+@repr(C) @derive(Copy, Eq)
+pub struct Cell {
+    ch: u32 = 0
+    fg: u8 = DEFAULT_FOREGROUND
+    bg: u8 = DEFAULT_BACKGROUND
+    flags: u16 = 0
+    link: u8 = 0
+    ulstyle: u8 = 0
+    ulcolor: u8 = 0
+}
+
+priv const PROMPT: u8 = 1
+priv const COMMAND: u8 = 2
+priv const END: u8 = 4
+
+// Empty rows allocate nothing. A history row with one style and byte-sized
+// glyphs can keep just one Cell for its attributes and one byte per column.
+// Only rows outside the editable screen can be packed.
+priv struct Row {
+    cells: Vec<Cell> = []
+    packed: Vec<u8> = []
+    marks: u8 = 0
+    wrapped: bool = false
+}
+
+priv fn row_len(r: Row) -> u64 {
+    if r.packed.is_empty() { r.cells.len() } else { r.packed.len() }
+}
+
+priv fn cell_at(r: Row, x: u64) -> Cell {
+    if r.packed.is_empty() {
+        if x < r.cells.len() { return r.cells[x] }
+    } else if x < r.packed.len() {
+        let c = r.cells[0]
+        c.ch = r.packed[x].to_u32()
+        return c
+    }
+    Cell {}
+}
+
+priv fn unpack(mut r: Row) {
+    if r.packed.is_empty() { return }
+    let pen = r.cells[0]
+    r.cells.clear()
+    r.cells.reserve(r.packed.len())
+    for b in r.packed {
+        let c = pen
+        c.ch = b.to_u32()
+        r.cells.push(c)
+    }
+    r.packed = []
+}
+
+priv fn compact_row(mut r: Row) {
+    if !r.packed.is_empty() { return }
+    let n = r.cells.len()
+    while n > 0 && r.cells[n - 1] == (Cell {}) {
+        n -= 1
+    }
+    if n == 0 {
+        r.cells = []
+        return
+    }
+    let pen = r.cells[0]
+    let same = n >= 4
+    for i in 0..n {
+        let c = r.cells[i]
+        if c.ch > 255 {
+            same = false
+            break
+        }
+        c.ch = pen.ch
+        if c != pen {
+            same = false
+            break
+        }
+    }
+    if same {
+        let bytes: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n { bytes.push(r.cells[i].ch.to_u8()) }
+        r.packed = move bytes
+        r.cells = [pen]
+    } else if n < r.cells.len() {
+        r.cells = r.cells.slice(0, n)
+    }
+}
+
+priv fn extend_row(mut r: Row, end: u64) {
+    if end <= r.cells.len() { return }
+    r.cells.reserve(end - r.cells.len())
+    for _ in r.cells.len()..end { r.cells.push(Cell {}) }
+}
+
+// All line numbers outside this type are logical, oldest first. Rotate at
+// the history limit instead of shifting the ring on every line feed.
+priv struct Grid {
+    lines: Vec<Row>
+    cols: u64
+    rows: u64
+    limit: u64
+    head: u64 = 0
+    cold: u64 = 0
+}
+
+priv fn grid(cols: u64, rows: u64, limit: u64) -> Grid {
+    Grid { lines: Vec.filled(rows, Row {}), cols, rows, limit }
+}
+
+priv fn hist(g: Grid) -> u64 { g.lines.len() - g.rows }
+
+priv fn index(g: Grid, line: u64) -> u64 {
+    let n = g.head + line
+    if n >= g.lines.len() { n - g.lines.len() } else { n }
+}
+
+priv fn screen(g: Grid, y: u64) -> u64 { index(g, hist(g) + y) }
+
+priv fn compact(mut g: Grid, budget: u64) -> u64 {
+    let start = g.cold
+    let end = std.num.min(start + budget, hist(g))
+    while g.cold < end {
+        let i = index(g, g.cold)
+        compact_row(mut g.lines[i])
+        g.cold += 1
+    }
+    g.cold - start
+}
+
+priv fn blank_row(mut r: Row, width: u64, fill: Cell) {
+    r.marks = 0
+    r.wrapped = false
+    r.packed = []
+    r.cells.clear()
+    if fill.bg != DEFAULT_BACKGROUND {
+        r.cells = Vec.filled(width, fill)
+    }
+}
+
+// Return true if a line was evicted. The ring grows only as output arrives.
+priv fn scroll_full(mut g: Grid, fill: Cell) -> bool {
+    if hist(g) < g.limit {
+        let next = Row {}
+        blank_row(mut next, g.cols, fill)
+        g.lines.push(move next)
+        return false
+    }
+    let old = g.head
+    g.head = (old + 1) % g.lines.len()
+    g.cold = g.cold.saturating_sub(1)
+    blank_row(mut g.lines[old], g.cols, fill)
+    true
+}
+
+priv fn scroll_region(mut g: Grid, top: u64, bottom: u64, count: u64, down: bool, fill: Cell) {
+    if top > bottom { return }
+    let height = bottom + 1 - top
+    let n = std.num.min(count, height)
+    for k in 0..(height - n) {
+        let y = if down { bottom - k } else { top + k }
+        let src = if down { y - n } else { y + n }
+        let a = screen(g, y)
+        let b = screen(g, src)
+        g.lines.swap(a, b)
+    }
+    for k in 0..n {
+        let y = if down { top + k } else { bottom - k }
+        let i = screen(g, y)
+        blank_row(mut g.lines[i], g.cols, fill)
+    }
+}
+
+// Split edits at wide-character boundaries so no orphan continuation is drawn.
+priv fn cut_wide(mut r: Row, x: u64) {
+    if x > 0 && x < r.cells.len() && r.cells[x].flags & CONT != 0 {
+        r.cells[x - 1] = Cell {}
+        r.cells[x] = Cell {}
+    }
+}
+
+priv fn erase(mut r: Row, start: u64, end: u64, fill: Cell) {
+    cut_wide(mut r, start)
+    cut_wide(mut r, end)
+    if fill.bg != DEFAULT_BACKGROUND { extend_row(mut r, end) }
+    for x in start..std.num.min(end, r.cells.len()) { r.cells[x] = fill }
+    if end >= r.cells.len() {
+        r.wrapped = false
+        if fill.bg == DEFAULT_BACKGROUND && start < r.cells.len() { r.cells.truncate(start) }
+    }
+}
+
+priv fn shift_cells(mut r: Row, cols: u64, start: u64, count: u64, right: bool, fill: Cell) {
+    let n = std.num.min(count, cols - start)
+    extend_row(mut r, cols)
+    cut_wide(mut r, start)
+    if right {
+        cut_wide(mut r, cols - n)
+        for i in 0..(cols - start - n) {
+            let x = cols - 1 - i
+            r.cells[x] = r.cells[x - n]
+        }
+        for x in start..(start + n) { r.cells[x] = fill }
+    } else {
+        cut_wide(mut r, start + n)
+        for x in start..(cols - n) { r.cells[x] = r.cells[x + n] }
+        for x in (cols - n)..cols { r.cells[x] = fill }
+    }
+}
+
+test "packed history preserves styles across a ring rotation" {
+    let g = grid(20, 2, 1)
+    g.lines[0].cells = Vec.filled(10, Cell { ch: 65, fg: 3 })
+    assert !scroll_full(mut g, Cell {})
+    assert compact(mut g, 5) == 1
+    assert g.lines[0].packed.len() == 10
+    assert cell_at(g.lines[0], 5) == Cell { ch: 65, fg: 3 }
+    assert scroll_full(mut g, Cell {})
+    assert hist(g) == 1
+    assert row_len(g.lines[screen(g, 1)]) == 0
+}

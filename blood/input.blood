@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MIT
+// Both Xlib and xkbcommon expose the same X KeySym values.
+namespace lightterm
+
+priv const SHIFT: u32 = 1
+priv const CTRL: u32 = 2
+priv const ALT: u32 = 4
+
+priv fn modifiers(mods: u32) -> u32 {
+    (mods & SHIFT) | ((mods & ALT) >> 1) | ((mods & CTRL) << 1)
+}
+
+priv fn navigation(key: u32) -> str {
+    match key {
+        0xff50 => "H" // Home
+        0xff51 => "D" // Left
+        0xff52 => "A" // Up
+        0xff53 => "C" // Right
+        0xff54 => "B" // Down
+        0xff57 => "F" // End
+        0xffbe => "P" // F1..F4
+        0xffbf => "Q"
+        0xffc0 => "R"
+        0xffc1 => "S"
+        _ => ""
+    }
+}
+
+priv fn tilde_code(key: u32) -> u32 {
+    match key {
+        0xff63 => 2 // Insert
+        0xffff => 3 // Delete
+        0xff55 => 5 // Page Up
+        0xff56 => 6 // Page Down
+        0xffc2 => 15 // F5..F12
+        0xffc3 => 17
+        0xffc4 => 18
+        0xffc5 => 19
+        0xffc6 => 20
+        0xffc7 => 21
+        0xffc8 => 23
+        0xffc9 => 24
+        _ => 0
+    }
+}
+
+priv fn encode_key(m: Modes, key: u32, text: [u8], mods: u32, mut out: Vec<u8>) {
+    let ctrl = mods & CTRL != 0
+    let shift = mods & SHIFT != 0
+    let alt = mods & ALT != 0
+    let modifier = 1 + modifiers(mods)
+    let nav = navigation(key)
+    if !nav.is_empty() {
+        if modifier != 1 {
+            out.push_str("\x1b[1;$modifier$nav")
+        } else if key >= 0xffbe || m.app_cursor {
+            out.push_str("\x1bO$nav")
+        } else {
+            out.push_str("\x1b[$nav")
+        }
+        return
+    }
+    let code = tilde_code(key)
+    if code != 0 {
+        if modifier == 1 { out.push_str("\x1b[$code~") }
+        else { out.push_str("\x1b[$code;$modifier~") }
+        return
+    }
+    match key {
+        0xff08 => {
+            if alt { out.push(27) }
+            out.push(if ctrl { 8 } else { 127 })
+            return
+        }
+        0xff09 | 0xfe20 => {
+            if shift || key == 0xfe20 { out.push_str("\x1b[Z") }
+            else { out.push(9) }
+            return
+        }
+        0xff0d | 0xff8d => {
+            if alt { out.push(27) }
+            out.push(13)
+            return
+        }
+        0xff1b => {
+            out.push(27)
+            return
+        }
+        _ => {}
+    }
+
+    // xkbcommon represents non-Latin-1 Unicode keysyms as 0x01000000 + cp.
+    let cp = if key >= 0x01000100 && key <= 0x0110ffff { key - 0x01000000 } else { key }
+    if cp >= 32 && cp <= 0x10ffff {
+        let lower = if cp >= 65 && cp <= 90 { cp + 32 } else { cp }
+        if m.kitty != 0 {
+            if ctrl || alt || (shift && text.is_empty()) || m.kitty & 1 != 0 ||
+               (m.kitty & 8 != 0 && !text.is_empty()) {
+                let value = if ctrl || alt { lower } else { cp }
+                if modifier == 1 { out.push_str("\x1b[${value}u") }
+                else { out.push_str("\x1b[$value;${modifier}u") }
+                return
+            }
+        } else if m.modify_keys != 0 && cp < 127 && (ctrl || alt || (shift && m.modify_keys >= 2)) {
+            let value = if ctrl { lower } else { cp }
+            out.push_str("\x1b[27;$modifier;$value~")
+            return
+        }
+    }
+    if ctrl && key >= 32 && key < 127 {
+        let value: u8 = if key == 63 { 127 }
+            else if key == 32 { 0 }
+            else if (key >= 64 && key <= 95) || (key >= 97 && key <= 122) { (key & 31).to_u8() }
+            else { return }
+        if alt { out.push(27) }
+        out.push(value)
+    } else if !text.is_empty() {
+        if alt { out.push(27) }
+        out.push_bytes(text)
+    } else if key >= 0xffaa && key <= 0xffb9 {
+        // Keypad multiply through divide, then 0..9.
+        out.push((key - 0xffaa + 42).to_u8())
+    }
+}
+
+priv fn encode_paste(m: Modes, bytes: [u8], mut out: Vec<u8>) {
+    if bytes.is_empty() { return }
+    out.reserve(bytes.len() + 12)
+    if m.bracketed { out.push_str("\x1b[200~") }
+    let cr = false
+    for b in bytes {
+        if b == 13 || (b == 10 && !cr) {
+            out.push(13)
+        } else if b == 9 || (b >= 32 && b != 127) {
+            out.push(b)
+        }
+        cr = b == 13
+    }
+    if m.bracketed { out.push_str("\x1b[201~") }
+}
+
+@repr(C) @derive(Copy)
+pub struct Mouse {
+    button: i32
+    press: bool
+    motion: bool
+    col: i32
+    row: i32
+    mods: u32
+}
+
+priv fn encode_mouse(m: Modes, event: Mouse, mut out: Vec<u8>) {
+    if m.mouse == 0 { return }
+    let button = event.button
+    let code: u32 = 0
+    if event.motion {
+        if m.mouse != 1003 && !(m.mouse == 1002 && button != 0) { return }
+        code = if button >= 1 && button <= 3 { 31 + button.to_u32() } else { 35 }
+    } else if button >= 1 && button <= 3 {
+        code = if event.press || m.sgr_mouse { button.to_u32() - 1 } else { 3 }
+    } else if (button == 4 || button == 5) && event.press {
+        code = button.to_u32() + 60
+    } else {
+        return
+    }
+    code += modifiers(event.mods) * 4
+    let x = std.num.max(0, event.col).to_u32() + 1
+    let y = std.num.max(0, event.row).to_u32() + 1
+    if m.sgr_mouse {
+        let action = if event.press || event.motion { "M" } else { "m" }
+        out.push_str("\x1b[<$code;$x;$y$action")
+    } else if x <= 223 && y <= 223 {
+        out.push_str("\x1b[M")
+        out.push((code + 32).to_u8())
+        out.push((x + 32).to_u8())
+        out.push((y + 32).to_u8())
+    }
+}
+
+test "input modes follow requests from the shell" {
+    let t = terminal(30, 5, 0)
+    feed(mut t, "\x1b[?1h\x1b[?2004h\x1b[>1u")
+    encode_key(t.mode, 0xff52, "", 0, mut t.reply)
+    encode_key(t.mode, 65, "A", CTRL, mut t.reply)
+    encode_paste(t.mode, "a\r\nb\x1b[201~", mut t.reply)
+    assert (t.reply.to_str() ?? "") == "\x1bOA\x1b[97;5u\x1b[200~a\rb[201~\x1b[201~"
+}
+
+test "motion reports and release codes use the selected mouse protocol" {
+    let t = terminal(20, 2, 0)
+    let event = Mouse { button: 1, press: false, motion: false, col: 1, row: 1, mods: 0 }
+    feed(mut t, "\x1b[?1002h")
+    encode_mouse(t.mode, event, mut t.reply)
+    assert t.reply[3] == 35
+    t.reply.clear()
+    feed(mut t, "\x1b[?1006h")
+    encode_mouse(t.mode, event, mut t.reply)
+    assert (t.reply.to_str() ?? "") == "\x1b[<0;2;2m"
+}

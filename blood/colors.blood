@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MIT
+namespace lightterm
+
+// Keep 8-bit color handles for the renderers. Entries 0..15 are replaceable
+// theme colors, followed by default foreground/background and cached RGBs.
+priv fn install_theme(mut p: Palette, colors: [u32]) {
+    for i in 0..18 {
+        p.entries[i] = colors[i]
+        if i < 16 { p.theme[i] = colors[i] }
+    }
+}
+
+priv fn color_index(mut p: Palette, rgb: u32) -> u8 {
+    for i in 18..p.used {
+        if p.entries[i] == rgb { return i.to_u8() }
+    }
+    if p.used < 256 {
+        let i = p.used
+        p.entries[i] = rgb
+        p.used += 1
+        return i.to_u8()
+    }
+    // Never recolor cells already in scrollback when the table fills.
+    let nearest: u8 = 0
+    let best = std.i64.MAX
+    for i in 0..16 {
+        let delta: i64 = 0
+        let shifts: [u32; 3] = [0, 8, 16]
+        for shift in shifts {
+            let d = ((p.entries[i] >> shift) & 255).to_i64() - ((rgb >> shift) & 255).to_i64()
+            delta += d * d
+        }
+        if delta < best {
+            best = delta
+            nearest = i.to_u8()
+        }
+    }
+    nearest
+}
+
+priv fn indexed(mut p: Palette, value: u64) -> u8 {
+    let v = std.num.min(255, value)
+    if v < 16 { return v.to_u8() }
+    if v >= 232 {
+        return color_index(mut p, (8 + 10 * (v - 232)).to_u32() * 0x010101)
+    }
+    let level: [u32; 6] = [0, 95, 135, 175, 215, 255]
+    let n = v - 16
+    let rgb = (level[n / 36] << 16) | (level[n / 6 % 6] << 8) | level[n % 6]
+    color_index(mut p, rgb)
+}
+
+priv fn extended_color(mut p: Palette, args: Parameters, mut i: u64) -> Option<u8> {
+    let colon = args.sub[i]
+    if i + 1 >= args.count { return .None }
+    i += 1
+    let mode = args.values[i]
+    if mode == 5 && i + 1 < args.count {
+        i += 1
+        if !args.missing[i] { return .Some(indexed(mut p, args.values[i])) }
+    } else if mode == 2 {
+        // ISO 8613-6 permits an empty color-space field in 38:2::R:G:B.
+        if i + 1 < args.count && (args.missing[i + 1] ||
+            (colon && i + 4 < args.count && args.sub[i + 3])) {
+            i += 1
+        }
+        let rgb: u32 = 0
+        for _ in 0..3 {
+            if i + 1 >= args.count { return .None }
+            i += 1
+            if args.missing[i] { return .None }
+            rgb = (rgb << 8) | (args.values[i] & 255).to_u32()
+        }
+        return .Some(color_index(mut p, rgb))
+    }
+    .None
+}
+
+priv fn sgr(mut c: Cell, mut palette: Palette, args: Parameters) {
+    if args.count == 0 { c = Cell { link: c.link } }
+    let i: u64 = 0
+    while i < args.count {
+        let n = args.values[i]
+        match n {
+            0 => { c = Cell { link: c.link } }
+            1 => { c.flags |= BOLD }
+            2 => { c.flags |= DIM }
+            3 => { c.flags |= ITALIC }
+            4 => {
+                let style: u64 = 1
+                if args.sub[i] && i + 1 < args.count {
+                    i += 1
+                    style = args.values[i]
+                }
+                if style == 0 { c.flags &= ~UNDER } else { c.flags |= UNDER }
+                c.ulstyle = if style >= 2 && style <= 5 { (style - 1).to_u8() } else { 0 }
+            }
+            7 => { c.flags |= REVERSE }
+            9 => { c.flags |= STRIKE }
+            21 => {
+                c.flags |= UNDER
+                c.ulstyle = 1
+            }
+            22 => { c.flags &= ~(BOLD | DIM) }
+            23 => { c.flags &= ~ITALIC }
+            24 => {
+                c.flags &= ~UNDER
+                c.ulstyle = 0
+            }
+            27 => { c.flags &= ~REVERSE }
+            29 => { c.flags &= ~STRIKE }
+            38 | 48 | 58 => {
+                if extended_color(mut palette, args, mut i) is .Some(color) {
+                    if n == 38 {
+                        c.fg = color
+                    } else if n == 48 {
+                        c.bg = color
+                    } else {
+                        c.ulcolor = color
+                        c.flags |= ULCOLOR
+                    }
+                }
+            }
+            39 => { c.fg = DEFAULT_FOREGROUND }
+            49 => { c.bg = DEFAULT_BACKGROUND }
+            59 => {
+                c.flags &= ~ULCOLOR
+                c.ulcolor = 0
+            }
+            _ => {
+                if n >= 30 && n <= 37 { c.fg = (n - 30).to_u8() }
+                if n >= 40 && n <= 47 { c.bg = (n - 40).to_u8() }
+                if n >= 90 && n <= 97 { c.fg = (n - 82).to_u8() }
+                if n >= 100 && n <= 107 { c.bg = (n - 92).to_u8() }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn sgr_color(p: Palette, channel: u64, idx: u8) -> str {
+    if idx < 16 {
+        if channel == 58 { return ";58:5:$idx" }
+        let base = if channel == 38 { 30 } else { 40 }
+        return ";${base + idx.to_u64() % 8 + (if idx >= 8 { 60 } else { 0 })}"
+    }
+    if idx < 18 { return "" }
+    let rgb = p.entries[idx.to_u64()]
+    ";$channel;2;${rgb >> 16};${(rgb >> 8) & 255};${rgb & 255}"
+}
+
+priv fn attributes(p: Palette, c: Cell) -> str {
+    let text = "0"
+    if c.flags & BOLD != 0 { text.push(";1") }
+    if c.flags & DIM != 0 { text.push(";2") }
+    if c.flags & ITALIC != 0 { text.push(";3") }
+    if c.flags & UNDER != 0 {
+        text.push(";4")
+        if c.ulstyle > 0 { text.push(":${c.ulstyle + 1}") }
+    }
+    if c.flags & STRIKE != 0 { text.push(";9") }
+    if c.flags & REVERSE != 0 { text.push(";7") }
+    if c.flags & ULCOLOR != 0 { text.push(sgr_color(p, 58, c.ulcolor)) }
+    text.push(sgr_color(p, 38, c.fg))
+    text.push(sgr_color(p, 48, c.bg))
+    text.push("m")
+    text
+}
+
+priv fn component(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 4 { return .None }
+    let n: u32 = 0
+    for i in 0..s.len() {
+        let .Some(digit) = std.enc.hex_nibble(s.byte(i)) else { return .None }
+        n = n * 16 + digit.to_u32()
+    }
+    if s.len() == 1 { return .Some(n * 17) }
+    .Some(n >> (4 * (s.len() - 2)).to_u32())
+}
+
+priv fn parse_rgb(s: str) -> Option<u32> {
+    if s.starts_with("#") && (s.len() == 7 || s.len() == 4) {
+        let n = (s.len() - 1) / 3
+        let rgb: u32 = 0
+        for i in 0..3 {
+            let at = 1 + i * n
+            if !s.is_char_boundary(at + n) { return .None }
+            let text = s[at..at + n]
+            let .Some(v) = component(text) else { return .None }
+            rgb = rgb * 256 + v
+        }
+        return .Some(rgb)
+    }
+    if s.starts_with("rgb:") {
+        let suffix = s[4..s.len()].clone()
+        let parts = suffix.split("/")
+        if parts.len() != 3 { return .None }
+        let rgb: u32 = 0
+        for part in parts {
+            let .Some(v) = component(part) else { return .None }
+            rgb = rgb * 256 + v
+        }
+        return .Some(rgb)
+    }
+    .None
+}
+
+priv fn rgb_reply(mut out: Vec<u8>, prefix: str, rgb: u32) {
+    let r = std.text.fmt_hex_u64(((rgb >> 16) & 255).to_u64() * 257, 4)
+    let g = std.text.fmt_hex_u64(((rgb >> 8) & 255).to_u64() * 257, 4)
+    let b = std.text.fmt_hex_u64((rgb & 255).to_u64() * 257, 4)
+    out.push_str("\x1b]$prefix;rgb:$r/$g/$b\x1b\\")
+}
+
+priv fn palette_command(mut t: Terminal, code: u64, body: str) {
+    if code == 104 && body.is_empty() {
+        for i in 0..16 { t.palette.entries[i] = t.palette.theme[i] }
+        return
+    }
+    if code == 10 || code == 11 {
+        if body == "?" { rgb_reply(mut t.reply, "$code", t.palette.entries[code + 6]) }
+        return
+    }
+    let fields = body.split(";")
+    let i: u64 = 0
+    while i < fields.len() {
+        let slot = std.num.parse_u64(fields[i]) ?? 16
+        if code == 104 {
+            if slot < 16 { t.palette.entries[slot] = t.palette.theme[slot] }
+            i += 1
+        } else {
+            if slot < 16 && i + 1 < fields.len() {
+                if fields[i + 1] == "?" {
+                    rgb_reply(mut t.reply, "4;$slot", t.palette.entries[slot])
+                } else if parse_rgb(fields[i + 1]) is .Some(rgb) {
+                    t.palette.entries[slot] = rgb
+                }
+            }
+            i += 2
+        }
+    }
+}
+
+test "palette queries round-trip and malformed components are ignored" {
+    let t = terminal(3, 2, 0)
+    palette_command(mut t, 4, "1;#fa2;2;rgb:ffff/0000/aaaa;2;rgb:x/0/0;2;?")
+    assert t.palette.entries[1] == 0xffaa22
+    assert t.palette.entries[2] == 0xff00aa
+    assert (t.reply.to_str() ?? "") == "\x1b]4;2;rgb:ffff/0000/aaaa\x1b\\"
+    palette_command(mut t, 104, "1")
+    assert t.palette.entries[1] == 0
+}

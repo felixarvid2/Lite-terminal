@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: MIT
+namespace lightterm
+
+// Positions owned by the UI are passed in for each update. The emulator
+// moves them with the text on scroll, eviction, and resize.
+@repr(C)
+pub struct Viewport {
+    offset: i64 = 0
+    selected: i32 = 0
+    anchor: i64 = 0
+    anchor_col: i64 = 0
+    first: i64 = 0
+    first_col: i64 = 0
+    last: i64 = 0
+    last_col: i64 = 0
+    match_line: i64 = -1
+    match_col: i64 = 0
+    match_end: i64 = 0
+}
+
+@derive(Copy)
+priv struct Cursor {
+    x: u64 = 0
+    y: u64 = 0
+    style: Cell = Cell {}
+    origin: bool = false
+    wrap: bool = true
+    pending: bool = false
+}
+
+priv struct Modes {
+    visible: bool = true
+    app_cursor: bool = false
+    app_keypad: bool = false
+    insert: bool = false
+    newline: bool = false
+    bracketed: bool = false
+    focus: bool = false
+    synchronized: bool = false
+    mouse: u64 = 0
+    sgr_mouse: bool = false
+    kitty: u64 = 0
+    kitty_stack: Vec<u64> = []
+    modify_keys: u64 = 0
+    shape: u64 = 0
+    g0: bool = false
+    g1: bool = false
+    shift_out: bool = false
+}
+
+// No system calls in the parser. Only the embedding layer can deliver
+// these events to a window, access the PTY, or call the image decoders.
+priv enum Event {
+    Reset
+    Bell
+    Sync
+    Shift(u64)
+    Title(str)
+    Directory(str)
+    Link { slot: u8, uri: str }
+    Clipboard { primary: bool, bytes: Vec<u8> }
+    Notify { title: str, body: str }
+    CommandDone
+    Image { kitty: bool, line: u64, col: u64, bytes: Vec<u8> }
+}
+
+priv struct Palette {
+    entries: [u32; 256] = [0; 256]
+    theme: [u32; 16] = [0; 16]
+    used: u64 = 18
+}
+
+priv struct Terminal {
+    active: Grid
+    other: Grid
+    alt: bool = false
+    cursor: Cursor = Cursor {}
+    saved: Option<Cursor> = .None
+    other_saved: Option<Cursor> = .None
+    top: u64 = 0
+    bottom: u64
+    last: u32 = 0
+    viewport: Viewport = Viewport {}
+    mode: Modes = Modes {}
+    palette: Palette = Palette {}
+    parser: Parser = Parser {}
+    links: Vec<str> = []
+    term_name: str = "xterm-256color"
+    clipboard_limit: u64 = 65536
+    progress: u64 = 0
+    progress_state: u64 = 0
+    prompt: u64 = 0
+    exit_code: u64 = 0
+    reply: Vec<u8> = []
+    events: Vec<Event> = []
+}
+
+priv fn terminal(cols: u64, rows: u64, limit: u64) -> Terminal {
+    Terminal { active: grid(cols, rows, limit), other: grid(cols, rows, 0), bottom: rows - 1 }
+}
+
+priv fn reset(mut t: Terminal) {
+    let limit = if t.alt { t.other.limit } else { t.active.limit }
+    let fresh = terminal(t.active.cols, t.active.rows, limit)
+    fresh.palette = move t.palette
+    fresh.clipboard_limit = t.clipboard_limit
+    fresh.term_name = move t.term_name
+    fresh.reply = move t.reply
+    fresh.events = move t.events
+    fresh.events.push(.Reset)
+    t = move fresh
+}
+
+priv fn save_cursor(mut t: Terminal) {
+    t.saved = .Some(t.cursor)
+}
+
+priv fn restore_cursor(mut t: Terminal) {
+    if t.saved is .Some(c) {
+        let link = t.cursor.style.link
+        t.cursor = c
+        t.cursor.style.link = link
+        t.cursor.x = std.num.min(t.cursor.x, t.active.cols - 1)
+        t.cursor.y = std.num.min(t.cursor.y, t.active.rows - 1)
+        t.cursor.pending = false
+    }
+}
+
+priv fn alternate(mut t: Terminal, on: bool, clear: bool, save: bool) {
+    if t.alt == on { return }
+    if on && save { save_cursor(mut t) }
+    std.mem.swap(mut t.active, mut t.other)
+    std.mem.swap(mut t.saved, mut t.other_saved)
+    t.alt = on
+    if on && clear {
+        t.active = grid(t.active.cols, t.active.rows, 0)
+        t.saved = .None
+    }
+    t.top = 0
+    t.bottom = t.active.rows - 1
+    t.viewport = Viewport {}
+    t.cursor.pending = false
+    if !on && save { restore_cursor(mut t) }
+}
+
+priv fn fill_cell(t: Terminal) -> Cell {
+    Cell { fg: t.cursor.style.fg, bg: t.cursor.style.bg }
+}
+
+priv fn evict(mut v: Viewport, count: u64) {
+    let n = count.to_i64()
+    v.match_line = std.num.max(-1, v.match_line - n)
+    if v.selected == 0 { return }
+    v.first -= n
+    v.last -= n
+    v.anchor = std.num.max(0, v.anchor - n)
+    if v.last < 0 || (v.last == 0 && v.last_col == 0) {
+        v.selected = 0
+    } else if v.first < 0 {
+        v.first = 0
+        v.first_col = 0
+    }
+}
+
+priv fn shift_images(mut t: Terminal, count: u64) {
+    if count == 0 { return }
+    // A feed with thousands of line breaks needs only one shift event.
+    let n = t.events.len()
+    if n > 0 && t.events[n - 1] is .Shift(previous) {
+        t.events[n - 1] = .Shift(previous + count)
+    } else {
+        t.events.push(.Shift(count))
+    }
+}
+
+priv fn scroll_up(mut t: Terminal, count: u64) {
+    let n = std.num.min(count, t.bottom + 1 - t.top)
+    let fill = fill_cell(t)
+    if t.top != 0 || t.bottom + 1 != t.active.rows {
+        scroll_region(mut t.active, t.top, t.bottom, n, false, fill)
+        return
+    }
+    let dropped: u64 = 0
+    for _ in 0..n {
+        if scroll_full(mut t.active, fill) {
+            dropped += 1
+        }
+    }
+    // A user reading scrollback keeps the same text in view, even after
+    // the ring fills. Only the oldest row can disappear under the reader.
+    if t.viewport.offset > 0 {
+        t.viewport.offset = std.num.min(hist(t.active).to_i64(), t.viewport.offset + n.to_i64())
+    }
+    if dropped > 0 {
+        evict(mut t.viewport, dropped)
+        if !t.alt { shift_images(mut t, dropped) }
+    }
+}
+
+priv fn line_feed(mut t: Terminal) {
+    t.cursor.pending = false
+    if t.cursor.y == t.bottom {
+        scroll_up(mut t, 1)
+    } else if t.cursor.y + 1 < t.active.rows {
+        t.cursor.y += 1
+    }
+}
+
+priv fn reverse_index(mut t: Terminal) {
+    t.cursor.pending = false
+    if t.cursor.y == t.top {
+        let fill = fill_cell(t)
+        scroll_region(mut t.active, t.top, t.bottom, 1, true, fill)
+    } else if t.cursor.y > 0 {
+        t.cursor.y -= 1
+    }
+}
+
+priv fn wrap_line(mut t: Terminal) {
+    let i = screen(t.active, t.cursor.y)
+    t.active.lines[i].wrapped = true
+    t.cursor.x = 0
+    line_feed(mut t)
+}
+
+priv fn dec_graphic(cp: u32) -> u32 {
+    let table: [u32; 31] = [
+        0x25c6, 0x2592, 0x2409, 0x240c, 0x240d, 0x240a, 0xb0, 0xb1, 0x2424,
+        0x240b, 0x2518, 0x2510, 0x250c, 0x2514, 0x253c, 0x23ba, 0x23bb, 0x2500,
+        0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534, 0x252c, 0x2502, 0x2264, 0x2265,
+        0x03c0, 0x2260, 0x00a3, 0xb7,
+    ]
+    if cp >= 0x60 && cp <= 0x7e { table[cp.to_u64() - 0x60] } else { cp }
+}
+
+priv fn graphic(m: Modes) -> bool { if m.shift_out { m.g1 } else { m.g0 } }
+
+priv fn put(mut t: Terminal, value: u32) {
+    let cp = if graphic(t.mode) { dec_graphic(value) } else { value }
+    let scalar = std.text.Char.check(cp) ?? 0xfffd
+    let width = std.num.min(std.text.char_width(scalar), t.active.cols)
+    if width == 0 { return }
+    t.last = cp
+    if t.cursor.pending && t.cursor.wrap { wrap_line(mut t) }
+    t.cursor.pending = false
+    if width == 2 && t.cursor.x + 1 == t.active.cols {
+        if t.cursor.wrap {
+            let at = screen(t.active, t.cursor.y)
+            let fill = fill_cell(t)
+            erase(mut t.active.lines[at], t.cursor.x, t.active.cols, fill)
+            wrap_line(mut t)
+        } else {
+            width = 1
+        }
+    }
+    let i = screen(t.active, t.cursor.y)
+    let x = t.cursor.x
+    if t.mode.insert {
+        let fill = fill_cell(t)
+        shift_cells(mut t.active.lines[i], t.active.cols, x, width, true, fill)
+    }
+    cut_wide(mut t.active.lines[i], x)
+    cut_wide(mut t.active.lines[i], x + width)
+    extend_row(mut t.active.lines[i], x + width)
+    let c = t.cursor.style
+    c.ch = cp
+    if width == 2 {
+        c.flags |= WIDE
+        let cont = t.cursor.style
+        cont.flags = CONT
+        t.active.lines[i].cells[x + 1] = cont
+    }
+    t.active.lines[i].cells[x] = c
+    t.cursor.x += width
+    if t.cursor.x >= t.active.cols {
+        t.cursor.x = t.active.cols - 1
+        t.cursor.pending = t.cursor.wrap
+    }
+}
+
+test "wide cells wrap as a pair and alternate output stays separate" {
+    let t = terminal(4, 2, 4)
+    for i in 0..3 { put(mut t, 65 + i.to_u32()) }
+    put(mut t, 0x4e2d)
+    assert t.active.lines[0].wrapped
+    assert t.active.lines[1].cells[0].flags & WIDE != 0
+    assert t.active.lines[1].cells[1].flags == CONT
+    alternate(mut t, true, true, true)
+    put(mut t, 88)
+    alternate(mut t, false, false, true)
+    assert t.cursor.x == 2 && t.cursor.y == 1
+    assert t.active.lines[1].cells[0].ch == 0x4e2d
+}

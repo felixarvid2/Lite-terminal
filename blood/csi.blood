@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: MIT
+namespace lightterm
+
+priv fn arg(p: Parameters, i: u64, fallback: u64) -> u64 {
+    if i < p.count && !p.missing[i] { p.values[i] } else { fallback }
+}
+
+priv fn mode_value(t: Terminal, dec: bool, n: u64) -> Option<bool> {
+    if !dec {
+        return match n {
+            4 => .Some(t.mode.insert)
+            20 => .Some(t.mode.newline)
+            _ => .None
+        }
+    }
+    match n {
+        1 => .Some(t.mode.app_cursor)
+        6 => .Some(t.cursor.origin)
+        7 => .Some(t.cursor.wrap)
+        25 => .Some(t.mode.visible)
+        47 | 1047 | 1049 => .Some(t.alt)
+        1000 | 1002 | 1003 => .Some(t.mode.mouse == n)
+        1004 => .Some(t.mode.focus)
+        1006 => .Some(t.mode.sgr_mouse)
+        2004 => .Some(t.mode.bracketed)
+        2026 => .Some(t.mode.synchronized)
+        _ => .None
+    }
+}
+
+priv fn position(mut t: Terminal, row: u64, col: u64) {
+    let y = row.saturating_sub(1)
+    t.cursor.y = if t.cursor.origin {
+        std.num.min(t.bottom, t.top + y)
+    } else {
+        std.num.min(t.active.rows - 1, y)
+    }
+    t.cursor.x = std.num.min(col.saturating_sub(1), t.active.cols - 1)
+    t.cursor.pending = false
+}
+
+priv fn change_mode(mut t: Terminal, dec: bool, n: u64, on: bool) {
+    if !dec {
+        if n == 4 { t.mode.insert = on }
+        if n == 20 { t.mode.newline = on }
+        return
+    }
+    match n {
+        1 => { t.mode.app_cursor = on }
+        6 => {
+            t.cursor.origin = on
+            position(mut t, 1, 1)
+        }
+        7 => {
+            t.cursor.wrap = on
+            if !on { t.cursor.pending = false }
+        }
+        25 => { t.mode.visible = on }
+        47 | 1047 | 1049 => alternate(mut t, on, n != 47, n == 1049)
+        1048 => { if on { save_cursor(mut t) } else { restore_cursor(mut t) } }
+        1000 | 1002 | 1003 => {
+            if on { t.mode.mouse = n } else if t.mode.mouse == n { t.mode.mouse = 0 }
+        }
+        1004 => { t.mode.focus = on }
+        1006 => { t.mode.sgr_mouse = on }
+        2004 => { t.mode.bracketed = on }
+        2026 => {
+            t.mode.synchronized = on
+            if on { t.events.push(.Sync) }
+        }
+        _ => {}
+    }
+}
+
+priv fn keyboard_mode(mut t: Terminal, p: Parameters) {
+    let flags = arg(p, 0, 0)
+    if p.prefix == '?' {
+        if p.count == 0 { t.reply.push_str("\x1b[?${t.mode.kitty}u") }
+    } else if p.prefix == '<' {
+        let n = std.num.min(std.num.max(1, flags), t.mode.kitty_stack.len())
+        for _ in 0..n { t.mode.kitty = t.mode.kitty_stack.pop() ?? 0 }
+    } else if p.prefix == '>' && p.count <= 1 {
+        if t.mode.kitty_stack.len() == 8 {
+            let _ = t.mode.kitty_stack.remove(0) ?? 0
+        }
+        t.mode.kitty_stack.push(t.mode.kitty)
+        t.mode.kitty = flags
+    } else if p.prefix == '=' || p.prefix == '>' {
+        match arg(p, 1, 1) {
+            2 => { t.mode.kitty |= flags }
+            3 => { t.mode.kitty &= ~flags }
+            _ => { t.mode.kitty = flags }
+        }
+    }
+}
+
+priv fn erase_area(mut t: Terminal, mode: u64, display: bool) {
+    if mode == 3 && display {
+        let limit = if t.alt { t.other.limit } else { t.active.limit }
+        scrollback(mut t, limit, true)
+        return
+    }
+    if mode > 2 { return }
+    let fill = fill_cell(t)
+    let top = if display && mode != 0 { 0 } else { t.cursor.y }
+    let bottom = if display && mode != 1 { t.active.rows } else { t.cursor.y + 1 }
+    for y in top..bottom {
+        let i = screen(t.active, y)
+        let a = if y == t.cursor.y && mode == 0 { t.cursor.x } else { 0 }
+        let b = if y == t.cursor.y && mode == 1 { t.cursor.x + 1 } else { t.active.cols }
+        erase(mut t.active.lines[i], a, b, fill)
+    }
+}
+
+priv fn margins(mut t: Terminal, p: Parameters) {
+    let top = arg(p, 0, 1).saturating_sub(1)
+    let end = arg(p, 1, t.active.rows)
+    let bottom = if end == 0 { t.active.rows - 1 } else { std.num.min(end, t.active.rows) - 1 }
+    t.top = if top < bottom { top } else { 0 }
+    t.bottom = if top < bottom { bottom } else { t.active.rows - 1 }
+    position(mut t, 1, 1)
+    t.viewport.offset = 0
+}
+
+priv fn cursor_motion(mut t: Terminal, p: Parameters, final: u8, n: u64) {
+    let y = t.cursor.y
+    let x = t.cursor.x
+    let inside = y >= t.top && y <= t.bottom
+    let lo = if inside { t.top } else { 0 }
+    let hi = if inside { t.bottom } else { t.active.rows - 1 }
+    let end = t.active.cols - 1
+    match final {
+        'A' | 'F' => { t.cursor.y = std.num.max(lo, y.saturating_sub(n)) }
+        'B' | 'e' | 'E' => { t.cursor.y = std.num.min(hi, y + n) }
+        'C' | 'a' => { t.cursor.x = std.num.min(end, x + n) }
+        'D' => { t.cursor.x = x.saturating_sub(n) }
+        'G' | 96 => { t.cursor.x = std.num.min(end, n - 1) }
+        'H' | 'f' => position(mut t, n, arg(p, 1, 1))
+        'd' => position(mut t, n, x + 1)
+        'I' => { t.cursor.x = std.num.min(end, (x / 8 + n) * 8) }
+        'Z' => { t.cursor.x = ((x + 7) / 8).saturating_sub(n) * 8 }
+        _ => { return }
+    }
+    if final == 'E' || final == 'F' { t.cursor.x = 0 }
+    t.cursor.pending = false
+}
+
+priv fn csi(mut t: Terminal, p: Parameters, final: u8) {
+    let a = arg(p, 0, 0)
+    let n = std.num.max(1, a)
+    let dec = p.prefix == '?'
+    let prefix = if dec { "?" } else { "" }
+    if p.intermediate != 0 {
+        if p.intermediate == ' ' && final == 'q' && p.prefix == 0 {
+            t.mode.shape = if a <= 2 { 1 } else if a <= 4 { 2 } else { 3 }
+        } else if p.intermediate == '$' && final == 'p' && (dec || p.prefix == 0) {
+            let state: u64 = match mode_value(t, dec, a) {
+                .None => 0
+                .Some(true) => 1
+                .Some(false) => 2
+            }
+            t.reply.push_str("\x1b[$prefix$a;$state$$y")
+        }
+        return
+    }
+    if p.prefix != 0 && final == 'u' {
+        keyboard_mode(mut t, p)
+        return
+    }
+    if p.prefix == '>' {
+        if final == 'c' { t.reply.push_str("\x1b[>0;10;1c") }
+        if final == 'm' && a == 4 {
+            let level = arg(p, 1, 0)
+            if level <= 2 { t.mode.modify_keys = level }
+        }
+        return
+    }
+    if !dec && p.prefix != 0 { return }
+    if final == 'h' || final == 'l' {
+        for i in 0..p.count { change_mode(mut t, dec, p.values[i], final == 'h') }
+        return
+    }
+    if final == 'n' {
+        if a == 5 {
+            t.reply.push_str("\x1b[${prefix}0n")
+        } else if a == 6 {
+            let row = if t.cursor.origin { t.cursor.y.saturating_sub(t.top) + 1 } else { t.cursor.y + 1 }
+            t.reply.push_str("\x1b[$prefix$row;${t.cursor.x + 1}R")
+        }
+        return
+    }
+    if dec {
+        if final == 'm' && a == 4 { t.reply.push_str("\x1b[>4;${t.mode.modify_keys}m") }
+        if final == 'J' && a == 3 { erase_area(mut t, a, true) }
+        if final == 'K' { erase_area(mut t, a, false) }
+        return
+    }
+    let at = screen(t.active, t.cursor.y)
+    let fill = fill_cell(t)
+    let cols = t.active.cols
+    match final {
+        '@' | 'P' => shift_cells(mut t.active.lines[at], cols, t.cursor.x, n, final == '@', fill)
+        'J' | 'K' => erase_area(mut t, a, final == 'J')
+        'L' | 'M' => {
+            if t.cursor.y >= t.top && t.cursor.y <= t.bottom {
+                scroll_region(mut t.active, t.cursor.y, t.bottom, n, final == 'L', fill)
+            }
+        }
+        'S' => scroll_up(mut t, n)
+        'T' => {
+            if p.count <= 1 { scroll_region(mut t.active, t.top, t.bottom, n, true, fill) }
+        }
+        'X' => erase(mut t.active.lines[at], t.cursor.x, std.num.min(cols, t.cursor.x + n), fill)
+        'b' => {
+            let cp = t.last
+            if cp != 0 {
+                for _ in 0..std.num.min(n, cols * t.active.rows) { put(mut t, cp) }
+            }
+        }
+        'c' => { if a == 0 { t.reply.push_str("\x1b[?62;22c") } }
+        'm' => sgr(mut t.cursor.style, mut t.palette, p)
+        'r' => margins(mut t, p)
+        's' => save_cursor(mut t)
+        'u' => restore_cursor(mut t)
+        _ => cursor_motion(mut t, p, final, n)
+    }
+}

@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: MIT
+namespace lightterm
+
+@repr(C) @derive(Copy)
+pub struct Point {
+    line: i64 = 0
+    col: i64 = 0
+}
+
+// Reflow is streamed into a bounded ring. Keep one origin per old row,
+// plus corrections where a wide glyph leaves a gap at the right edge or
+// changes width while entering or leaving a single-column pane.
+@derive(Copy)
+priv enum Correction {
+    Gap(u64)
+    Grow(u64)
+    Shrink(u64)
+}
+
+priv struct Origin {
+    start: u64
+    corrections: Vec<Correction> = []
+}
+
+priv struct Mapping {
+    origins: Vec<Origin> = []
+    cols: u64
+    dropped: u64 = 0
+}
+
+priv fn mapped(m: Mapping, line: i64, col: i64, endpoint: bool) -> Point {
+    if line < 0 { return Point { line: -1 } }
+    let y = line.to_u64()
+    let x = std.num.max(0, col).to_u64()
+    let at = y * m.cols + x
+    if y < m.origins.len() {
+        at = m.origins[y].start + x
+        for change in m.origins[y].corrections {
+            match change {
+                .Gap(i) => { if i < x || (i == x && !endpoint) { at += 1 } }
+                .Grow(i) => { if i < x { at += 1 } }
+                .Shrink(i) => { if i + 1 < x || (i + 1 == x && !endpoint) { at -= 1 } }
+            }
+        }
+    }
+    let row = at / m.cols
+    let column = at % m.cols
+    if endpoint && x > 0 && column == 0 && row > 0 {
+        row -= 1
+        column = m.cols
+    }
+    Point { line: row.to_i64() - m.dropped.to_i64(), col: column.to_i64() }
+}
+
+priv fn map_viewport(mut v: Viewport, m: Mapping, old_hist: u64, new_hist: u64) {
+    if v.offset > 0 {
+        let p = mapped(m, old_hist.to_i64() - v.offset, 0, false)
+        v.offset = std.num.clamp(new_hist.to_i64() - p.line, 0, new_hist.to_i64())
+    }
+    if v.selected != 0 {
+        let start = mapped(m, v.first, v.first_col, false)
+        let end = mapped(m, v.last, v.last_col, true)
+        let anchor = mapped(m, v.anchor, v.anchor_col, false)
+        v.first = std.num.max(0, start.line)
+        v.first_col = if start.line < 0 { 0 } else { start.col }
+        v.last = end.line
+        v.last_col = end.col
+        v.anchor = std.num.max(0, anchor.line)
+        v.anchor_col = anchor.col
+        if end.line < 0 { v.selected = 0 }
+    }
+    if v.match_line >= 0 {
+        let a = mapped(m, v.match_line, v.match_col, false)
+        let b = mapped(m, v.match_line, v.match_end, true)
+        v.match_line = std.num.max(-1, a.line)
+        v.match_col = a.col
+        v.match_end = if a.line == b.line { b.col } else { m.cols.to_i64() }
+    }
+}
+
+priv fn append_row(mut g: Grid, move row: Row) {
+    if g.lines.len() < g.rows + g.limit {
+        g.lines.push(move row)
+    } else {
+        g.lines[g.head] = move row
+        g.head = (g.head + 1) % g.lines.len()
+    }
+}
+
+// Rebuild the ring in logical order when its limit changes. Moving rows
+// keeps their allocations and releases evicted rows immediately.
+priv fn fit(mut g: Grid, rows: u64, limit: u64, trim: u64) -> u64 {
+    let n = g.lines.len() - trim
+    let drop = n.saturating_sub(rows + limit)
+    if trim > 0 || drop > 0 || (g.head > 0 && n != rows + limit) {
+        let kept: Vec<Row> = Vec.with_capacity(std.num.max(rows, n - drop))
+        for y in drop..n {
+            let at = index(g, y)
+            let row = g.lines.replace(at, Row {}) ?? Row {}
+            kept.push(move row)
+        }
+        g.lines = move kept
+        g.head = 0
+    }
+    for _ in g.lines.len()..rows { g.lines.push(Row {}) }
+    g.rows = rows
+    g.limit = limit
+    g.cold = std.num.min(g.cold.saturating_sub(drop), hist(g))
+    for y in 0..rows {
+        let i = screen(g, y)
+        unpack(mut g.lines[i])
+    }
+    drop
+}
+
+priv fn scrollback(mut t: Terminal, limit: u64, clear: bool) {
+    let keep = if clear { 0 } else { limit }
+    let rows = t.active.rows
+    let dropped: u64 = 0
+    if t.alt {
+        dropped = fit(mut t.other, rows, keep, 0)
+        t.other.limit = limit
+    } else {
+        dropped = fit(mut t.active, rows, keep, 0)
+        t.active.limit = limit
+        evict(mut t.viewport, dropped)
+        t.viewport.offset = std.num.min(t.viewport.offset, hist(t.active).to_i64())
+    }
+    shift_images(mut t, dropped)
+    if clear { t.viewport = Viewport {} }
+}
+
+// A shorter window first consumes unused space below the cursor. Keep
+// its row even when the previous operation was a hard line break.
+priv fn content_end(g: Grid, cursor_y: u64) -> u64 {
+    let minimum = hist(g) + cursor_y + 1
+    let content = g.lines.len()
+    while content > minimum {
+        let at = index(g, content - 1)
+        if row_len(g.lines[at]) > 0 || g.lines[at].marks != 0 || g.lines[at].wrapped { break }
+        if content > 1 && g.lines[index(g, content - 2)].wrapped { break }
+        content -= 1
+    }
+    content
+}
+
+priv fn reflow(mut g: Grid, cols: u64, rows: u64, cursor_y: u64) -> Mapping {
+    let map = Mapping { cols }
+    let n = g.lines.len()
+    let content = content_end(g, cursor_y)
+    if cols == g.cols {
+        let limit = g.limit
+        let trim = std.num.min(g.rows.saturating_sub(rows), n - content)
+        map.dropped = fit(mut g, rows, limit, trim)
+        return move map
+    }
+    let out = Grid { cols, rows, limit: g.limit, lines: [] }
+    map.origins.reserve(n)
+    let pending = Row {}
+    let emitted: u64 = 0
+    for y in 0..content {
+        let at = index(g, y)
+        let src = g.lines.replace(at, Row {}) ?? Row {}
+        let origin = Origin { start: emitted * cols + pending.cells.len() }
+        pending.marks |= src.marks
+        for x in 0..row_len(src) {
+            let c = cell_at(src, x)
+            if c.flags & CONT != 0 { continue }
+            if g.cols == 1 && cols > 1 && std.text.char_width(std.text.Char.check(c.ch) ?? 0xfffd) == 2 {
+                c.flags |= WIDE
+                origin.corrections.push(.Grow(x))
+            } else if cols == 1 && c.flags & WIDE != 0 {
+                c.flags &= ~WIDE
+                origin.corrections.push(.Shrink(x))
+            }
+            let width: u64 = if c.flags & WIDE != 0 { 2 } else { 1 }
+            if pending.cells.len() + width > cols {
+                if pending.cells.len() < cols { origin.corrections.push(.Gap(x)) }
+                pending.wrapped = true
+                append_row(mut out, move pending)
+                emitted += 1
+                pending = Row {}
+            }
+            pending.cells.push(c)
+            if width == 2 {
+                c.ch = 0
+                c.flags = CONT
+                pending.cells.push(c)
+            }
+        }
+        map.origins.push(move origin)
+        if !src.wrapped || y + 1 == content {
+            append_row(mut out, move pending)
+            emitted += 1
+            pending = Row {}
+        }
+    }
+    for y in content..n {
+        map.origins.push(Origin { start: (emitted + y - content) * cols })
+    }
+    map.dropped = emitted.saturating_sub(rows + out.limit)
+    for _ in out.lines.len()..rows { out.lines.push(Row {}) }
+    g = move out
+    move map
+}
+
+priv fn resize_alt(mut g: Grid, cols: u64, rows: u64, cursor_y: u64) -> u64 {
+    let trim = std.num.min(g.rows.saturating_sub(rows), g.lines.len() - content_end(g, cursor_y))
+    let cut = fit(mut g, rows, 0, trim)
+    if cols < g.cols {
+        for r in mut g.lines {
+            cut_wide(mut r, cols)
+            if r.cells.len() > cols { r.cells.truncate(cols) }
+        }
+    }
+    g.cols = cols
+    cut
+}
+
+priv fn map_cursor(mut c: Cursor, m: Mapping, old_hist: u64, g: Grid) {
+    let col = if c.pending { c.x + 1 } else { c.x }
+    let p = mapped(m, (old_hist + c.y).to_i64(), col.to_i64(), true)
+    c.x = std.num.min(g.cols - 1, p.col.to_u64())
+    c.y = std.num.clamp(p.line - hist(g).to_i64(), 0, g.rows.to_i64() - 1).to_u64()
+    c.pending = c.wrap && p.col.to_u64() == g.cols
+}
+
+priv fn resize(mut t: Terminal, cols: u64, rows: u64, mut images: [Point]) {
+    if t.active.cols == cols && t.active.rows == rows { return }
+    // Always reflow the primary grid, even while a full-screen application
+    // owns the alternate one. Its saved cursor must follow the text.
+    if t.alt {
+        std.mem.swap(mut t.active, mut t.other)
+        std.mem.swap(mut t.saved, mut t.other_saved)
+    }
+    let old_hist = hist(t.active)
+    let main_y = if t.alt && t.saved is .Some(c) { c.y } else { t.cursor.y }
+    let alt_y = if t.alt { t.cursor.y } else { 0 }
+    let map = reflow(mut t.active, cols, rows, main_y)
+    let cut = resize_alt(mut t.other, cols, rows, alt_y)
+    for p in mut images {
+        p = mapped(map, p.line, p.col, false)
+    }
+    if t.saved is .Some(saved) {
+        let c = saved
+        map_cursor(mut c, map, old_hist, t.active)
+        t.saved = .Some(move c)
+    }
+    if t.alt {
+        std.mem.swap(mut t.active, mut t.other)
+        std.mem.swap(mut t.saved, mut t.other_saved)
+        t.cursor.y = t.cursor.y.saturating_sub(cut)
+        t.cursor.x = std.num.min(t.cursor.x, cols - 1)
+        t.cursor.pending = false
+        t.viewport = Viewport {}
+    } else {
+        map_cursor(mut t.cursor, map, old_hist, t.active)
+        map_viewport(mut t.viewport, map, old_hist, hist(t.active))
+    }
+    t.top = 0
+    t.bottom = rows - 1
+}
+
+test "resize follows text, selection, search and inline graphics" {
+    let t = terminal(5, 3, 10)
+    for i in 0..8 { put(mut t, 65 + i.to_u32()) }
+    t.viewport = Viewport { selected: 1, first: 1, last: 1, last_col: 3, match_line: 1, match_end: 3 }
+    let images: Vec<Point> = [Point { line: 1, col: 2 }]
+    resize(mut t, 10, 3, mut images)
+    assert t.cursor.x == 8 && t.cursor.y == 0
+    assert t.viewport.first == 0 && t.viewport.first_col == 5
+    assert t.viewport.last_col == 8 && t.viewport.match_col == 5
+    assert images[0].line == 0 && images[0].col == 7
+    resize(mut t, 4, 3, mut images)
+    assert t.cursor.x == 3 && t.cursor.y == 1 && t.cursor.pending
+    assert t.viewport.last == 1 && t.viewport.last_col == 4
+    put(mut t, 88)
+    assert cell_at(t.active.lines[2], 0).ch == 88
+}
+
+test "a smaller pane consumes blank space before scrolling the prompt" {
+    let t = terminal(80, 24, 200)
+    let images: Vec<Point> = []
+    feed(mut t, "prompt\r\n")
+    resize(mut t, 80, 12, mut images)
+    assert hist(t.active) == 0 && t.cursor.y == 1
+    assert cell_at(t.active.lines[0], 0).ch == 112
+    resize(mut t, 3, 2, mut images)
+    assert hist(t.active) == 1 && t.cursor.y == 1
+    feed(mut t, "Z")
+    assert cell_at(t.active.lines[screen(t.active, 0)], 2).ch == 116
+    assert cell_at(t.active.lines[screen(t.active, 1)], 0).ch == 90
+}
+
+test "alternate screen DECSC cannot replace the saved primary cursor" {
+    let t = terminal(10, 4, 10)
+    let images: Vec<Point> = []
+    feed(mut t, "abcdefgh\x1b[?1049h\x1b[2;2H\x1b7\x1b[H\x1b8")
+    assert t.cursor.x == 1 && t.cursor.y == 1
+    resize(mut t, 5, 3, mut images)
+    feed(mut t, "\x1b[?1049l!")
+    assert !t.alt && t.cursor.x == 4 && t.cursor.y == 1
+    assert cell_at(t.active.lines[1], 3).ch == 33
+}
+
+test "history can grow and shrink after wrapping without moving the reader" {
+    let t = terminal(10, 2, 3)
+    let images: Vec<Point> = []
+    feed(mut t, "A\r\nB\r\nC\r\nD\r\nE")
+    t.viewport.offset = 1
+    feed(mut t, "\r\nF")
+    assert hist(t.active) == 3 && t.viewport.offset == 2
+    assert cell_at(t.active.lines[index(t.active, 1)], 0).ch == 67
+    scrollback(mut t, 6, false)
+    feed(mut t, "\r\nG")
+    assert t.viewport.offset == 3
+    assert compact(mut t.active, 8) == 4
+    resize(mut t, 10, 5, mut images)
+    assert hist(t.active) == 1 && t.cursor.y == 4
+    scrollback(mut t, 0, true)
+    assert hist(t.active) == 0 && t.viewport.offset == 0
+    assert cell_at(t.active.lines[index(t.active, 0)], 0).ch == 67
+}
+
+
+test "a pane narrowed to one column preserves wide glyphs and cursor" {
+    let t = terminal(8, 4, 4)
+    feed(mut t, "a中b")
+    let images: Vec<Point> = [Point { line: 0, col: 3 }]
+    resize(mut t, 1, 4, mut images)
+    assert images[0].line == 2 && images[0].col == 0
+    assert t.cursor.y == 2 && t.cursor.pending
+    assert cell_at(t.active.lines[1], 0).ch == 0x4e2d
+    resize(mut t, 6, 4, mut images)
+    assert t.cursor.x == 4 && t.cursor.y == 0
+    assert t.active.lines[0].cells[1].flags & WIDE != 0
+    assert t.active.lines[0].cells[2].flags & CONT != 0
+    assert images[0].line == 0 && images[0].col == 3
+}

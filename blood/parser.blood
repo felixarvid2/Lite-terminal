@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: MIT
+namespace lightterm
+
+@derive(Copy, Eq)
+priv enum State {
+    Ground
+    Escape
+    Intermediate
+    Csi
+    Osc
+    Dcs
+    Apc
+    Ignore
+    Utf8
+}
+
+priv struct Parameters {
+    prefix: u8 = 0
+    intermediate: u8 = 0
+    values: [u64; 24] = [0; 24]
+    missing: [bool; 24] = [true; 24]
+    sub: [bool; 24] = [false; 24]
+    count: u64 = 0
+}
+
+priv struct Parser {
+    state: State = .Ground
+    params: Parameters = Parameters {}
+    cp: u32 = 0
+    minimum: u32 = 0
+    need: u8 = 0
+    data: Vec<u8> = []
+    escaped: bool = false
+    discard: bool = false
+}
+
+priv fn control(mut t: Terminal, b: u8) {
+    match b {
+        7 => { t.events.push(.Bell) }
+        8 => {
+            if !t.cursor.pending { t.cursor.x = t.cursor.x.saturating_sub(1) }
+            t.cursor.pending = false
+        }
+        9 => {
+            t.cursor.x = std.num.min((t.cursor.x / 8 + 1) * 8, t.active.cols - 1)
+            t.cursor.pending = false
+        }
+        10 | 11 | 12 => {
+            line_feed(mut t)
+            if b == 10 && t.mode.newline { t.cursor.x = 0 }
+        }
+        13 => {
+            t.cursor.x = 0
+            t.cursor.pending = false
+        }
+        14 | 15 => { t.mode.shift_out = b == 14 }
+        _ => {}
+    }
+}
+
+priv fn escape(mut t: Terminal, b: u8) {
+    t.parser.state = .Ground
+    match b {
+        '[' => {
+            t.parser.params = Parameters {}
+            t.parser.state = .Csi
+        }
+        ']' | 'P' | '_' | 'X' | '^' => {
+            t.parser.state = match b {
+                ']' => .Osc
+                'P' => .Dcs
+                '_' => .Apc
+                _ => .Ignore
+            }
+            t.parser.data.clear()
+            t.parser.discard = false
+            t.parser.escaped = false
+        }
+        '(' | ')' | '*' | '+' | '#' | '%' | ' ' => {
+            t.parser.params.intermediate = b
+            t.parser.state = .Intermediate
+        }
+        '7' => save_cursor(mut t)
+        '8' => restore_cursor(mut t)
+        'D' => line_feed(mut t)
+        'E' => {
+            t.cursor.x = 0
+            line_feed(mut t)
+        }
+        'M' => reverse_index(mut t)
+        'c' => reset(mut t)
+        '=' | '>' => { t.mode.app_keypad = b == '=' }
+        _ => {}
+    }
+}
+
+priv fn intermediate(mut t: Terminal, b: u8) {
+    if b < 0x30 || b > 0x7e { return }
+    t.parser.state = .Ground
+    match t.parser.params.intermediate {
+        '(' => { t.mode.g0 = b == '0' }
+        ')' => { t.mode.g1 = b == '0' }
+        '#' => {
+            if b == '8' {
+                for y in 0..t.active.rows {
+                    let i = screen(t.active, y)
+                    t.active.lines[i] = Row { cells: Vec.filled(t.active.cols, Cell { ch: 69 }) }
+                }
+                t.cursor.x = 0
+                t.cursor.y = 0
+                t.cursor.pending = false
+            }
+        }
+        _ => {}
+    }
+}
+
+// Parameters are bounded before any arithmetic or indexing. A missing field
+// differs from an explicit zero for scroll regions and extended SGR colors.
+priv fn collect(mut p: Parameters, b: u8) {
+    if b >= 0x20 && b <= 0x2f {
+        p.intermediate = b
+    } else if p.intermediate == 0 {
+        if b >= '0' && b <= '9' {
+            if p.count == 0 { p.count = 1 }
+            if p.count <= 24 {
+                let i = p.count - 1
+                p.missing[i] = false
+                if p.values[i] < 100000 {
+                    p.values[i] = p.values[i] * 10 + (b - '0').to_u64()
+                }
+            }
+        } else if b == ';' || b == ':' {
+            if p.count == 0 { p.count = 1 }
+            if p.count <= 24 {
+                p.sub[p.count - 1] = b == ':'
+                p.count += 1
+            }
+        } else if b >= '<' && b <= '?' && p.count == 0 {
+            p.prefix = b
+        }
+    }
+}
+
+priv fn finish_string(mut t: Terminal) {
+    let kind = t.parser.state
+    t.parser.state = .Ground
+    if !t.parser.discard && !(kind is .Ignore) {
+        let data = std.mem.replace(mut t.parser.data, [])
+        if kind is .Osc {
+            osc(mut t, data)
+        } else {
+            media_or_query(mut t, kind is .Apc, data)
+        }
+        if data.len() < 16384 {
+            data.clear()
+            t.parser.data = move data
+        }
+    } else {
+        t.parser.data = []
+    }
+    t.parser.escaped = false
+    t.parser.discard = false
+}
+
+priv fn string_byte(mut t: Terminal, b: u8) {
+    let is_osc = t.parser.state is .Osc
+    if b == 0x18 || b == 0x1a {
+        t.parser.discard = true
+        finish_string(mut t)
+    } else if (t.parser.escaped && b == '\\') || (is_osc && b == 7) || (!is_osc && b == 0x9c) {
+        finish_string(mut t)
+    } else if b == 0x1b {
+        t.parser.escaped = true
+    } else {
+        t.parser.escaped = false
+        if t.parser.discard || t.parser.state is .Ignore { return }
+        let n = t.parser.data.len()
+        let limit: u64 = 8 * 1024 * 1024
+        if is_osc {
+            limit = 8191
+            if n >= 3 && t.parser.data[0] == '5' && t.parser.data[1] == '2' && t.parser.data[2] == ';' {
+                limit = ((t.clipboard_limit + 2) / 3) * 4 + 256
+            }
+        }
+        if n < limit {
+            t.parser.data.push(b)
+        } else {
+            // Consume through the terminator. A partial URI or clipboard
+            // write is never a substitute for an oversized request.
+            t.parser.discard = true
+        }
+    }
+}
+
+priv fn start_utf8(mut p: Parser, b: u8) {
+    p.state = .Utf8
+    if b < 0xe0 {
+        p.cp = (b & 31).to_u32()
+        p.minimum = 0x80
+        p.need = 1
+    } else if b < 0xf0 {
+        p.cp = (b & 15).to_u32()
+        p.minimum = 0x800
+        p.need = 2
+    } else {
+        p.cp = (b & 7).to_u32()
+        p.minimum = 0x10000
+        p.need = 3
+    }
+}
+
+priv fn feed_byte(mut t: Terminal, b: u8) {
+    if t.parser.state is .Osc | .Dcs | .Apc | .Ignore {
+        string_byte(mut t, b)
+        return
+    }
+    if t.parser.state is .Utf8 {
+        if b & 0xc0 == 0x80 {
+            t.parser.cp = (t.parser.cp << 6) | (b & 63).to_u32()
+            t.parser.need -= 1
+            if t.parser.need == 0 {
+                t.parser.state = .Ground
+                let cp = t.parser.cp
+                let valid = cp >= t.parser.minimum && std.text.Char.check(cp).is_some()
+                put(mut t, if valid { cp } else { 0xfffd })
+            }
+            return
+        }
+        // A bad continuation does not consume a subsequent escape or glyph.
+        t.parser.state = .Ground
+        put(mut t, 0xfffd)
+    }
+    if b == 0x1b {
+        t.parser.state = .Escape
+    } else if b == 0x18 || b == 0x1a {
+        t.parser.state = .Ground
+    } else if b < 32 {
+        control(mut t, b)
+    } else if b != 127 {
+        match t.parser.state {
+            .Ground => {
+                if b < 128 {
+                    put(mut t, b.to_u32())
+                } else if b >= 0xc2 && b <= 0xf4 {
+                    start_utf8(mut t.parser, b)
+                } else {
+                    put(mut t, 0xfffd)
+                }
+            }
+            .Escape => escape(mut t, b)
+            .Intermediate => intermediate(mut t, b)
+            .Csi => {
+                if b >= 0x40 && b <= 0x7e {
+                    t.parser.state = .Ground
+                    let p = std.mem.replace(mut t.parser.params, Parameters {})
+                    p.count = std.num.min(24, p.count)
+                    csi(mut t, p, b)
+                } else {
+                    collect(mut t.parser.params, b)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Print an uninterrupted ASCII run with one row lookup. Preserve the same
+// delayed wrap and wide-cell cleanup as the scalar path.
+priv fn ascii_run(mut t: Terminal, bytes: [u8]) -> u64 {
+    if t.cursor.pending && t.cursor.wrap { wrap_line(mut t) }
+    let at = screen(t.active, t.cursor.y)
+    let x = t.cursor.x
+    let limit = std.num.min(t.active.cols - x, bytes.len())
+    let n: u64 = 1
+    while n < limit && bytes[n] >= 32 && bytes[n] < 127 { n += 1 }
+    cut_wide(mut t.active.lines[at], x)
+    cut_wide(mut t.active.lines[at], x + n)
+    extend_row(mut t.active.lines[at], x + n)
+    let c = t.cursor.style
+    for i in 0..n {
+        c.ch = bytes[i].to_u32()
+        t.active.lines[at].cells[x + i] = c
+    }
+    t.last = c.ch
+    t.cursor.x = std.num.min(x + n, t.active.cols - 1)
+    t.cursor.pending = t.cursor.wrap && x + n == t.active.cols
+    n
+}
+
+priv fn feed(mut t: Terminal, bytes: [u8]) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 32 && b < 127 && t.parser.state is .Ground && !t.mode.insert && !graphic(t.mode) {
+            i += ascii_run(mut t, bytes[i..bytes.len()])
+        } else {
+            feed_byte(mut t, b)
+            i += 1
+        }
+    }
+}
+
+test "all two-part reads of CSI, OSC, DEC graphics and Unicode agree" {
+    let bytes = std.bytes.of_str("\x1b]2;Titel\x1b\\åäö\x1b[4:3;38:2::10:20:30m中\x1b(0q\x1b(B\x1b[6n")
+    for cut in 0..=bytes.len() {
+        let t = terminal(12, 4, 50)
+        feed(mut t, bytes[0..cut])
+        feed(mut t, bytes[cut..bytes.len()])
+        assert t.cursor.x == 6 && t.cursor.y == 0
+        assert t.events.len() == 1
+        let c = cell_at(t.active.lines[0], 3)
+        assert c.flags == (UNDER | WIDE) && c.ulstyle == 2
+        assert t.palette.entries[c.fg.to_u64()] == 0x0a141e
+        assert cell_at(t.active.lines[0], 5).ch == 0x2500
+        assert (t.reply.to_str() ?? "") == "\x1b[1;7R"
+    }
+}
+
+test "malformed scalars cannot swallow a following control" {
+    let t = terminal(20, 3, 0)
+    let bad: Vec<u8> = [0xed, 0xa0, 0x80, 0xf4, 0x90, 0x80, 0x80, 0xc2]
+    feed(mut t, bad)
+    feed(mut t, "\x1b[31m!")
+    for i in 0..3 { assert cell_at(t.active.lines[0], i).ch == 0xfffd }
+    assert cell_at(t.active.lines[0], 3).fg == 1
+}
+
+
+test "bulk and single-byte PTY reads agree on wraps, edits and replies" {
+    let chunks: Vec<str> = [
+        "abcdefg", "\r\n", "a中b", "\x1b[3D", "\x1b[2P", "åäö",
+        "\x1b[1;4;34mBold\x1b[m", "\x1b[?1049hTEMP\x1b[?1049l", "\x1b[6n",
+        "\x1b[?7lno-wrap\x1b[?7h", "\x1b[1;1H", "\x1b[2@", "\x1b[K", "!",
+        "\x1b[?6h\x1b[3;4Habc\x1b[?6l", "\x1b[4h012\x1b[4l", "\x1b[2S",
+    ]
+    for cols in 1..=16 {
+        let bulk = terminal(cols, 4, 8)
+        let scalar = terminal(cols, 4, 8)
+        for i in 0..96 {
+            let text = chunks[(i * 13 + cols) % chunks.len()]
+            feed(mut bulk, text)
+            for x in 0..text.len() { feed_byte(mut scalar, text.byte(x)) }
+            assert bulk.cursor.x == scalar.cursor.x && bulk.cursor.y == scalar.cursor.y
+            assert bulk.cursor.pending == scalar.cursor.pending
+            assert bulk.reply == scalar.reply
+            assert hist(bulk.active) == hist(scalar.active)
+            for y in 0..bulk.active.lines.len() {
+                let a = index(bulk.active, y)
+                let b = index(scalar.active, y)
+                assert bulk.active.lines[a].wrapped == scalar.active.lines[b].wrapped
+                for x in 0..cols {
+                    let actual = cell_at(bulk.active.lines[a], x)
+                    assert actual == cell_at(scalar.active.lines[b], x)
+                    if actual.flags & WIDE != 0 {
+                        assert x + 1 < cols && cell_at(bulk.active.lines[a], x + 1).flags & CONT != 0
+                    }
+                    if actual.flags & CONT != 0 {
+                        assert x > 0 && cell_at(bulk.active.lines[a], x - 1).flags & WIDE != 0
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "oversized OSC strings discard the entire request then recover" {
+    let t = terminal(12, 3, 0)
+    feed(mut t, "\x1b]8;;https://example.org/")
+    let big: Vec<u8> = Vec.filled(8192, 65)
+    feed(mut t, big)
+    feed(mut t, "\x1b\\normal")
+    assert t.events.is_empty()
+    assert cell_at(t.active.lines[0], 0).link == 0
+    assert t.cursor.x == 6
+    feed(mut t, "\x1b]2;cancelled\x18X\x1b]2;valid\x07")
+    assert t.events.len() == 1 && t.cursor.x == 7
+}

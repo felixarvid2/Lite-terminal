@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: MIT
+// Operating System Commands, Device Control Strings and shell integration.
+namespace lightterm
+
+priv fn clean_text(s: str, limit: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(limit, s.len()))
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 32 && b != 127 { out.push(b) }
+        if out.len() == limit { break }
+    }
+    out.truncate(std.bytes.utf8_safe_prefix_len(out, out.len()))
+    out.to_str() ?? ""
+}
+
+priv fn hyperlink(mut t: Terminal, body: str) {
+    t.cursor.style.link = 0
+    let sep = body.find(";") ?? body.len()
+    if sep + 1 >= body.len() { return }
+    let uri = body[sep + 1..body.len()].clone()
+    if uri.len() > 8191 || clean_text(uri, 8191) != uri { return }
+    let existing = t.links.index_of(uri) ?? t.links.len()
+    if existing >= 255 { return }
+    let slot = (existing + 1).to_u8()
+    if existing == t.links.len() {
+        t.links.push(uri.clone())
+        t.events.push(.Link { slot, uri: move uri })
+    }
+    t.cursor.style.link = slot
+}
+
+// Common OSC 52 producers omit padding, wrap lines or use the URL alphabet.
+// Normalize only those differences, then validate the whole encoded value.
+priv fn clipboard_bytes(data: [u8], limit: u64) -> Vec<u8> {
+    let encoded = ((limit + 2) / 3) * 4
+    if data.len() > encoded + 256 { return [] }
+    if data.len() <= encoded {
+        let bytes = std.enc.base64_decode_vec(data, .Standard) ?? []
+        if !bytes.is_empty() { return move bytes }
+    }
+    let normalized: Vec<u8> = Vec.with_capacity(data.len() + 2)
+    for b in data {
+        match b {
+            9 | 10 | 13 | 32 => {}
+            '-' => normalized.push('+')
+            '_' => normalized.push('/')
+            _ => normalized.push(b)
+        }
+    }
+    if normalized.len() > encoded || normalized.len() % 4 == 1 { return [] }
+    while normalized.len() % 4 != 0 { normalized.push('=') }
+    std.enc.base64_decode_vec(normalized, .Standard) ?? []
+}
+
+priv fn request_clipboard(mut t: Terminal, body: [u8]) {
+    let .Some(sep) = std.bytes.find_byte_opt(body, ';') else { return }
+    if sep + 1 >= body.len() || body[sep + 1] == '?' { return }
+    let primary = false
+    for i in 0..sep {
+        if body[i] == 'p' || body[i] == 'P' { primary = true }
+        if body[i] == 'c' || body[i] == 'C' { primary = false }
+    }
+    let data = body[sep + 1..body.len()]
+    let bytes = clipboard_bytes(data, t.clipboard_limit)
+    if !bytes.is_empty() && bytes.len() <= t.clipboard_limit {
+        t.events.push(.Clipboard { primary, bytes: move bytes })
+    }
+}
+
+priv fn mark(mut t: Terminal, flag: u8) {
+    if t.alt { return }
+    let line = hist(t.active) + t.cursor.y
+    let at = index(t.active, line)
+    if flag == END && t.cursor.x == 0 && line > 0 && t.active.lines[at].marks & COMMAND == 0 {
+        let blank = for c in t.active.lines[at].cells {
+            if c.ch != 0 && c.ch != 32 { break false }
+        } else { true }
+        if blank { at = index(t.active, line - 1) }
+    }
+    t.active.lines[at].marks |= flag
+}
+
+priv fn shell_integration(mut t: Terminal, body: str) {
+    if body.is_empty() { return }
+    match body.byte(0) {
+        'A' => {
+            t.prompt = 1
+            mark(mut t, PROMPT)
+        }
+        'C' => {
+            t.prompt = 2
+            mark(mut t, COMMAND)
+        }
+        'D' => {
+            t.prompt = 1
+            let status = std.text.strip_prefix(body, "D;") ?? ""
+            let end = status.find(";") ?? status.len()
+            let n = std.num.parse_u64(status[0..end]) ?? 0
+            t.exit_code = std.num.min(n, 0x7fffffff)
+            mark(mut t, END)
+            t.events.push(.CommandDone)
+        }
+        _ => {}
+    }
+}
+
+priv fn notification(mut t: Terminal, code: u64, body: str) {
+    if code == 9 && body.starts_with("4;") {
+        let parts = body.split(";")
+        if parts.len() < 2 { return }
+        let state = std.num.parse_u64(parts[1]) ?? 4
+        if state > 3 { return }
+        let value = if parts.len() > 2 { std.num.parse_u64(parts[2]) ?? 0 } else { 0 }
+        t.progress_state = state
+        t.progress = if state == 0 { 0 } else { std.num.min(value, 100) }
+    } else if code == 9 && !body.is_empty() {
+        t.events.push(.Notify { title: "", body: clean_text(body, 255) })
+    } else if code == 777 {
+        let msg = std.text.strip_prefix(body, "notify;") ?? body.clone()
+        let at = msg.find(";") ?? msg.len()
+        if at < msg.len() {
+            t.events.push(.Notify {
+                title: clean_text(msg[0..at], 127),
+                body: clean_text(msg[at + 1..msg.len()], 255),
+            })
+        }
+    }
+}
+
+priv fn osc(mut t: Terminal, bytes: [u8]) {
+    let start = std.bytes.find_byte(bytes, 0, bytes.len(), ';')
+    if start == 0 || start > 7 { return }
+    let key = std.text.from_utf8_slice(bytes[0..start]) ?? ""
+    let code = std.num.parse_u64(key) ?? 9999
+    let data = bytes[std.num.min(start + 1, bytes.len())..bytes.len()]
+    if code == 52 {
+        request_clipboard(mut t, data)
+        return
+    }
+    let body = std.text.from_utf8_slice(data) ?? ""
+    match code {
+        0 | 2 => {
+            let title = clean_text(body, 255).trim()
+            if !title.is_empty() { t.events.push(.Title(move title)) }
+        }
+        4 | 10 | 11 | 104 => palette_command(mut t, code, body)
+        7 => {
+            if body.starts_with("file://") {
+                let slash = body.find_from("/", 7) ?? body.len()
+                if slash < body.len() {
+                    let path = ""
+                    std.enc.push_percent_decode_lossy(mut path, body[slash..body.len()])
+                    t.events.push(.Directory(clean_text(path, 511)))
+                }
+            }
+        }
+        8 => hyperlink(mut t, body)
+        9 | 777 => notification(mut t, code, body)
+        133 => shell_integration(mut t, body)
+        _ => {}
+    }
+}
+
+priv fn status_reply(mut t: Terminal, request: str) {
+    let result = match request {
+        "m" => attributes(t.palette, t.cursor.style)
+        " q" | "q" => "${std.num.max(1, t.mode.shape) * 2} q"
+        "r" => "${t.top + 1};${t.bottom + 1}r"
+        _ => ""
+    }
+    if result.is_empty() {
+        t.reply.push_str("\x1bP0$$r\x1b\\")
+    } else {
+        t.reply.push_str("\x1bP1$$r$result\x1b\\")
+    }
+}
+
+priv fn capability_reply(mut t: Terminal, request: str) {
+    for hex in request.split(";") {
+        if hex.is_empty() || hex.len() > 126 { continue }
+        let bytes = std.enc.hex_decode_vec(hex) ?? []
+        if bytes.is_empty() { continue }
+        let name = bytes.to_str() ?? ""
+        let key = std.enc.hex_str(bytes)
+        let value = match name {
+            "TN" => t.term_name.clone()
+            "Co" => "256"
+            "RGB" => "8/8/8"
+            "Su" | "Ss" => "1"
+            "Smulx" | "Setulc" => "dump"
+            _ => ""
+        }
+        if value.is_empty() {
+            t.reply.push_str("\x1bP0+r$key\x1b\\")
+        } else {
+            t.reply.push_str("\x1bP1+r$key=${std.enc.hex_str(value)}\x1b\\")
+        }
+    }
+}
+
+priv fn media_or_query(mut t: Terminal, kitty: bool, bytes: [u8]) {
+    if bytes.is_empty() { return }
+    let start: u64 = 0
+    if kitty {
+        if bytes[0] != 'G' { return }
+    } else if bytes.len() >= 2 && bytes[1] == 'q' && (bytes[0] == '$' || bytes[0] == '+') {
+        if bytes.len() > 8192 { return }
+        let request = std.text.from_utf8_slice(bytes[2..bytes.len()]) ?? ""
+        if bytes[0] == '$' { status_reply(mut t, request) } else { capability_reply(mut t, request) }
+        return
+    } else {
+        // Sixel introducer, optionally preceded by numeric parameters.
+        while start < bytes.len() && start < 32 && bytes[start] != 'q' {
+            let b = bytes[start]
+            if !(b >= '0' && b <= '9') && b != ';' && b != ':' && b != '?' { return }
+            start += 1
+        }
+        if start >= bytes.len() || start >= 32 { return }
+        start += 1
+    }
+    let history = if t.alt { hist(t.other) } else { hist(t.active) }
+    t.events.push(.Image {
+        kitty, line: history + t.cursor.y, col: t.cursor.x,
+        bytes: bytes[start..bytes.len()].to_vec(),
+    })
+}
+
+test "OSC metadata never forwards controls or truncated UTF-8" {
+    let t = terminal(10, 4, 0)
+    osc(mut t, "2;  te\x01st  ")
+    osc(mut t, "7;file://localhost/tmp/a%20b%1b%00")
+    assert t.events.len() == 2
+    let .Title(title) = t.events[0] else {
+        assert false
+        return
+    }
+    assert title == "test"
+    let .Directory(path) = t.events[1] else {
+        assert false
+        return
+    }
+    assert path == "/tmp/a b"
+    assert clean_text("åäö", 5) == "åä"
+}
+
+test "clipboard writes are bounded, never answer a read, and preserve NULs" {
+    let t = terminal(4, 4, 0)
+    t.clipboard_limit = 3
+    osc(mut t, "52;c;?")
+    osc(mut t, "52;c;YWJjZA==")
+    osc(mut t, "52;p;QQBC")
+    assert t.reply.is_empty() && t.events.len() == 1
+    let .Clipboard { primary, bytes } = t.events[0] else {
+        assert false
+        return
+    }
+    assert primary && bytes.len() == 3 && bytes[1] == 0
+}
+
+test "clipboard accepts common alphabets but rejects unreadable suffixes" {
+    let a = clipboard_bytes("YQ", 2)
+    assert a.len() == 1 && a[0] == 97
+    let b = clipboard_bytes("-_8=\n", 2)
+    assert b.len() == 2 && b[0] == 251 && b[1] == 255
+    assert clipboard_bytes("YQ==trailing", 9).is_empty()
+    assert clipboard_bytes("?", 1).is_empty()
+    let t = terminal(4, 2, 0)
+    feed(mut t, "\x1b]9;4;\x07\x1b]9;4;1;75\x07")
+    assert t.progress == 75
+}

@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: MIT
+// C ABI for the native LightTerm frontends. Each pane owns one thread-local
+// handle. No borrowed row, input buffer or host address survives an export.
+namespace lightterm
+
+priv extern service Host {
+    fn write(ctx: u64, bytes: [u8]) = "ltb_host_write"
+    fn reset(ctx: u64) = "ltb_host_reset"
+    fn sync(ctx: u64) = "ltb_host_sync"
+    fn bell(ctx: u64) = "ltb_host_bell"
+    fn done(ctx: u64) = "ltb_host_done"
+    fn title(ctx: u64, bytes: [u8]) = "ltb_host_title"
+    fn directory(ctx: u64, bytes: [u8]) = "ltb_host_directory"
+    fn link(ctx: u64, slot: u8, uri: [u8]) = "ltb_host_link"
+    fn clipboard(ctx: u64, primary: bool, bytes: [u8]) = "ltb_host_clipboard"
+    fn notify(ctx: u64, title: [u8], body: [u8]) = "ltb_host_notify"
+    fn image(ctx: u64, kitty: bool, line: u64, col: u64, bytes: [u8]) = "ltb_host_image"
+    fn shift(ctx: u64, lines: u64) = "ltb_host_shift"
+}
+
+@repr(C)
+pub struct Frame {
+    viewport: Viewport
+    colors: [u32; 256]
+    history: i32
+    compact: bool
+    alt: bool
+    x: i32
+    y: i32
+    cursor_shape: i32
+    visible: bool
+    focus: bool
+    bracketed: bool
+    synchronized: bool
+    sgr_mouse: bool
+    mouse: i32
+    kitty: i32
+    modify_keys: i32
+    g0: bool
+    link: u8
+    nparams: i32
+    prompt: i32
+    exit_code: i32
+    progress: i32
+    progress_state: i32
+}
+
+priv fn finish(mut t: Terminal, ctx: u64, mut f: Frame) needs { Host } {
+    if !t.reply.is_empty() {
+        Host.write(ctx, t.reply)
+        t.reply.clear()
+    }
+    let events = std.mem.replace(mut t.events, [])
+    for event in move events {
+        match move event {
+            .Reset => Host.reset(ctx)
+            .Sync => Host.sync(ctx)
+            .Bell => Host.bell(ctx)
+            .Shift(n) => Host.shift(ctx, n)
+            .Title(s) => Host.title(ctx, s)
+            .Directory(s) => Host.directory(ctx, s)
+            .Link { slot, uri } => Host.link(ctx, slot, uri)
+            .Clipboard { primary, bytes } => Host.clipboard(ctx, primary, bytes)
+            .Notify { title, body } => Host.notify(ctx, title, body)
+            .CommandDone => Host.done(ctx)
+            .Image { kitty, line, col, bytes } => Host.image(ctx, kitty, line, col, bytes)
+        }
+    }
+    f.viewport = t.viewport.clone()
+    f.colors = t.palette.entries
+    f.history = if t.alt { hist(t.other) } else { hist(t.active) }.to_i32()
+    f.compact = if t.alt { t.other.cold < hist(t.other) } else { t.active.cold < hist(t.active) }
+    f.alt = t.alt
+    f.x = t.cursor.x.to_i32()
+    f.y = t.cursor.y.to_i32()
+    f.cursor_shape = t.mode.shape.to_i32()
+    f.visible = t.mode.visible
+    f.focus = t.mode.focus
+    f.bracketed = t.mode.bracketed
+    f.synchronized = t.mode.synchronized
+    f.sgr_mouse = t.mode.sgr_mouse
+    f.mouse = t.mode.mouse.to_i32()
+    f.kitty = t.mode.kitty.to_i32()
+    f.modify_keys = t.mode.modify_keys.to_i32()
+    f.g0 = t.mode.g0
+    f.link = t.cursor.style.link
+    f.nparams = std.num.min(24, t.parser.params.count).to_i32()
+    f.prompt = t.prompt.to_i32()
+    f.exit_code = t.exit_code.to_i32()
+    f.progress = t.progress.to_i32()
+    f.progress_state = t.progress_state.to_i32()
+}
+
+@export("ltb_new")
+pub fn create(cols: u32, rows: u32, history: u32) -> u64 {
+    if cols == 0 || rows == 0 { return 0 }
+    let t = terminal(cols.to_u64(), rows.to_u64(), history.to_u64())
+    std.hot.try_box_new(move t).ok() ?? 0
+}
+
+@export("ltb_free")
+pub fn destroy(id: u64) -> bool {
+    std.hot.try_box_drop<Terminal>(id)
+}
+
+@export("ltb_theme")
+pub fn theme(id: u64, colors: [u32]) -> bool {
+    if colors.len() < 18 { return false }
+    std.hot.try_with_box_mut<Terminal, bool>(id) { t =>
+        install_theme(mut t.palette, colors)
+        true
+    } ?? false
+}
+
+@export("ltb_feed")
+pub fn read_pty(id: u64, ctx: u64, mut frame: Frame, bytes: [u8], name: [u8], limit: u64) -> bool needs { Host } {
+    std.hot.try_with_box_mut<Terminal, bool>(id) { t =>
+        t.viewport = frame.viewport.clone()
+        t.clipboard_limit = std.num.clamp(limit, 1024, 16777216)
+        t.term_name = std.text.from_utf8_slice(name) ?? "xterm-256color"
+        feed(mut t, bytes)
+        finish(mut t, ctx, mut frame)
+        true
+    } ?? false
+}
+
+@export("ltb_reset")
+pub fn reset_pane(id: u64, ctx: u64, mut frame: Frame) -> bool needs { Host } {
+    std.hot.try_with_box_mut<Terminal, bool>(id) { t =>
+        reset(mut t)
+        finish(mut t, ctx, mut frame)
+        true
+    } ?? false
+}
+
+@export("ltb_resize")
+pub fn resize_pane(id: u64, ctx: u64, mut frame: Frame, cols: u32, rows: u32, mut images: [Point]) -> bool needs { Host } {
+    if cols == 0 || rows == 0 { return false }
+    let .Some(t) = std.hot.try_box_take<Terminal>(id) else { return false }
+    t.viewport = frame.viewport.clone()
+    resize(mut t, cols.to_u64(), rows.to_u64(), mut images)
+    finish(mut t, ctx, mut frame)
+    std.hot.try_box_put(id, move t).is_none()
+}
+
+@export("ltb_scrollback")
+pub fn set_history(id: u64, ctx: u64, mut frame: Frame, limit: u32, clear: bool) -> bool needs { Host } {
+    std.hot.try_with_box_mut<Terminal, bool>(id) { t =>
+        t.viewport = frame.viewport.clone()
+        scrollback(mut t, limit.to_u64(), clear)
+        finish(mut t, ctx, mut frame)
+        true
+    } ?? false
+}
+
+@export("ltb_compact")
+pub fn compact_pane(id: u64, budget: u32, mut count: i32, mut more: bool) -> bool {
+    std.hot.try_with_box_mut<Terminal, bool>(id) { t =>
+        if t.alt {
+            count = compact(mut t.other, budget.to_u64()).to_i32()
+            more = t.other.cold < hist(t.other)
+        } else {
+            count = compact(mut t.active, budget.to_u64()).to_i32()
+            more = t.active.cold < hist(t.active)
+        }
+        true
+    } ?? false
+}
+
+priv fn copy_line(g: Grid, y: u64, mut cells: [Cell]) -> bool {
+    if y >= g.lines.len() || cells.len() != g.cols { return false }
+    let i = index(g, y)
+    for x in 0..cells.len() { cells[x] = cell_at(g.lines[i], x) }
+    true
+}
+
+@export("ltb_line")
+pub fn line(id: u64, y: u64, primary: bool, mut cells: [Cell]) -> bool {
+    let .Some(t) = std.hot.try_box_take<Terminal>(id) else { return false }
+    let copied = if primary && t.alt { copy_line(t.other, y, mut cells) }
+                 else { copy_line(t.active, y, mut cells) }
+    std.hot.try_box_put(id, move t).is_none() && copied
+}
+
+@export("ltb_prompt")
+pub fn find_prompt(id: u64, from_line: i64, previous: bool) -> i64 {
+    std.hot.try_with_box<Terminal, i64>(id) { t =>
+        let y = from_line + (if previous { -1 } else { 1 })
+        let n = t.active.lines.len().to_i64()
+        while y >= 0 && y < n {
+            let at = index(t.active, y.to_u64())
+            if t.active.lines[at].marks & PROMPT != 0 { break }
+            y += if previous { -1 } else { 1 }
+        }
+        if y >= 0 && y < n { y } else { -1 }
+    } ?? -1
+}
+
+priv fn output_range(g: Grid, mut start: i64, mut end: i64) {
+    start = -1
+    end = -1
+    let y = g.lines.len()
+    while y > 0 {
+        y -= 1
+        let flags = g.lines[index(g, y)].marks
+        if end < 0 && flags & END != 0 { end = y.to_i64() }
+        if end >= 0 && flags & COMMAND != 0 {
+            start = y.to_i64()
+            return
+        }
+    }
+}
+
+@export("ltb_output")
+pub fn command_output(id: u64, mut start: i64, mut end: i64) -> bool {
+    std.hot.try_with_box<Terminal, bool>(id) { t =>
+        if t.alt { output_range(t.other, mut start, mut end) }
+        else { output_range(t.active, mut start, mut end) }
+        true
+    } ?? false
+}
+
+@export("ltb_key")
+pub fn key(id: u64, ctx: u64, symbol: u32, text: [u8], mods: u32) -> bool needs { Host } {
+    std.hot.try_with_box<Terminal, bool>(id) { t =>
+        let out: Vec<u8> = []
+        encode_key(t.mode, symbol, text, mods, mut out)
+        if !out.is_empty() { Host.write(ctx, out) }
+        true
+    } ?? false
+}
+
+@export("ltb_paste")
+pub fn paste(id: u64, ctx: u64, text: [u8]) -> bool needs { Host } {
+    std.hot.try_with_box<Terminal, bool>(id) { t =>
+        let out: Vec<u8> = []
+        encode_paste(t.mode, text, mut out)
+        if !out.is_empty() { Host.write(ctx, out) }
+        true
+    } ?? false
+}
+
+@export("ltb_mouse")
+pub fn mouse(id: u64, ctx: u64, event: Mouse) -> bool needs { Host } {
+    std.hot.try_with_box<Terminal, bool>(id) { t =>
+        let out: Vec<u8> = []
+        encode_mouse(t.mode, event, mut out)
+        if !out.is_empty() { Host.write(ctx, out) }
+        true
+    } ?? false
+}
