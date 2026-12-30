@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=LightTerm Blood
+GenericName=Terminal
+Comment=Open a terminal with the Blood engine
+Comment[sv]=Öppna en terminal med Blood-kärnan
+Exec=lightterm-blood
+TryExec=lightterm-blood
+Icon=lightterm-blood
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;console;shell;lightterm;blood;
+Keywords[sv]=terminal;konsol;skal;lightterm;blood;
+StartupNotify=true
+StartupWMClass=LightTermBlood

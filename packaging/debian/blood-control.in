@@ -1,0 +1,14 @@
+Package: lightterm-blood
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: felixarvid2 <felixarvid2@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: libc6 (>= @GLIBC@), libx11-6, libxft2, libfontconfig1, zlib1g, libwayland-client0 (>= 1.20), libxkbcommon0, libcairo2, libpangocairo-1.0-0, libpango-1.0-0
+Section: x11
+Priority: optional
+Homepage: https://github.com/felixarvid2/Lite-terminal
+Description: LightTerm for X11 and Wayland with a native Blood engine
+ LightTerm Blood provides a terminal emulator with tabs, split panes,
+ reflowing scrollback, search and persistent sessions. The terminal engine
+ is written in Blood and linked into both display backends. This standalone
+ package can coexist with lightterm and shares its settings and sessions.

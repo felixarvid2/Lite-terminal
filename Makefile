@@ -5,11 +5,13 @@ CC ?= cc
 PKG_CONFIG ?= pkg-config
 PREFIX ?= /usr/local
 DESTDIR ?=
-VERSION := 3.0.0
+VERSION := 3.1.0
 ARCH := $(shell dpkg --print-architecture 2>/dev/null || echo amd64)
 DEB_VERSION := $(VERSION)-1
-DEB_DIR := build/deb/lightterm_$(DEB_VERSION)_$(ARCH)
-DEB_FILE := dist/lightterm_$(DEB_VERSION)_$(ARCH).deb
+DEB_SUFFIX := $(DEB_VERSION)_$(ARCH)
+DEB_DIR = build/deb/$(DEB_NAME)_$(DEB_SUFFIX)
+DEB_FILE = dist/$(DEB_NAME)_$(DEB_SUFFIX).deb
+DEB_DOC = $(DEB_DIR)/usr/share/doc/$(DEB_NAME)
 
 WARNINGS := -Wall -Wextra -Wshadow -Wstrict-prototypes -Wformat=2
 CFLAGS ?= -Os
@@ -48,7 +50,7 @@ TEST_CFLAGS := $(WARNINGS) -std=c11 -D_GNU_SOURCE -g -O1
 SAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -g -O1
 FUZZ_ITERS ?= 3000
 
-.PHONY: all install uninstall clean run deb test asan fuzz security smoke bench wayland install-wayland wl-harness smoke-wayland security-wayland
+.PHONY: all install uninstall clean run deb deb-blood release-packages test asan fuzz security smoke bench wayland install-wayland wl-harness smoke-wayland security-wayland
 
 all: $(LAUNCHER) $(BIN)
 
@@ -58,15 +60,15 @@ run: all
 build:
 	mkdir -p build
 
-build/term.o build/term_host.o: src/term_internal.h
+build/term.o build/term_host.o build/test_term build/fuzz_term build/test_security build/lightterm-asan: src/term_internal.h
 
-build/%.o: src/%.c src/lightterm.h src/ui.h | build
+build/%.o: src/%.c src/lightterm.h src/edition.h src/ui.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 $(BIN): $(OBJ) | build
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
 
-$(LAUNCHER): src/launcher.c src/lightterm.h | build
+$(LAUNCHER): src/launcher.c src/lightterm.h src/edition.h | build
 	$(CC) $(CFLAGS) -o $@ src/launcher.c
 
 # Wayland-versionen
@@ -120,25 +122,25 @@ build/wayland/viewporter-protocol.o: build/viewporter-protocol.c build/viewporte
 build/wayland/fractional-scale-protocol.o: build/fractional-scale-protocol.c build/fractional-scale-client-protocol.h | build/wayland
 	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-build/wayland/wl_%.o: src/wayland/wl_%.c src/lightterm.h src/wayland/wl.h $(WL_PROTO_HDR) | build/wayland
+build/wayland/wl_%.o: src/wayland/wl_%.c src/lightterm.h src/edition.h src/wayland/wl.h $(WL_PROTO_HDR) | build/wayland
 	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-build/wayland/term.o build/wayland/term_host.o: build/wayland/%.o: src/%.c src/lightterm.h src/term_internal.h | build/wayland
+build/wayland/term.o build/wayland/term_host.o: build/wayland/%.o: src/%.c src/lightterm.h src/edition.h src/term_internal.h | build/wayland
 	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-build/wayland/config.o: src/config.c src/lightterm.h | build/wayland
+build/wayland/config.o: src/config.c src/lightterm.h src/edition.h | build/wayland
 	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-build/wayland/i18n.o: src/i18n.c src/lightterm.h | build/wayland
+build/wayland/i18n.o: src/i18n.c src/lightterm.h src/edition.h | build/wayland
 	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-build/wayland/emoji.o: src/emoji.c src/lightterm.h | build/wayland
+build/wayland/emoji.o: src/emoji.c src/lightterm.h src/edition.h | build/wayland
 	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-build/wayland/image.o: src/image.c src/lightterm.h | build/wayland
+build/wayland/image.o: src/image.c src/lightterm.h src/edition.h | build/wayland
 	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-build/wayland/session.o: src/session.c src/lightterm.h | build/wayland
+build/wayland/session.o: src/session.c src/lightterm.h src/edition.h | build/wayland
 	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 $(WL_BIN): $(WL_OBJ) | build
@@ -186,7 +188,7 @@ build/wl_harness: tests/wl_harness.c build/xdg-shell-server-protocol.h build/way
                   build/viewporter-server-protocol.h build/fractional-scale-server-protocol.h \
                   build/wayland/text-input-protocol.o build/wayland/primary-selection-protocol.o \
                   build/wayland/viewporter-protocol.o build/wayland/fractional-scale-protocol.o \
-                  src/lightterm.h | build
+                  src/lightterm.h src/edition.h | build
 	$(CC) $(shell $(PKG_CONFIG) --cflags wayland-server) -Ibuild -Itests $(WARNINGS) -std=c11 -D_GNU_SOURCE -g -O1 -o $@ tests/wl_harness.c \
 		build/wayland/xdg-shell-server-protocol.o build/wayland/text-input-protocol.o \
 		build/wayland/primary-selection-protocol.o build/wayland/viewporter-protocol.o \
@@ -240,39 +242,52 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/share/terminfo/l/lightterm
 	rm -f $(DESTDIR)$(PREFIX)/share/terminfo/l/lightterm-256color
 
-deb: $(BIN) $(WL_BIN)
+deb: DEB_NAME := lightterm
+deb: DEB_INSTALL := install install-wayland
+deb: DEB_CONTROL := packaging/debian/control.in
+deb: all wayland
+
+deb-blood: DEB_NAME := lightterm-blood
+deb-blood: DEB_INSTALL := install-blood
+deb-blood: DEB_CONTROL := packaging/debian/blood-control.in
+deb-blood: blood
+
+deb deb-blood:
 	rm -rf $(DEB_DIR)
-	mkdir -p $(DEB_DIR)/DEBIAN $(DEB_DIR)/usr/share/doc/lightterm dist
-	$(MAKE) install DESTDIR=$(abspath $(DEB_DIR)) PREFIX=/usr
-	$(MAKE) install-wayland DESTDIR=$(abspath $(DEB_DIR)) PREFIX=/usr
-	gzip -9n $(DEB_DIR)/usr/share/man/man1/lightterm.1
-	gzip -9n $(DEB_DIR)/usr/share/man/man1/lightterm-wayland.1
-	install -m644 packaging/debian/copyright $(DEB_DIR)/usr/share/doc/lightterm/copyright
-	install -m644 README.md $(DEB_DIR)/usr/share/doc/lightterm/README.md
-	install -m644 README.sv.md $(DEB_DIR)/usr/share/doc/lightterm/README.sv.md
-	gzip -9nc packaging/debian/changelog > $(DEB_DIR)/usr/share/doc/lightterm/changelog.Debian.gz
-	chmod 644 $(DEB_DIR)/usr/share/doc/lightterm/changelog.Debian.gz
+	mkdir -p $(DEB_DIR)/DEBIAN $(DEB_DOC) dist
+	+set -e; for target in $(DEB_INSTALL); do \
+		$(MAKE) $$target DESTDIR=$(abspath $(DEB_DIR)) PREFIX=/usr; \
+	done
+	gzip -9n $(DEB_DIR)/usr/share/man/man1/*.1
+	install -m644 packaging/debian/copyright README.md README.sv.md $(DEB_DOC)/
+	gzip -9nc packaging/debian/changelog > $(DEB_DOC)/changelog.Debian.gz
 	(cd $(DEB_DIR) && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
 	size=$$(du -sk $(DEB_DIR) | cut -f1); \
-	sed -e 's/@VERSION@/$(DEB_VERSION)/' -e 's/@ARCH@/$(ARCH)/' -e "s/@SIZE@/$$size/" \
-		packaging/debian/control.in > $(DEB_DIR)/DEBIAN/control
+	glibc=$$(LC_ALL=C objdump -T $(DEB_DIR)/usr/bin/* | sed -n 's/.*(GLIBC_\([0-9.]*\)).*/\1/p' | sort -Vu | tail -n 1); \
+	test -n "$$glibc" && sed -e 's/@VERSION@/$(DEB_VERSION)/' -e 's/@ARCH@/$(ARCH)/' \
+		-e "s/@GLIBC@/$$glibc/" -e "s/@SIZE@/$$size/" $(DEB_CONTROL) > $(DEB_DIR)/DEBIAN/control
+	chmod -R u+rwX,go+rX $(DEB_DIR)
 	dpkg-deb --build --root-owner-group $(DEB_DIR) $(DEB_FILE)
 	@echo "Byggde $(DEB_FILE)"
+
+release-packages: deb deb-blood
+	cd dist && sha256sum lightterm_$(DEB_SUFFIX).deb lightterm-blood_$(DEB_SUFFIX).deb > SHA256SUMS
+	bash tests/deb.sh $(VERSION) $(DEB_SUFFIX)
 
 # Enhetstester för terminalkärna, inställningar och översättning
 test: build/test_term build/test_config
 	./build/test_term
 	./build/test_config
 
-build/test_term: tests/test_term.c src/term.c src/term_host.c src/emoji.c src/image.c src/config.c src/i18n.c src/lightterm.h | build
+build/test_term: tests/test_term.c src/term.c src/term_host.c src/emoji.c src/image.c src/config.c src/i18n.c src/lightterm.h src/edition.h | build
 	$(CC) $(CPPFLAGS) -Isrc $(TEST_CFLAGS) -o $@ tests/test_term.c src/term.c src/term_host.c src/emoji.c src/image.c src/config.c src/i18n.c $(LDLIBS)
 
-build/test_config: tests/test_config.c src/config.c src/i18n.c src/lightterm.h | build
+build/test_config: tests/test_config.c src/config.c src/i18n.c src/lightterm.h src/edition.h | build
 	$(CC) $(CPPFLAGS) -Isrc $(TEST_CFLAGS) -o $@ tests/test_config.c src/config.c src/i18n.c $(LDLIBS)
 
 # Bygge med AddressSanitizer, LeakSanitizer och UBSan
 asan: build/lightterm-asan
-build/lightterm-asan: $(SRC) src/lightterm.h src/ui.h | build
+build/lightterm-asan: $(SRC) src/lightterm.h src/edition.h src/ui.h | build
 	$(CC) $(CPPFLAGS) $(WARNINGS) -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -o $@ $(SRC) $(LDLIBS)
 
 # Röktest under Xvfb (hoppar över om Xvfb eller xdotool saknas)
@@ -282,7 +297,7 @@ smoke: $(BIN) build/lightterm-asan
 # Fuzzning av terminaltolken med sanitizers
 fuzz: build/fuzz_term
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./build/fuzz_term $(FUZZ_ITERS)
-build/fuzz_term: tests/fuzz_term.c src/term.c src/term_host.c src/image.c src/config.c src/i18n.c src/lightterm.h | build
+build/fuzz_term: tests/fuzz_term.c src/term.c src/term_host.c src/image.c src/config.c src/i18n.c src/lightterm.h src/edition.h | build
 	$(CC) $(CPPFLAGS) -Isrc $(WARNINGS) -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -o $@ tests/fuzz_term.c src/term.c src/term_host.c src/image.c src/config.c src/i18n.c $(LDLIBS)
 
 # Säkerhetstester med sanitizers: fientlig utdata, config och flera fuzzfrön
@@ -292,7 +307,7 @@ security: build/test_security build/fuzz_term
 	@for s in $(SECURITY_SEEDS); do \
 		ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./build/fuzz_term $(FUZZ_ITERS) $$s || exit 1; \
 	done
-build/test_security: tests/test_security.c src/term.c src/term_host.c src/image.c src/config.c src/i18n.c src/lightterm.h | build
+build/test_security: tests/test_security.c src/term.c src/term_host.c src/image.c src/config.c src/i18n.c src/lightterm.h src/edition.h | build
 	$(CC) $(CPPFLAGS) -Isrc $(WARNINGS) -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -o $@ tests/test_security.c src/term.c src/term_host.c src/image.c src/config.c src/i18n.c $(LDLIBS)
 
 # Prestandamätning under Xvfb
@@ -302,3 +317,5 @@ bench: $(BIN)
 clean:
 	rm -rf build
 	rm -rf dist
+
+include blood/build.mk

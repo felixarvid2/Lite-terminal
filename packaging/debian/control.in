@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: @ARCH@
 Maintainer: felixarvid2 <felixarvid2@users.noreply.github.com>
 Installed-Size: @SIZE@
-Depends: libc6, libx11-6, libxft2, libfontconfig1, zlib1g, libwayland-client0, libxkbcommon0, libcairo2, libpangocairo-1.0-0
+Depends: libc6 (>= @GLIBC@), libx11-6, libxft2, libfontconfig1, zlib1g, libwayland-client0 (>= 1.20), libxkbcommon0, libcairo2, libpangocairo-1.0-0, libpango-1.0-0
 Section: x11
 Priority: optional
 Homepage: https://github.com/felixarvid2/Lite-terminal

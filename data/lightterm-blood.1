@@ -1,0 +1,85 @@
+.TH LIGHTTERM-BLOOD 1 "2026-12-30" "LightTerm Blood 3.1.0" "User Commands"
+.SH NAME
+lightterm\-blood \- Linux terminal emulator with a native Blood engine
+.SH SYNOPSIS
+.B lightterm\-blood
+.RB [ \-\-backend
+.IR x11 | wayland ]
+.RB [ \-\-no\-session ]
+.RB [ \-\-no\-restore ]
+.RB [ \-\-profile
+.IR NAME ]
+.RB [ \-d
+.IR DIRECTORY ]
+.RB [ \-e
+.IR COMMAND
+.RI [ ARG ...]]
+.br
+.B lightterm\-blood sessions
+.br
+.B lightterm\-blood
+.RI { attach | detach | kill }
+.I NAME
+.SH DESCRIPTION
+LightTerm Blood uses the Blood implementation of the terminal emulator and
+the LightTerm X11 and Wayland interfaces. It has its own launcher and window
+processes. It shares settings, profiles and the per-user session server with
+.BR lightterm (1).
+The Blood compiler is only needed to build the program.
+.SH OPTIONS
+.TP
+.BI \-\-backend " x11" "\fR or\fP" " wayland"
+Select a specific backend. By default a nonempty WAYLAND_DISPLAY selects
+Wayland. Otherwise the launcher tries X11. If the selected binary cannot be
+executed, automatic selection tries the other binary.
+.TP
+.BR \-e ", " \-\-execute ", " \-\-
+Treat all following arguments as a command and its arguments, verbatim.
+.TP
+.BR \-d " \fIDIRECTORY\fP, " \-\-directory=\fIDIRECTORY\fP
+Start the child process in this directory.
+.TP
+.B \-\-no\-session
+Run locally. Closing the window also closes its terminals.
+.TP
+.B \-\-no\-restore
+Skip the saved window layout for this invocation.
+.TP
+.BI \-\-profile " NAME"
+Load the named configuration profile.
+.TP
+.BR \-h ", " \-\-help
+Show all options supported by the selected backend.
+.TP
+.BR \-V ", " \-\-version
+Show the program name and version.
+.SH SESSIONS
+Launching without a command normally attaches to the default session.
+Closing a window detaches it by default. Use
+.B sessions
+to list sessions,
+.B attach
+to open a named session, and
+.B detach
+to disconnect its windows.
+.B kill
+terminates the named session and its processes in either edition.
+.SH EXAMPLES
+.EX
+lightterm\-blood
+lightterm\-blood \-\-backend x11 \-\-no\-session \-e htop
+lightterm\-blood attach project
+.EE
+.SH FILES
+.TP
+.I ~/.config/lightterm/lightterm.ini
+Shared settings. XDG_CONFIG_HOME overrides the configuration directory.
+.TP
+.I ~/.local/state/lightterm/sessions.state
+Shared persistent session metadata. XDG_STATE_HOME overrides the state directory.
+.TP
+.I /usr/share/lightterm\-blood/
+Shell integration scripts for the Debian package.
+.SH SEE ALSO
+.BR lightterm (1),
+.BR terminfo (5)
