@@ -19,7 +19,7 @@ jobs:
       - name: Installera bygg- och testberoenden
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libx11-dev libxft-dev \
+          sudo apt-get install -y build-essential clang curl pkg-config libx11-dev libxft-dev \
             libfontconfig1-dev zlib1g-dev xvfb xdotool \
             libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev \
             libcairo2-dev libpango1.0-dev xkb-data
@@ -48,5 +48,16 @@ jobs:
       - name: Prestandamätning
         run: make bench
 
-      - name: Kontrollera att deb-paketet byggs
-        run: make deb
+      - name: Hämta och verifiera Blood
+        run: make blood-toolchain
+
+      - name: Testa Blood-kärnan och båda gränssnitten
+        run: |
+          make -j2 test-blood
+          make -j2 security-blood
+          make smoke-blood
+          make smoke-blood-wayland security-blood-wayland
+          make smoke-editions
+
+      - name: Kontrollera båda deb-paketen och deras innehåll
+        run: make -j2 release-packages

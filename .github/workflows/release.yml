@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Hämta koden
         uses: actions/checkout@v4
@@ -57,26 +57,39 @@ jobs:
             v[0-9]*) ;;
             *) echo "Ogiltig tagg: $tag" >&2; exit 1 ;;
           esac
+          version="$(sed -n 's/^VERSION := //p' Makefile)"
+          if [ "$tag" != "v$version" ] || [ ! -s "docs/releases/$tag.md" ]; then
+            echo "Tagg, versionsnummer och utgåvetext måste stämma överens." >&2
+            exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Release: $tag"
 
       - name: Installera byggberoenden
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libx11-dev libxft-dev \
+          sudo apt-get install -y build-essential clang curl pkg-config libx11-dev libxft-dev \
             libfontconfig1-dev zlib1g-dev \
             libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev \
             libcairo2-dev libpango1.0-dev
 
-      - name: Bygg deb-paket
-        run: make deb
+      - name: Hämta och verifiera Blood
+        run: make blood-toolchain
+
+      - name: Testa terminalkärnorna och kontrollera båda deb-paketen
+        run: |
+          make -j2 test test-blood
+          make -j2 release-packages
 
       - name: Publicera release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: LightTerm ${{ steps.tag.outputs.tag }}
           body_path: docs/releases/${{ steps.tag.outputs.tag }}.md
-          files: dist/*.deb
+          files: |
+            dist/*.deb
+            dist/SHA256SUMS
           overwrite_files: true
           fail_on_unmatched_files: true
