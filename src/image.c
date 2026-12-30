@@ -128,15 +128,15 @@ sixel_put(SixelCanvas *c, int x, int y)
 }
 
 static int
-sixel_parse_num(const char **pp, int *out)
+sixel_parse_num(const char **pp, const char *end, int *out)
 {
     const char *p = *pp;
-    if (*p < '0' || *p > '9') {
+    if (p >= end || *p < '0' || *p > '9') {
         *out = 0;
         return 0;
     }
     long v = 0;
-    while (*p >= '0' && *p <= '9') {
+    while (p < end && *p >= '0' && *p <= '9') {
         if (v < 1000000)
             v = v * 10 + (*p - '0');
         p++;
@@ -174,10 +174,10 @@ lt_image_decode_sixel(const char *data, size_t len, int *ow, int *oh,
         if (ch == '"') {
             int pan = 0, pad = 0, ph = 0, pv = 0;
             if (p < end && *p >= '0' && *p <= '9') {
-                sixel_parse_num(&p, &pan);
-                if (p < end && *p == ';') { p++; sixel_parse_num(&p, &pad); }
-                if (p < end && *p == ';') { p++; sixel_parse_num(&p, &ph); }
-                if (p < end && *p == ';') { p++; sixel_parse_num(&p, &pv); }
+                sixel_parse_num(&p, end, &pan);
+                if (p < end && *p == ';') { p++; sixel_parse_num(&p, end, &pad); }
+                if (p < end && *p == ';') { p++; sixel_parse_num(&p, end, &ph); }
+                if (p < end && *p == ';') { p++; sixel_parse_num(&p, end, &pv); }
             }
             (void)pan;
             (void)pad;
@@ -193,7 +193,7 @@ lt_image_decode_sixel(const char *data, size_t len, int *ow, int *oh,
             }
         } else if (ch == '#') {
             int idx = 0, kind = 0;
-            if (!sixel_parse_num(&p, &idx)) {
+            if (!sixel_parse_num(&p, end, &idx)) {
                 /* ogiltig färg: ignorera */
                 while (p < end && *p != ';' && *p != '#' && *p >= '0' && *p <= '9')
                     p++;
@@ -203,11 +203,11 @@ lt_image_decode_sixel(const char *data, size_t len, int *ow, int *oh,
                 idx = 0;
             if (p < end && *p == ';') {
                 p++;
-                if (sixel_parse_num(&p, &kind) && kind == 2) {
+                if (sixel_parse_num(&p, end, &kind) && kind == 2) {
                     int r = 0, g = 0, b = 0;
-                    if (p < end && *p == ';') { p++; sixel_parse_num(&p, &r); }
-                    if (p < end && *p == ';') { p++; sixel_parse_num(&p, &g); }
-                    if (p < end && *p == ';') { p++; sixel_parse_num(&p, &b); }
+                    if (p < end && *p == ';') { p++; sixel_parse_num(&p, end, &r); }
+                    if (p < end && *p == ';') { p++; sixel_parse_num(&p, end, &g); }
+                    if (p < end && *p == ';') { p++; sixel_parse_num(&p, end, &b); }
                     if (r < 0) r = 0;
                     if (r > 100) r = 100;
                     if (g < 0) g = 0;
@@ -225,14 +225,14 @@ lt_image_decode_sixel(const char *data, size_t len, int *ow, int *oh,
                     for (int k = 0; k < 2 && p < end && *p == ';'; k++) {
                         p++;
                         int dummy = 0;
-                        sixel_parse_num(&p, &dummy);
+                        sixel_parse_num(&p, end, &dummy);
                     }
                 }
             }
             c.color = idx;
         } else if (ch == '!') {
             int rep = 0;
-            if (!sixel_parse_num(&p, &rep))
+            if (!sixel_parse_num(&p, end, &rep))
                 continue;
             if (rep < 1)
                 rep = 1;

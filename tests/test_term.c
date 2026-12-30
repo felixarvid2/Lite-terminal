@@ -576,6 +576,19 @@ test_emoji_art(void)
 }
 
 
+/* Indata från den nya kärnan är bytefält utan avslutande nolltecken. */
+static void
+test_image_slices(void)
+{
+    const char partial[] = {'#', '1', ';', '2', ';', '9', '9'};
+    const char repeat[] = {'!'};
+    int w, h;
+    unsigned char *rgba = NULL;
+    CHECK(!lt_image_decode_sixel(partial, sizeof(partial), &w, &h, &rgba, 1024));
+    CHECK(!lt_image_decode_sixel(repeat, sizeof(repeat), &w, &h, &rgba, 1024));
+    CHECK(rgba == NULL);
+}
+
 static void
 test_inline_images(void)
 {
@@ -1011,6 +1024,7 @@ main(void)
     test_key_protocols();
     test_osc52_stream();
     test_emoji_art();
+    test_image_slices();
     test_inline_images();
     test_block_selection();
     test_search_count();

@@ -18,7 +18,7 @@ LDFLAGS += -Wl,--gc-sections -Wl,--as-needed -s
 CPPFLAGS += $(shell $(PKG_CONFIG) --cflags x11 xft)
 LDLIBS += $(shell $(PKG_CONFIG) --libs x11 xft) -lfontconfig -lz
 
-SRC := src/main.c src/config.c src/i18n.c src/term.c src/emoji.c src/image.c src/session.c src/ui.c src/input.c
+SRC := src/main.c src/config.c src/i18n.c src/term.c src/term_host.c src/emoji.c src/image.c src/session.c src/ui.c src/input.c
 OBJ := $(SRC:src/%.c=build/%.o)
 BIN := build/lightterm-x11
 LAUNCHER := build/lightterm
@@ -39,7 +39,7 @@ WL_OBJ := build/wayland/wl_gfx.o build/wayland/wl_ui.o build/wayland/wl_input.o 
           build/wayland/xdg-decoration-protocol.o \
           build/wayland/text-input-protocol.o build/wayland/primary-selection-protocol.o \
           build/wayland/viewporter-protocol.o build/wayland/fractional-scale-protocol.o \
-          build/wayland/term.o build/wayland/config.o build/wayland/i18n.o build/wayland/emoji.o build/wayland/image.o build/wayland/session.o
+          build/wayland/term.o build/wayland/term_host.o build/wayland/config.o build/wayland/i18n.o build/wayland/emoji.o build/wayland/image.o build/wayland/session.o
 WL_BIN := build/lightterm-wayland
 WL_CPPFLAGS := $(shell $(PKG_CONFIG) --cflags x11 $(WL_PKGS)) -Isrc -Isrc/wayland -Ibuild
 WL_LDLIBS := $(shell $(PKG_CONFIG) --libs $(WL_PKGS)) -lz -lm
@@ -57,6 +57,8 @@ run: all
 
 build:
 	mkdir -p build
+
+build/term.o build/term_host.o: src/term_internal.h
 
 build/%.o: src/%.c src/lightterm.h src/ui.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
@@ -121,7 +123,7 @@ build/wayland/fractional-scale-protocol.o: build/fractional-scale-protocol.c bui
 build/wayland/wl_%.o: src/wayland/wl_%.c src/lightterm.h src/wayland/wl.h $(WL_PROTO_HDR) | build/wayland
 	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-build/wayland/term.o: src/term.c src/lightterm.h | build/wayland
+build/wayland/term.o build/wayland/term_host.o: build/wayland/%.o: src/%.c src/lightterm.h src/term_internal.h | build/wayland
 	$(CC) $(WL_CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 build/wayland/config.o: src/config.c src/lightterm.h | build/wayland
@@ -262,8 +264,8 @@ test: build/test_term build/test_config
 	./build/test_term
 	./build/test_config
 
-build/test_term: tests/test_term.c src/term.c src/emoji.c src/image.c src/config.c src/i18n.c src/lightterm.h | build
-	$(CC) $(CPPFLAGS) -Isrc $(TEST_CFLAGS) -o $@ tests/test_term.c src/term.c src/emoji.c src/image.c src/config.c src/i18n.c $(LDLIBS)
+build/test_term: tests/test_term.c src/term.c src/term_host.c src/emoji.c src/image.c src/config.c src/i18n.c src/lightterm.h | build
+	$(CC) $(CPPFLAGS) -Isrc $(TEST_CFLAGS) -o $@ tests/test_term.c src/term.c src/term_host.c src/emoji.c src/image.c src/config.c src/i18n.c $(LDLIBS)
 
 build/test_config: tests/test_config.c src/config.c src/i18n.c src/lightterm.h | build
 	$(CC) $(CPPFLAGS) -Isrc $(TEST_CFLAGS) -o $@ tests/test_config.c src/config.c src/i18n.c $(LDLIBS)
@@ -280,8 +282,8 @@ smoke: $(BIN) build/lightterm-asan
 # Fuzzning av terminaltolken med sanitizers
 fuzz: build/fuzz_term
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./build/fuzz_term $(FUZZ_ITERS)
-build/fuzz_term: tests/fuzz_term.c src/term.c src/image.c src/config.c src/i18n.c src/lightterm.h | build
-	$(CC) $(CPPFLAGS) -Isrc $(WARNINGS) -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -o $@ tests/fuzz_term.c src/term.c src/image.c src/config.c src/i18n.c $(LDLIBS)
+build/fuzz_term: tests/fuzz_term.c src/term.c src/term_host.c src/image.c src/config.c src/i18n.c src/lightterm.h | build
+	$(CC) $(CPPFLAGS) -Isrc $(WARNINGS) -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -o $@ tests/fuzz_term.c src/term.c src/term_host.c src/image.c src/config.c src/i18n.c $(LDLIBS)
 
 # Säkerhetstester med sanitizers: fientlig utdata, config och flera fuzzfrön
 SECURITY_SEEDS ?= 1 7 42 1337 65535
@@ -290,8 +292,8 @@ security: build/test_security build/fuzz_term
 	@for s in $(SECURITY_SEEDS); do \
 		ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./build/fuzz_term $(FUZZ_ITERS) $$s || exit 1; \
 	done
-build/test_security: tests/test_security.c src/term.c src/image.c src/config.c src/i18n.c src/lightterm.h | build
-	$(CC) $(CPPFLAGS) -Isrc $(WARNINGS) -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -o $@ tests/test_security.c src/term.c src/image.c src/config.c src/i18n.c $(LDLIBS)
+build/test_security: tests/test_security.c src/term.c src/term_host.c src/image.c src/config.c src/i18n.c src/lightterm.h | build
+	$(CC) $(CPPFLAGS) -Isrc $(WARNINGS) -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -o $@ tests/test_security.c src/term.c src/term_host.c src/image.c src/config.c src/i18n.c $(LDLIBS)
 
 # Prestandamätning under Xvfb
 bench: $(BIN)
