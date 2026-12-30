@@ -16,6 +16,7 @@ priv extern service Host {
     fn notify(ctx: u64, title: [u8], body: [u8]) = "ltb_host_notify"
     fn image(ctx: u64, kitty: bool, line: u64, col: u64, bytes: [u8]) = "ltb_host_image"
     fn shift(ctx: u64, lines: u64) = "ltb_host_shift"
+    fn erase_images(ctx: u64, first: u64) = "ltb_host_erase"
 }
 
 @repr(C)
@@ -57,6 +58,7 @@ priv fn finish(mut t: Terminal, ctx: u64, mut f: Frame) needs { Host } {
             .Sync => Host.sync(ctx)
             .Bell => Host.bell(ctx)
             .Shift(n) => Host.shift(ctx, n)
+            .Erase(first) => Host.erase_images(ctx, first)
             .Title(s) => Host.title(ctx, s)
             .Directory(s) => Host.directory(ctx, s)
             .Link { slot, uri } => Host.link(ctx, slot, uri)

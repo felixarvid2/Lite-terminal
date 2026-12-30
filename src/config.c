@@ -778,10 +778,10 @@ theme_load_file(const char *path, const char *id)
             if (theme_color_ok(val)) copy_string(ct->selbg, sizeof(ct->selbg), val);
         } else if (strcmp(key, "selection_fg") == 0) {
             if (theme_color_ok(val)) copy_string(ct->selfg, sizeof(ct->selfg), val);
-        } else if (strncmp(key, "color", 5) == 0 && isdigit((unsigned char)key[5]) &&
-                   key[6] == '\0') {
-            int n = key[5] - '0';
-            if (n >= 0 && n < 16 && theme_color_ok(val))
+        } else if (strncmp(key, "color", 5) == 0 && isdigit((unsigned char)key[5])) {
+            char *ne = NULL;
+            long n = strtol(key + 5, &ne, 10);
+            if (*ne == '\0' && n < 16 && theme_color_ok(val))
                 copy_string(ct->pal[n], sizeof(ct->pal[n]), val);
         } else if (strcmp(key, "dark") == 0) {
             int b = 0;

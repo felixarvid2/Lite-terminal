@@ -110,6 +110,7 @@ priv fn erase_area(mut t: Terminal, mode: u64, display: bool) {
         let b = if y == t.cursor.y && mode == 1 { t.cursor.x + 1 } else { t.active.cols }
         erase(mut t.active.lines[i], a, b, fill)
     }
+    if display && mode == 2 && !t.alt { t.events.push(.Erase(hist(t.active))) }
 }
 
 priv fn margins(mut t: Terminal, p: Parameters) {

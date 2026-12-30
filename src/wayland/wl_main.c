@@ -608,6 +608,33 @@ ds_target(void *data, struct wl_data_source *src, const char *mime)
     (void)mime;
 }
 
+/* Skickar en markering till en annan klient. Läser klienten inte får den vara
+ * utan: fönstret får inte frysa. */
+static void
+send_selection(int fd, const char *data, size_t len)
+{
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0)
+        return;
+    uint64_t end = now_ms() + 3000;
+    while (len > 0) {
+        ssize_t n = write(fd, data, len);
+        if (n > 0) {
+            data += n;
+            len -= (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+            return;
+        uint64_t now = now_ms();
+        struct pollfd pf = {fd, POLLOUT, 0};
+        if (now >= end || poll(&pf, 1, end - now < 500 ? (int)(end - now) : 500) == 0)
+            return;
+    }
+}
+
 static void
 ds_send(void *data, struct wl_data_source *src, const char *mime, int32_t fd)
 {
@@ -616,17 +643,7 @@ ds_send(void *data, struct wl_data_source *src, const char *mime, int32_t fd)
     WlApp *app = data;
     const char *p = app->clip_text != NULL ? app->clip_text : "";
     size_t len = app->clip_len > 0 ? (size_t)app->clip_len : 0;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, p + off, len - off);
-        if (n > 0) {
-            off += (size_t)n;
-            continue;
-        }
-        if (n < 0 && errno == EINTR)
-            continue;
-        break;
-    }
+    send_selection(fd, p, len);
     close(fd);
 }
 
@@ -794,6 +811,20 @@ read_pipe_all(int fd, char **out)
     return len;
 }
 
+/* Klistrar in det som en annan klient skriver till pipen p. */
+static void
+paste_from_pipe(WlWin *w, int p[2])
+{
+    wl_display_flush(w->app->dpy);
+    close(p[1]);
+    char *buf = NULL;
+    size_t len = read_pipe_all(p[0], &buf);
+    close(p[0]);
+    if (len > 0 && buf != NULL)
+        wl_win_paste_text(w, buf, len);
+    free(buf);
+}
+
 static void
 dd_drop(void *data, struct wl_data_device *dd)
 {
@@ -809,7 +840,7 @@ dd_drop(void *data, struct wl_data_device *dd)
                        (o->utf8 ? "text/plain;charset=utf-8" : NULL);
     int uris = o->uris;
     int p[2];
-    if (mime == NULL || pipe(p) != 0) {
+    if (mime == NULL || pipe2(p, O_CLOEXEC) != 0) {
         offer_free(o);
         return;
     }
@@ -922,28 +953,20 @@ wl_clipboard_paste(WlWin *w)
     if (w == NULL || w->active == NULL)
         return;
     WlApp *app = w->app;
-    if (app->offer != NULL) {
-        int p[2];
-        if (pipe(p) != 0)
-            return;
-        WlOffer *o = app->offer;
-        app->offer = NULL;
-        wl_data_offer_accept(o->offer, app->input_serial, "text/plain;charset=utf-8");
-        wl_data_offer_receive(o->offer, "text/plain;charset=utf-8", p[1]);
-        wl_display_flush(app->dpy);
-        close(p[1]);
-        char *buf = NULL;
-        size_t len = read_pipe_all(p[0], &buf);
-        close(p[0]);
-        wl_data_offer_destroy(o->offer);
-        free(o);
-        if (len > 0 && buf != NULL)
-            wl_win_paste_text(w, buf, len);
-        free(buf);
+    /* Kompositorn skickar tillbaka det egna urklippet som ett erbjudande. Att
+     * läsa det därifrån vore att vänta på sig själv. */
+    if (app->owns_clipboard && app->clip_text != NULL && app->clip_len > 0) {
+        wl_win_paste_text(w, app->clip_text, (size_t)app->clip_len);
         return;
     }
-    if (app->owns_clipboard && app->clip_text != NULL && app->clip_len > 0)
-        wl_win_paste_text(w, app->clip_text, (size_t)app->clip_len);
+    if (app->offer == NULL)
+        return;
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) != 0)
+        return;
+    /* Erbjudandet gäller tills urklippet byts, så det kan klistras in igen. */
+    wl_data_offer_receive(app->offer->offer, "text/plain;charset=utf-8", p[1]);
+    paste_from_pipe(w, p);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1024,17 +1047,7 @@ pss_send(void *data, struct zwp_primary_selection_source_v1 *src, const char *mi
     WlApp *app = data;
     const char *p = app->prim_text != NULL ? app->prim_text : "";
     size_t len = app->prim_len > 0 ? (size_t)app->prim_len : 0;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, p + off, len - off);
-        if (n > 0) {
-            off += (size_t)n;
-            continue;
-        }
-        if (n < 0 && errno == EINTR)
-            continue;
-        break;
-    }
+    send_selection(fd, p, len);
     close(fd);
 }
 
@@ -1094,27 +1107,17 @@ wl_primary_selection_paste(WlWin *w)
     if (w == NULL || w->active == NULL)
         return;
     WlApp *app = w->app;
-    if (app->prim_offer != NULL) {
-        int p[2];
-        if (pipe(p) != 0)
-            return;
-        WlPrimOffer *o = app->prim_offer;
-        app->prim_offer = NULL;
-        zwp_primary_selection_offer_v1_receive(o->offer, "text/plain;charset=utf-8", p[1]);
-        wl_display_flush(app->dpy);
-        close(p[1]);
-        char *buf = NULL;
-        size_t len = read_pipe_all(p[0], &buf);
-        close(p[0]);
-        zwp_primary_selection_offer_v1_destroy(o->offer);
-        free(o);
-        if (len > 0 && buf != NULL)
-            wl_win_paste_text(w, buf, len);
-        free(buf);
-        return;
-    }
     if (app->owns_prim && app->prim_text != NULL && app->prim_len > 0) {
         wl_win_paste_text(w, app->prim_text, (size_t)app->prim_len);
+        return;
+    }
+    if (app->prim_offer != NULL) {
+        int p[2];
+        if (pipe2(p, O_CLOEXEC) != 0)
+            return;
+        zwp_primary_selection_offer_v1_receive(app->prim_offer->offer,
+                                               "text/plain;charset=utf-8", p[1]);
+        paste_from_pipe(w, p);
         return;
     }
     wl_clipboard_paste(w);
@@ -1573,7 +1576,8 @@ try_send(const char *path, const char *cwd, char **cmd)
     if (strlen(path) >= sizeof(sa.sun_path))
         path = "";
     memcpy(sa.sun_path, path, strlen(path) + 1);
-    if (sa.sun_path[0] == '\0' || connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+    if (sa.sun_path[0] == '\0' || connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 ||
+        !lt_peer_is_self(fd)) {
         close(fd);
         return 0;
     }
@@ -1616,6 +1620,9 @@ try_send(const char *path, const char *cwd, char **cmd)
 static int
 listen_socket(const char *path)
 {
+    struct stat old;
+    if (lstat(path, &old) == 0 && old.st_uid != getuid())
+        return -1; /* en annan användares socket, t.ex. vid sudo */
     unlink(path);
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
@@ -1654,42 +1661,15 @@ accept_clients(WlApp *app)
         int cfd = accept(app->listen_fd, NULL, NULL);
         if (cfd < 0)
             break;
-        char buf[16384];
-        size_t len = 0;
-        for (;;) {
-            if (len >= sizeof(buf) - 1)
-                break;
-            ssize_t n = read(cfd, buf + len, sizeof(buf) - 1 - len);
-            if (n > 0) {
-                len += (size_t)n;
-                continue;
-            }
-            if (n < 0 && errno == EINTR)
-                continue;
-            break;
-        }
+        fcntl(cfd, F_SETFD, FD_CLOEXEC);
+        size_t len;
+        char *msg = lt_ipc_read(cfd, &len);
         close(cfd);
-        if (len == 0)
-            continue;
-        buf[len] = '\0';
-        char cwd[PATH_MAX];
-        size_t cl = strlen(buf);
-        if (cl >= sizeof(cwd))
-            cl = sizeof(cwd) - 1;
-        memcpy(cwd, buf, cl);
-        cwd[cl] = '\0';
-        size_t off = strlen(buf) + 1;
-        char *args[64];
-        int argc = 0;
-        while (off < len && buf[off] != '\0' && argc < 63) {
-            args[argc++] = buf + off;
-            size_t sl = strlen(buf + off);
-            off += sl + 1;
-            if (sl == 0)
-                break;
-        }
-        args[argc] = NULL;
-        wl_window_new(app, cwd[0] != '\0' ? cwd : NULL, argc > 0 ? args : NULL, 0, 0, 0);
+        char **args = msg != NULL ? lt_ipc_args(msg, len) : NULL;
+        if (args != NULL)
+            wl_window_new(app, msg[0] != '\0' ? msg : NULL, args[0] != NULL ? args : NULL, 0, 0, 0);
+        free(args);
+        free(msg);
     }
 }
 
@@ -1947,7 +1927,7 @@ main(int argc, char **argv)
         self_path[self_len] = '\0';
     else
         snprintf(self_path, sizeof(self_path), "%s", argv[0] != NULL ? argv[0] : LIGHTTERM_CMD "-wayland");
-    char *bargv[32];
+    static char **bargv;
     if (sess_name != NULL) {
         if (!session_name_valid(sess_name))
             return option_error("Invalid session name");
@@ -1957,16 +1937,10 @@ main(int argc, char **argv)
         }
         if (!bootcfg.detach_on_close)
             setenv("LIGHTTERM_SESSION_KILL_ON_CLOSE", "1", 1);
-        int bn = 0;
-        bargv[bn++] = self_path;
-        bargv[bn++] = (char *)"--session-bridge";
-        bargv[bn++] = (char *)sess_name;
-        if (cmd != NULL) {
-            for (int j = 0; cmd[j] != NULL && bn < 31; j++)
-                bargv[bn++] = cmd[j];
-        }
-        bargv[bn] = NULL;
-        cmd = bargv;
+        /* Används tills programmet avslutas. */
+        cmd = bargv = session_bridge_argv(self_path, sess_name, cmd);
+        if (bargv == NULL)
+            return 1;
         dir = NULL;
         no_restore = 1;
     }
@@ -2044,6 +2018,7 @@ main(int argc, char **argv)
     if (dump_delay != NULL && dump_delay[0] != '\0')
         dump_at += strtoull(dump_delay, NULL, 10);
 
+    int next_term = 0;
     while (app.running) {
         /* Wayland-händelser (icke-blockerande). */
         while (wl_display_prepare_read(app.dpy) != 0) {
@@ -2080,13 +2055,16 @@ main(int argc, char **argv)
             int nt = 0;
             wl_collect_terms(&app, terms, &nt, 256);
             WlTerm *ready = NULL;
-            for (int i = 0; i < nt; i++) {
+            for (int k = 0; k < nt; k++) {
+                /* Turas om, så att en pratsam panel inte tränger ut de andra. */
+                int i = (next_term + k) % nt;
                 int fd = terms[i]->term.fd;
                 if (fd < 0)
                     continue;
                 struct pollfd pf = {fd, POLLIN | POLLHUP, 0};
                 if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
                     ready = terms[i];
+                    next_term = i + 1;
                     break;
                 }
             }
@@ -2209,7 +2187,7 @@ main(int argc, char **argv)
         }
 
         /* Vänta på händelser. */
-        struct pollfd sp[3];
+        struct pollfd sp[3 + 256];
         int spn = 0;
         sp[spn].fd = wl_display_get_fd(app.dpy);
         sp[spn].events = POLLIN;
@@ -2226,6 +2204,20 @@ main(int argc, char **argv)
             sp[spn].events = POLLIN;
             sp[spn].revents = 0;
             spn++;
+        }
+        {
+            WlTerm *pterms[256];
+            int pnt = 0;
+            wl_collect_terms(&app, pterms, &pnt, 256);
+            for (int i = 0; i < pnt; i++) {
+                Term *pt = &pterms[i]->term;
+                if (pt->fd < 0 || pt->closing)
+                    continue;
+                sp[spn].fd = pt->fd;
+                sp[spn].events = POLLIN | (term_has_output(pt) ? POLLOUT : 0);
+                sp[spn].revents = 0;
+                spn++;
+            }
         }
         int timeout = 200;
         if (app.repeat_active && app.repeat_rate > 0) {

@@ -141,7 +141,8 @@ try_send(const char *path, const char *cwd, char **cmd)
     if (strlen(path) >= sizeof(sa.sun_path))
         path = "";
     memcpy(sa.sun_path, path, strlen(path) + 1);
-    if (sa.sun_path[0] == '\0' || connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+    if (sa.sun_path[0] == '\0' || connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 ||
+        !lt_peer_is_self(fd)) {
         close(fd);
         return 0;
     }
@@ -184,6 +185,9 @@ try_send(const char *path, const char *cwd, char **cmd)
 static int
 listen_socket(const char *path)
 {
+    struct stat old;
+    if (lstat(path, &old) == 0 && old.st_uid != getuid())
+        return -1; /* en annan användares socket, t.ex. vid sudo */
     unlink(path);
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
@@ -283,66 +287,127 @@ integration_mkdirs(const char *path)
     return 0;
 }
 
-static char *
-integration_read(const char *path)
+static int
+integration_error(const char *path)
 {
-    FILE *fp = fopen(path, "rb");
-    if (fp == NULL)
-        return NULL;
-    char *buf = NULL;
-    size_t len = 0, cap = 0;
-    char chunk[4096];
-    size_t n;
-    while ((n = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
-        if (len + n + 1 > cap) {
-            size_t ncap = cap == 0 ? 8192 : cap * 2;
-            while (ncap < len + n + 1)
-                ncap *= 2;
-            char *nb = realloc(buf, ncap);
-            if (nb == NULL) {
-                free(buf);
-                fclose(fp);
-                return NULL;
-            }
-            buf = nb;
-            cap = ncap;
-        }
-        memcpy(buf + len, chunk, n);
-        len += n;
-    }
-    fclose(fp);
-    if (buf == NULL)
-        buf = calloc(1, 1);
-    else
-        buf[len] = '\0';
-    return buf;
+    fprintf(stderr, "%s: %s: %s\n", LIGHTTERM_NAME, path, strerror(errno));
+    return -1;
 }
 
-static void
-integration_backup(const char *path)
+/* Läser hela filen. Returnerar -1 med felmeddelande om den inte kan läsas och
+ * *out = NULL om den inte finns. */
+static int
+integration_read(const char *path, char **out, size_t *out_len, struct stat *st)
 {
-    char bak[PATH_MAX + 8];
-    snprintf(bak, sizeof(bak), "%s.bak", path);
-    char *data = integration_read(path);
-    if (data == NULL)
-        return;
-    FILE *fp = fopen(bak, "wb");
-    if (fp != NULL) {
-        fwrite(data, 1, strlen(data), fp);
-        fclose(fp);
+    *out = NULL;
+    *out_len = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : integration_error(path);
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    ssize_t n = fstat(fd, st) == 0 ? 1 : -1;
+    while (n > 0) {
+        if (len + 4097 > cap) {
+            cap = cap == 0 ? 8192 : cap * 2;
+            char *nb = realloc(buf, cap);
+            if (nb == NULL) {
+                n = -1;
+                break;
+            }
+            buf = nb;
+        }
+        do
+            n = read(fd, buf + len, 4096);
+        while (n < 0 && errno == EINTR);
+        if (n > 0)
+            len += (size_t)n;
     }
-    free(data);
+    int saved = errno;
+    close(fd);
+    if (n < 0) {
+        free(buf);
+        errno = saved;
+        return integration_error(path);
+    }
+    buf[len] = '\0';
+    *out = buf;
+    *out_len = len;
+    return 0;
+}
+
+/* Ersätter filen i ett enda steg. Går något fel är den gamla filen orörd.
+ * Symboliska länkar följs, och rättigheter och ägare behålls från st. */
+static int
+integration_write(const char *path, const char *data, size_t len, const struct stat *st)
+{
+    char real[PATH_MAX];
+    struct stat ls;
+    if (realpath(path, real) == NULL) {
+        if (errno != ENOENT || lstat(path, &ls) == 0)
+            return integration_error(path);
+        snprintf(real, sizeof(real), "%s", path);
+    }
+    char tmp[PATH_MAX + 8];
+    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", real);
+    int fd = mkstemp(tmp);
+    if (fd < 0)
+        return integration_error(real);
+    int ok = 1;
+    if (st != NULL) {
+        if ((st->st_uid != geteuid() || st->st_gid != getegid()) &&
+            fchown(fd, st->st_uid, st->st_gid) != 0 && st->st_uid != geteuid())
+            ok = 0;
+        ok = ok && fchmod(fd, st->st_mode & 07777) == 0;
+    } else {
+        mode_t um = umask(0);
+        umask(um);
+        ok = fchmod(fd, 0666 & ~um) == 0;
+    }
+    size_t off = 0;
+    while (ok && off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n > 0)
+            off += (size_t)n;
+        else if (n == 0 || errno != EINTR)
+            ok = 0;
+    }
+    ok = ok && fsync(fd) == 0;
+    int saved = errno;
+    if (close(fd) != 0 && ok) {
+        saved = errno;
+        ok = 0;
+    }
+    if (ok && rename(tmp, real) != 0) {
+        saved = errno;
+        ok = 0;
+    }
+    if (ok)
+        return 0;
+    unlink(tmp);
+    errno = saved;
+    return integration_error(real);
 }
 
 static int
-integration_has_line(const char *data, const char *line)
+integration_backup(const char *path, const char *data, size_t len, const struct stat *st)
+{
+    char bak[PATH_MAX + 8];
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    return integration_write(bak, data, len, st);
+}
+
+static int
+integration_has_line(const char *data, size_t dlen, const char *line)
 {
     size_t n = strlen(line);
-    while (*data) {
-        size_t len = strcspn(data, "\n");
+    const char *end = data + dlen;
+    while (data < end) {
+        const char *nl = memchr(data, '\n', (size_t)(end - data));
+        size_t len = (size_t)((nl != NULL ? nl : end) - data);
         if (len == n && memcmp(data, line, n) == 0)
             return 1;
-        data += len + (data[len] == '\n');
+        data += len + (nl != NULL);
     }
     return 0;
 }
@@ -354,38 +419,37 @@ integration_edit(const char *shell, int remove)
     integration_rc_path(shell, rc, sizeof(rc));
     char line[PATH_MAX + 128];
     integration_line(shell, line, sizeof(line));
-    char *data = integration_read(rc);
+    char *data;
+    size_t dlen;
+    struct stat st;
+    if (integration_read(rc, &data, &dlen, &st) != 0)
+        return 1;
     if (remove) {
         if (data == NULL) {
             printf(i18n_is_sv() ? "Ingen skalintegration i %s.\n" : "No shell integration in %s.\n", rc);
             return 0;
         }
-        if (!integration_has_line(data, line)) {
+        if (!integration_has_line(data, dlen, line)) {
             printf(i18n_is_sv() ? "Ingen skalintegration i %s.\n" : "No shell integration in %s.\n", rc);
             free(data);
             return 0;
         }
-        integration_backup(rc);
-        char tmp[PATH_MAX + 8];
-        snprintf(tmp, sizeof(tmp), "%s.tmp", rc);
-        FILE *out = fopen(tmp, "wb");
-        if (out == NULL) {
-            fprintf(stderr, "%s: %s: %s\n", LIGHTTERM_NAME, rc, strerror(errno));
+        if (integration_backup(rc, data, dlen, &st) != 0) {
             free(data);
             return 1;
         }
-        char *p = data;
-        while (*p != '\0') {
-            char *nl = strchr(p, '\n');
-            size_t len = nl != NULL ? (size_t)(nl - p) : strlen(p);
-            if (len != strlen(line) || memcmp(p, line, len) != 0)
-                fwrite(p, 1, len + (nl != NULL ? 1 : 0), out);
-            p += len + (nl != NULL ? 1 : 0);
+        size_t keep = 0, ll = strlen(line);
+        for (size_t at = 0; at < dlen;) {
+            char *nl = memchr(data + at, '\n', dlen - at);
+            size_t len = nl != NULL ? (size_t)(nl - (data + at)) : dlen - at;
+            size_t full = len + (nl != NULL);
+            if (len != ll || memcmp(data + at, line, ll) != 0) {
+                memmove(data + keep, data + at, full);
+                keep += full;
+            }
+            at += full;
         }
-        fclose(out);
-        if (rename(tmp, rc) != 0) {
-            fprintf(stderr, "%s: %s: %s\n", LIGHTTERM_NAME, rc, strerror(errno));
-            unlink(tmp);
+        if (integration_write(rc, data, keep, &st) != 0) {
             free(data);
             return 1;
         }
@@ -406,7 +470,7 @@ integration_edit(const char *shell, int remove)
         free(data);
         return 0;
     }
-    if (data != NULL && integration_has_line(data, line)) {
+    if (data != NULL && integration_has_line(data, dlen, line)) {
         printf(i18n_is_sv() ? "Skalintegrationen finns redan i %s.\n" : "Shell integration is already in %s.\n", rc);
         free(data);
         return 0;
@@ -416,19 +480,30 @@ integration_edit(const char *shell, int remove)
         free(data);
         return 1;
     }
-    if (data != NULL)
-        integration_backup(rc);
-    int need_nl = data != NULL && data[0] != '\0' && data[strlen(data) - 1] != '\n';
-    free(data);
-    FILE *fp = fopen(rc, "ab");
-    if (fp == NULL) {
-        fprintf(stderr, "%s: %s: %s\n", LIGHTTERM_NAME, rc, strerror(errno));
+    if (data != NULL && integration_backup(rc, data, dlen, &st) != 0) {
+        free(data);
         return 1;
     }
-    if (need_nl)
-        fputc('\n', fp);
-    fprintf(fp, "%s\n", line);
-    fclose(fp);
+    size_t ll = strlen(line);
+    char *text = malloc(dlen + ll + 2);
+    if (text == NULL) {
+        free(data);
+        return 1;
+    }
+    size_t n = dlen;
+    if (n > 0) {
+        memcpy(text, data, n);
+        if (text[n - 1] != '\n')
+            text[n++] = '\n';
+    }
+    memcpy(text + n, line, ll);
+    n += ll;
+    text[n++] = '\n';
+    int failed = integration_write(rc, text, n, data != NULL ? &st : NULL);
+    free(text);
+    free(data);
+    if (failed)
+        return 1;
     printf(i18n_is_sv() ? "Skalintegration installerad i %s.\n" : "Shell integration installed in %s.\n", rc);
     return 0;
 }
@@ -639,7 +714,7 @@ main(int argc, char **argv)
         self_path[self_len] = '\0';
     else
         snprintf(self_path, sizeof(self_path), "%s", argv[0] != NULL ? argv[0] : LIGHTTERM_CMD);
-    char *bargv[32];
+    static char **bargv;
     if (sess_name != NULL) {
         if (!session_name_valid(sess_name))
             return option_error("Invalid session name");
@@ -649,16 +724,10 @@ main(int argc, char **argv)
         }
         if (!bootcfg.detach_on_close)
             setenv("LIGHTTERM_SESSION_KILL_ON_CLOSE", "1", 1);
-        int bn = 0;
-        bargv[bn++] = self_path;
-        bargv[bn++] = (char *)"--session-bridge";
-        bargv[bn++] = (char *)sess_name;
-        if (cmd != NULL) {
-            for (int j = 0; cmd[j] != NULL && bn < 31; j++)
-                bargv[bn++] = cmd[j];
-        }
-        bargv[bn] = NULL;
-        cmd = bargv;
+        /* Används tills programmet avslutas. */
+        cmd = bargv = session_bridge_argv(self_path, sess_name, cmd);
+        if (bargv == NULL)
+            return 1;
         dir = NULL;
         no_restore = 1;
     }

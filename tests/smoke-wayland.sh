@@ -218,6 +218,71 @@ prim:*ARKER*) ;;
 esac
 finish_case
 
+# 9b. Den egna kopian, sedan främmande text två gånger, klistras in i cat.
+start_case repaste 4800 -e sh
+sleep 1.0
+send 'type echo MARKER123' 'key 28 1 0' 'key 28 0 0'
+sleep 0.3
+send 'move 20 68' 'press 1 20 68' 'move 110 68' 'release 1 110 68' 'combo 5 46'
+sleep 0.2
+send 'type cat > repaste' 'key 28 1 0' 'key 28 0 0'
+sleep 0.2
+send 'combo 5 47'
+sleep 0.2
+send 'click 2 120 160'
+sleep 0.2
+send 'type _'
+send 'clip FRAMMANDE'
+read -r -t 3 GOT <&${H[0]} || true
+sleep 0.2
+send 'combo 5 47'
+sleep 0.3
+send 'combo 5 47'
+sleep 0.3
+send 'type _' 'pclip PRIMAR'
+read -r -t 3 GOT <&${H[0]} || true
+sleep 0.2
+send 'click 2 120 160'
+sleep 0.3
+send 'click 2 120 160'
+sleep 0.3
+send 'key 28 1 0' 'key 28 0 0'
+sleep 0.3
+GOT=$(cat "$HOME/repaste" repaste 2>/dev/null)
+rm -f repaste
+case "$GOT" in
+*ARKER*ARKER*_FRAMMANDEFRAMMANDE_PRIMARPRIMAR) ;;
+*) fail "repaste: fel text klistrades in ('$GOT')" ;;
+esac
+finish_case
+
+# 9c. Svarstid: 20 frågor med uppehåll, så att fönstret hinner somna emellan.
+start_case latency 3000 -e bash -c 'stty -echo; s=${EPOCHREALTIME/[.,]/}; for i in {1..20}; do sleep 0.03; printf "\033[6n"; read -rsd R; done; e=${EPOCHREALTIME/[.,]/}; echo $(((e - s) / 1000)) > "$HOME/latency"; sleep 9'
+finish_case
+MS=$(cat "$HOME/latency" 2>/dev/null)
+if [ -z "$MS" ] || [ "$MS" -gt 1600 ]; then
+    fail "latency: 20 svar tog ${MS:-för många} ms"
+fi
+
+# 9d. En klient som ansluter och tiger får inte frysa fönstret.
+start_case silent 3600 -e sh
+sleep 1.0
+python3 -c 'import socket, sys, time
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+time.sleep(6)' "$XDG_RUNTIME_DIR"/lightterm*-wayland-"$SOCK".sock &
+SILENT=$!
+sleep 0.3
+send 'type echo x > silent' 'key 28 1 0' 'key 28 0 0'
+sleep 1.2
+if [ ! -e "$HOME/silent" ] && [ ! -e silent ]; then
+    fail "silent: fönstret fryser när en klient inte skickar något"
+fi
+rm -f silent
+finish_case
+kill "$SILENT" 2>/dev/null
+wait "$SILENT" 2>/dev/null
+
 # 10. Dra i delningslinjen.
 start_case divdrag 2400 -e sh
 sleep 1.0

@@ -191,8 +191,8 @@ with several seeds. `make security-wayland` checks that OSC 52 is blocked by
 default, that links reach `xdg-open` as a single argument without a shell, and
 that a deeply nested session file cannot crash the app.
 
-The smoke test starts its own Xvfb on display `:77` and skips gracefully if
-`Xvfb` or `xdotool` is not installed. On a local machine without system Xvfb,
+The smoke test starts its own Xvfb on display `:77` and fails if `Xvfb` or
+`xdotool` is not installed. On a local machine without system Xvfb,
 you can point the scripts at another server with `LIGHTTERM_TEST_XVFB` and
 `LIGHTTERM_TEST_XVFB_OPTS`. `make smoke-wayland` needs no display: it starts a
 small built-in compositor (`tests/wl_harness.c`) and checks typing, splits,

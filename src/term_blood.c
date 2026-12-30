@@ -73,6 +73,7 @@ ltb_host_reset(uint64_t ctx)
 void ltb_host_sync(uint64_t ctx) { pane(ctx)->sync_since = time(NULL); }
 void ltb_host_bell(uint64_t ctx) { pane(ctx)->bell = 1; }
 void ltb_host_done(uint64_t ctx) { pane(ctx)->cmd_done_pending = 1; }
+void ltb_host_erase(uint64_t ctx, uint64_t first) { lt_image_erase(pane(ctx), (long)first); }
 void ltb_host_shift(uint64_t ctx, uint64_t n) { lt_image_shift(pane(ctx), -(long)n); }
 
 void
@@ -245,8 +246,10 @@ term_feed(Term *t, const char *data, size_t len)
     /* Återanropen har ensam åtkomst till t medan Blood lånar indata. */
     char name[sizeof(t->term_name)];
     memcpy(name, t->term_name, sizeof(name));
+    t->feeding = 1;
     checked(ltb_feed(t->engine, context(t), &frame, (const uint8_t *)data, len,
                      (const uint8_t *)name, strnlen(name, sizeof(name)), t->osc52_max));
+    t->feeding = 0;
     end_frame(t, &frame);
 }
 

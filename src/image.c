@@ -43,7 +43,11 @@ typedef struct {
     int color;
     uint32_t pal[256];
     uint32_t **rows; /* 0xAARRGGBB, NULL = transparent rad */
+    size_t painted;  /* målade bildpunkter, även de som målats över */
 } SixelCanvas;
+
+/* En bild som målar över sig själv fler gånger än så är inte en bild. */
+#define SIXEL_MAX_PAINT (4u * IMG_MAX_PIXELS)
 
 static void
 sixel_free(SixelCanvas *c)
@@ -107,24 +111,41 @@ sixel_grow_height(SixelCanvas *c, int need)
     return 1;
 }
 
+/* Målar en sixel (sex bildpunkter på höjden) rep gånger och flyttar markören.
+ * Returnerar 0 när bilden har målat orimligt mycket. */
 static int
-sixel_put(SixelCanvas *c, int x, int y)
+sixel_run(SixelCanvas *c, int val, int rep)
 {
-    if (x < 0 || y < 0 || x >= c->maxw || y >= c->maxh)
-        return 0;
-    if (!sixel_grow_width(c, x + 1) || !sixel_grow_height(c, y + 1))
-        return 0;
-    if (c->rows[y] == NULL) {
-        c->rows[y] = calloc((size_t)c->capw, sizeof(uint32_t));
-        if (c->rows[y] == NULL)
-            return 0;
+    int x0 = c->x;
+    int x1 = rep < c->maxw - x0 ? x0 + rep : c->maxw;
+    c->x = x1;
+    if (val == 0 || x1 <= x0)
+        return 1;
+    if (!sixel_grow_width(c, x1)) {
+        if (x0 >= c->capw)
+            return 1;
+        x1 = c->capw;
     }
-    c->rows[y][x] = c->pal[c->color];
-    if (x > c->maxx)
-        c->maxx = x;
-    if (y > c->maxy)
-        c->maxy = y;
-    return 1;
+    for (int b = 0; b < 6; b++) {
+        int y = c->y + b;
+        if ((val & (1 << b)) == 0 || y >= c->maxh || !sixel_grow_height(c, y + 1))
+            continue;
+        if (c->rows[y] == NULL) {
+            c->rows[y] = calloc((size_t)c->capw, sizeof(uint32_t));
+            if (c->rows[y] == NULL)
+                continue;
+        }
+        uint32_t *row = c->rows[y];
+        uint32_t px = c->pal[c->color];
+        for (int x = x0; x < x1; x++)
+            row[x] = px;
+        if (x1 - 1 > c->maxx)
+            c->maxx = x1 - 1;
+        if (y > c->maxy)
+            c->maxy = y;
+        c->painted += (size_t)(x1 - x0);
+    }
+    return c->painted <= SIXEL_MAX_PAINT;
 }
 
 static int
@@ -246,17 +267,8 @@ lt_image_decode_sixel(const char *data, size_t len, int *ow, int *oh,
             int val = (int)valch - '?';
             if (val < 0 || val > 63)
                 continue;
-            for (int n = 0; n < rep; n++) {
-                for (int b = 0; b < 6; b++) {
-                    if (val & (1 << b))
-                        sixel_put(&c, c.x, c.y + b);
-                }
-                c.x++;
-                if (c.x >= c.maxw) {
-                    p = end;
-                    break;
-                }
-            }
+            if (!sixel_run(&c, val, rep))
+                break;
         } else if (ch == '$') {
             c.x = 0;
         } else if (ch == '-') {
@@ -265,14 +277,8 @@ lt_image_decode_sixel(const char *data, size_t len, int *ow, int *oh,
             if (c.y >= c.maxh)
                 break;
         } else if (ch >= '?' && ch <= '~') {
-            int val = (int)ch - '?';
-            for (int b = 0; b < 6; b++) {
-                if (val & (1 << b))
-                    sixel_put(&c, c.x, c.y + b);
-            }
-            c.x++;
-            if (c.x >= c.maxw)
-                c.x = c.maxw;
+            if (!sixel_run(&c, (int)ch - '?', 1))
+                break;
         } else {
             /* blanksteg, radbrytningar och okända tecken ignoreras */
         }
