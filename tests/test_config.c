@@ -473,7 +473,7 @@ test_profiles_keys_themes(void)
     snprintf(path, sizeof(path), "%s/lightterm.ini", ldir);
     snprintf(ppath, sizeof(ppath), "%s/work.ini", pdir);
     CHECK(write_text(tpath,
-                     "label=Ocean\nbg=#001122\nfg=#eeffdd\ndark=true\ncolor0=#010203\ncolor15=#f0f0f0\n"));
+                     "label=Ocean\nbg=#001122\nfg=#eeffdd\ndark=true\ncolor0=#010203\ncolor9=#090909\ncolor10=#101010\ncolor15=#f0f0f0\ncolor16=#161616\ncolor1x=#ffffff\n"));
     CHECK(write_text(path,
                      "version=2\n[appearance]\ntheme=ocean\nfont_size=14\n"
                      "[keys]\nnew_tab=ctrl+alt+t\ncopy=ctrl+alt+t\n"
@@ -493,6 +493,10 @@ test_profiles_keys_themes(void)
     CHECK(strcmp(o->label, "Ocean") == 0);
     CHECK(strcmp(o->bg, "#001122") == 0);
     CHECK(strcmp(o->palette[0], "#010203") == 0);
+    CHECK(strcmp(o->palette[9], "#090909") == 0);
+    CHECK(strcmp(o->palette[10], "#101010") == 0);
+    CHECK(strcmp(o->palette[15], "#f0f0f0") == 0);
+    CHECK(strcmp(o->palette[1], "#ffffff") != 0);
     CHECK(strcmp(theme_at(19)->id, "ocean") == 0);
     CHECK(strcmp(c.theme, "ocean") == 0 && c.font_size == 14);
     CHECK(c.nkeys == 1);

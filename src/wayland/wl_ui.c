@@ -730,20 +730,15 @@ term_ui_new_bridge(WlWin *w, WlTab *tab, WlPane *pane, const char *pane_name,
     term_set_osc52_max(&t->term, (size_t)app->config.osc52_max);
     term_set_theme(&t->term, app->theme);
     title_for_dir(cwd, t->term.title, sizeof(t->term.title));
-    char *argv[34];
-    int an = 0;
-    argv[an++] = app->self_path[0] != '\0' ? app->self_path : (char *)LIGHTTERM_CMD "-wayland";
-    argv[an++] = (char *)"--session-bridge";
-    argv[an++] = (char *)pane_name;
-    if (extra_cmd != NULL) {
-        for (int i = 0; extra_cmd[i] != NULL && an < 33; i++)
-            argv[an++] = extra_cmd[i];
-    }
-    argv[an] = NULL;
+    char **argv = session_bridge_argv(app->self_path[0] != '\0' ? app->self_path : LIGHTTERM_CMD "-wayland",
+                                      pane_name, extra_cmd);
+    if (argv == NULL)
+        abort();
     if (term_spawn(&t->term, argv, cwd, app->config.term_name) != 0) {
         fprintf(stderr, "%s: Kunde inte starta terminalen i %s: %s\n", LIGHTTERM_NAME, cwd,
                 strerror(errno));
     }
+    free(argv);
     return t;
 }
 

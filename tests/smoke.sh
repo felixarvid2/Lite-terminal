@@ -24,12 +24,12 @@ else
     XVFB=$(command -v Xvfb || true)
 fi
 if [ -z "$XVFB" ]; then
-    echo "Hoppar över röktestet: Xvfb saknas." >&2
-    exit 0
+    echo "Röktestet kan inte köras: Xvfb saknas." >&2
+    exit 1
 fi
 if ! command -v xdotool >/dev/null 2>&1; then
-    echo "Hoppar över röktestet: xdotool saknas." >&2
-    exit 0
+    echo "Röktestet kan inte köras: xdotool saknas." >&2
+    exit 1
 fi
 
 TMP=$(mktemp -d)
@@ -70,6 +70,31 @@ wait_window() {
     done
     return 1
 }
+
+# 1b. Skalintegration: länk, rättigheter och innehåll ska överleva.
+mkdir -p "$HOME/dotfiles"
+printf 'rad ett\0noll\nrad två' >"$HOME/dotfiles/bashrc"
+chmod 640 "$HOME/dotfiles/bashrc"
+ln -s dotfiles/bashrc "$HOME/.bashrc"
+cp "$HOME/dotfiles/bashrc" "$TMP/bashrc.before"
+echo y | "$BIN" --install-integration bash >/dev/null || fail "integration: installation"
+grep -aq 'lightterm-integration.bash' "$HOME/dotfiles/bashrc" || fail "integration: raden saknas"
+cmp -s "$TMP/bashrc.before" "$HOME/.bashrc.bak" || fail "integration: fel säkerhetskopia"
+"$BIN" --remove-integration bash >/dev/null || fail "integration: borttagning"
+printf '\n' >>"$TMP/bashrc.before"
+cmp -s "$TMP/bashrc.before" "$HOME/dotfiles/bashrc" || fail "integration: innehållet ändrades"
+[ -L "$HOME/.bashrc" ] || fail "integration: länken ersattes av en fil"
+[ "$(stat -c %a "$HOME/dotfiles/bashrc" "$HOME/.bashrc.bak" | sort -u)" = 640 ] ||
+    fail "integration: rättigheterna ändrades"
+# Full disk: felet ska synas och filen vara orörd.
+echo y | "$BIN" --install-integration bash >/dev/null
+cp "$HOME/dotfiles/bashrc" "$TMP/bashrc.before"
+if (ulimit -f 0; trap '' XFSZ; "$BIN" --remove-integration bash >/dev/null 2>&1); then
+    fail "integration: skrivfel rapporterades inte"
+fi
+cmp -s "$TMP/bashrc.before" "$HOME/dotfiles/bashrc" || fail "integration: skrivfel förstörde filen"
+rm -rf "$HOME/.bashrc" "$HOME/.bashrc.bak" "$HOME/dotfiles"
+pass "skalintegration"
 
 # 2. ASan/LSan: starta, kör ett kommando och avsluta rent
 if [ -x "$ASAN_BIN" ]; then

@@ -369,6 +369,7 @@ term_image_clear(Term *t)
     }
     t->images = NULL;
     t->image_bytes = 0;
+    t->image_count = 0;
 }
 
 TermImage *
@@ -392,19 +393,26 @@ term_image_bytes(const Term *t)
     return t == NULL ? 0 : t->image_bytes;
 }
 
+/* Tar bort bilden som *pp pekar på. */
+static void
+image_unlink(Term *t, TermImage **pp)
+{
+    TermImage *im = *pp;
+    *pp = im->next;
+    t->image_bytes -= im->bytes;
+    t->image_count--;
+    free(im->rgba);
+    free(im);
+}
+
 static void
 image_drop_tail(Term *t)
 {
     TermImage **pp = &t->images;
     while (*pp != NULL && (*pp)->next != NULL)
         pp = &(*pp)->next;
-    TermImage *im = *pp;
-    if (im == NULL)
-        return;
-    *pp = NULL;
-    t->image_bytes -= im->bytes;
-    free(im->rgba);
-    free(im);
+    if (*pp != NULL)
+        image_unlink(t, pp);
 }
 
 void
@@ -412,21 +420,31 @@ lt_image_shift(Term *t, long delta)
 {
     TermImage **pp = &t->images;
     while (*pp != NULL) {
-        TermImage *im = *pp;
-        im->line += delta;
-        if (im->line < 0) {
-            *pp = im->next;
-            t->image_bytes -= im->bytes;
-            free(im->rgba);
-            free(im);
-        } else {
-            pp = &im->next;
-        }
+        (*pp)->line += delta;
+        if ((*pp)->line < 0)
+            image_unlink(t, pp);
+        else
+            pp = &(*pp)->next;
+    }
+}
+
+/* Skärmen har raderats: ta bort bilderna som börjar på rad first eller senare. */
+void
+lt_image_erase(Term *t, long first)
+{
+    TermImage **pp = &t->images;
+    while (*pp != NULL) {
+        if ((*pp)->line >= first)
+            image_unlink(t, pp);
+        else
+            pp = &(*pp)->next;
     }
 }
 
 #define LT_IMAGE_MAX_ONE (16u * 1024u * 1024u)
 #define LT_IMAGE_MAX_TOTAL (64u * 1024u * 1024u)
+/* Listan gås igenom vid rullning, så även små bilder måste vara begränsade. */
+#define LT_IMAGE_MAX_COUNT 1024
 
 static void
 image_add(Term *t, long line, int col, int w, int h, unsigned char *rgba)
@@ -458,7 +476,9 @@ image_add(Term *t, long line, int col, int w, int h, unsigned char *rgba)
     im->next = t->images;
     t->images = im;
     t->image_bytes += bytes;
-    while (t->image_bytes > LT_IMAGE_MAX_TOTAL && t->images != NULL)
+    t->image_count++;
+    while ((t->image_bytes > LT_IMAGE_MAX_TOTAL || t->image_count > LT_IMAGE_MAX_COUNT) &&
+           t->images != NULL)
         image_drop_tail(t);
     t->dirty = 1;
 }
@@ -516,10 +536,15 @@ term_close_pty(Term *t)
 /* Utdata till skalet                                                        */
 /* ------------------------------------------------------------------------- */
 
+#define LT_REPLY_MAX (1024 * 1024)
+
 void
 term_queue(Term *t, const char *data, size_t len)
 {
     if (len == 0)
+        return;
+    /* Svar på frågor från programmet: läser det dem inte får kön inte växa. */
+    if (t->feeding && t->out_len >= LT_REPLY_MAX)
         return;
     if (t->out_len + (int)len + 1 > t->out_cap) {
         int nc = (t->out_len + (int)len) * 2 + 256;
@@ -553,6 +578,11 @@ term_flush(Term *t)
         } else {
             break;
         }
+    }
+    if (t->out_len == 0 && t->out_cap > 65536) {
+        free(t->out);
+        t->out = NULL;
+        t->out_cap = 0;
     }
     return t->out_len;
 }
@@ -859,6 +889,7 @@ lt_pat_prepare(LtPat *pt, const char *needle, int case_sens, int regex)
     pt->needle = needle;
     pt->nlen = (int)strlen(needle);
     pt->regex = regex;
+    pt->case_sens = case_sens;
     if (regex) {
         pt->re = malloc(sizeof(regex_t));
         if (pt->re == NULL)
@@ -956,11 +987,7 @@ lt_search_find(Term *T, const LtPat *pt, long start_line, int start_col, int dir
                 }
             } else {
                 if (pt->nlen <= len) {
-                    if (!pt->nlow[0] && pt->nlen == 0) {
-                        /* tom sökning hanteras aldrig här */
-                    }
-                    int cs = (pt->nlow[0] == pt->needle[0]);
-                    if (cs) {
+                    if (pt->case_sens) {
                         memcpy(low, text, (size_t)len + 1);
                     } else {
                         for (int i = 0; i <= len; i++)
@@ -1362,6 +1389,18 @@ gv_quote(const char *s, char *out, size_t outsz)
 void
 lt_notify(const char *title, const char *body)
 {
+    /* Högst fem notiser i följd och sedan en varannan sekund: varje notis
+     * startar en process, och program kan begära hur många som helst. */
+    static long long tokens = 5, filled;
+    long long now = lt_now_ms();
+    if (now - filled >= 2000) {
+        long long add = (now - filled) / 2000;
+        tokens = tokens + add > 5 ? 5 : tokens + add;
+        filled = now;
+    }
+    if (tokens < 1)
+        return;
+    tokens--;
     if (title == NULL)
         title = "LightTerm";
     if (body == NULL)
@@ -1671,9 +1710,9 @@ lt_link_edit_target(const char *uri, char *path, size_t psz, int *line, int *col
     }
     if (tmp[0] == '\0' || access(tmp, F_OK) != 0)
         return 0;
-    if (strlen(tmp) >= psz)
+    /* Ett namn som +!kommando eller -x får inte bli ett editorargument. */
+    if (snprintf(path, psz, "%s%s", tmp[0] == '/' ? "" : "./", tmp) >= (int)psz)
         return 0;
-    memcpy(path, tmp, strlen(tmp) + 1);
     if (line != NULL)
         *line = ln;
     if (col != NULL)

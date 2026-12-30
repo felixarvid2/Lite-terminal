@@ -29,7 +29,7 @@
 
 #define SESS_MAX 32
 #define SESS_LOG_MAX (4u * 1024u * 1024u)
-#define SESS_MSG_MAX 1024
+#define SESS_MSG_MAX (512u * 1024u) /* längsta raden, främst ATTACH med kommando */
 #define SESS_RES_MAX 32
 #define SESS_LAYOUT_CHUNK 300
 /* Flödeskontroll: programmet pausas när en klient ligger så här långt efter,
@@ -45,6 +45,7 @@ typedef struct Sess {
     char base[SESS_NAME_MAX]; /* gruppens (sessionens) namn */
     int master;
     pid_t pid;
+    int exited; /* skalet är avslutat och upphämtat */
     int cols, rows;
     char *log;
     size_t log_len, log_cap;
@@ -71,8 +72,8 @@ typedef struct PaneRes {
 typedef struct Conn {
     int fd;
     int attached;       /* index i sessions, -1 före ATTACH */
-    char buf[SESS_MSG_MAX];
-    size_t len;
+    char *buf;
+    size_t len, cap;
     int want_close;
     /* Pågående LAYOUT-uppladdning från klienten. */
     char lay_base[SESS_NAME_MAX];
@@ -85,7 +86,171 @@ typedef struct Conn {
     /* Resten av strömmen när sessionen har avslutats. */
     char *tail;
     size_t tail_len, tail_off;
+    struct Replay *replay; /* satt medan gammal utdata spelas upp */
 } Conn;
+
+/* Filtrerar loggen när den spelas upp för en ny klient. Gamla frågor till
+ * terminalen får inte besvaras en gång till (svaret skulle hamna som text i
+ * skalet), och gamla urklipp, notiser och ljudsignaler ska inte upprepas. */
+typedef struct Replay {
+    unsigned long long end; /* här börjar ny utdata */
+    enum { RP_GROUND, RP_ESC, RP_CSI, RP_STR } state;
+    int str_esc;            /* ESC i en sträng, kanske början på ESC \\ */
+    char held[8192];        /* sekvensen hittills, tills vi vet vad den är */
+    size_t held_len;
+    int skip, pass;         /* för lång att hålla: släng eller släpp igenom */
+    char *out;
+    size_t out_len, out_off;
+} Replay;
+
+#define REPLAY_CHUNK 16384
+
+static void
+replay_free(Conn *c)
+{
+    if (c->replay != NULL)
+        free(c->replay->out);
+    free(c->replay);
+    c->replay = NULL;
+}
+
+/* Sant om sekvensen ber om svar eller har effekter utanför skärmen. */
+static int
+replay_unwanted(const Replay *r)
+{
+    const char *s = r->held;
+    size_t n = r->held_len;
+    if (n < 3)
+        return n == 2 && s[1] == 'Z';
+    if (s[1] == '[') {
+        char pre = s[2] >= '<' && s[2] <= '?' ? s[2] : 0;
+        char inter = s[n - 2] >= 0x20 && s[n - 2] <= 0x2F ? s[n - 2] : 0;
+        switch (s[n - 1]) {
+        case 'c': return 1;
+        case 'n': return pre != '>';
+        case 'p': return inter == '$';
+        case 'q': return pre == '>';
+        case 'u': case 'm': return pre == '?';
+        case 'x': return pre == 0 && inter == 0;
+        case 't': {
+            int op = pre == 0 ? atoi(s + 2) : 0;
+            return op >= 11 && op <= 21;
+        }
+        default: return 0;
+        }
+    }
+    if (s[1] == 'P')
+        return (s[2] == '$' || s[2] == '+') && n > 3 && s[3] == 'q';
+    if (s[1] == ']') {
+        int code = atoi(s + 2);
+        if (code == 52 || code == 777)
+            return 1;
+        if (code == 9)
+            return n < 6 || memcmp(s + 2, "9;4;", 4) != 0; /* 9;4 är förlopp */
+        if (code == 4 || code == 5 || (code >= 10 && code <= 19))
+            return n == sizeof(r->held) || memchr(s, '?', n) != NULL;
+    }
+    return 0;
+}
+
+static void
+replay_emit(Replay *r, const char *data, size_t n)
+{
+    memcpy(r->out + r->out_len, data, n);
+    r->out_len += n;
+}
+
+/* Avslutar den påbörjade sekvensen. */
+static void
+replay_end_seq(Replay *r, int keep)
+{
+    if (keep && !r->skip && !r->pass)
+        replay_emit(r, r->held, r->held_len);
+    r->held_len = 0;
+    r->skip = r->pass = 0;
+    r->state = RP_GROUND;
+}
+
+static void
+replay_hold(Replay *r, char ch)
+{
+    if (r->pass) {
+        replay_emit(r, &ch, 1);
+    } else if (!r->skip) {
+        r->held[r->held_len++] = ch;
+        if (r->held_len == sizeof(r->held)) {
+            if (r->state == RP_CSI || replay_unwanted(r)) {
+                r->skip = 1;
+            } else {
+                replay_emit(r, r->held, r->held_len);
+                r->pass = 1;
+            }
+        }
+    }
+}
+
+/* Följer samma regler som terminalkärnorna, så att båda är överens om var en
+ * sekvens slutar. */
+static void
+replay_byte(Replay *r, char ch)
+{
+    unsigned char b = (unsigned char)ch;
+    if (r->state == RP_GROUND) {
+        if (b == 0x1b) {
+            r->state = RP_ESC;
+            r->held[r->held_len++] = ch;
+        } else if (b != 0x07) {
+            replay_emit(r, &ch, 1);
+        }
+        return;
+    }
+    if (r->state == RP_STR) {
+        int osc = r->held[1] == ']';
+        if ((r->str_esc && ch == '\\') || (osc && b == 0x07) || (!osc && b == 0x9c)) {
+            int keep = !r->skip && !replay_unwanted(r);
+            if (keep && !r->pass)
+                replay_emit(r, r->held, r->held_len);
+            if (keep || r->pass)
+                replay_emit(r, "\x1b\\", 2);
+            replay_end_seq(r, 0);
+        } else if (b == 0x18 || b == 0x1a) {
+            if (r->pass)
+                replay_emit(r, "\x18\x1b\\", 3);
+            replay_end_seq(r, 0);
+        } else if (b == 0x1b) {
+            r->str_esc = 1;
+        } else {
+            r->str_esc = 0;
+            replay_hold(r, ch);
+        }
+        return;
+    }
+    if (b == 0x1b) {
+        replay_end_seq(r, 0);
+        r->state = RP_ESC;
+        r->held[r->held_len++] = ch;
+    } else if (b == 0x18 || b == 0x1a) {
+        replay_end_seq(r, 0);
+    } else if (b < 0x20) {
+        if (r->state == RP_ESC)
+            replay_end_seq(r, 0);
+        if (b != 0x07)
+            replay_emit(r, &ch, 1);
+    } else {
+        replay_hold(r, ch);
+        if (r->state == RP_CSI) {
+            if (b >= 0x40 && b <= 0x7e)
+                replay_end_seq(r, !replay_unwanted(r));
+        } else if (r->held_len == 2 && ch == '[') {
+            r->state = RP_CSI;
+        } else if (r->held_len == 2 && strchr("]P_^X", ch) != NULL) {
+            r->state = RP_STR;
+            r->str_esc = 0;
+        } else if (b >= 0x30 || r->held_len > 8) {
+            replay_end_seq(r, !replay_unwanted(r));
+        }
+    }
+}
 
 static long long
 mono_ms(void)
@@ -95,19 +260,116 @@ mono_ms(void)
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* Sant om andra änden av en lokal socket tillhör samma användare. */
+int
+lt_peer_is_self(int fd)
+{
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0 && cred.uid == getuid();
+}
+
+/* Läser ett helt meddelande från en lokal klient. Väntar högst en halv sekund,
+ * så att en tyst klient inte kan frysa fönstret. NULL om det inte kom helt. */
+char *
+lt_ipc_read(int fd, size_t *len)
+{
+    *len = 0;
+    if (!lt_peer_is_self(fd))
+        return NULL;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0)
+        return NULL;
+    long long end = mono_ms() + 500;
+    size_t cap = 0;
+    char *buf = NULL;
+    for (;;) {
+        if (*len + 1 >= cap) {
+            size_t ncap = cap == 0 ? 8192 : cap * 2;
+            char *nb = ncap <= 4u * 1024u * 1024u ? realloc(buf, ncap) : NULL;
+            if (nb == NULL)
+                break;
+            buf = nb;
+            cap = ncap;
+        }
+        ssize_t n = read(fd, buf + *len, cap - 1 - *len);
+        if (n > 0) {
+            *len += (size_t)n;
+        } else if (n == 0) {
+            if (*len == 0)
+                break;
+            buf[*len] = '\0';
+            return buf;
+        } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            break;
+        }
+        long long left = end - mono_ms();
+        if (left <= 0)
+            break;
+        struct pollfd pf = {fd, POLLIN, 0};
+        poll(&pf, 1, (int)left);
+    }
+    free(buf);
+    *len = 0;
+    return NULL;
+}
+
+/* Argumenten i ett fönstermeddelande: katalog, noll eller fler argument och en
+ * tom sträng, alla nollavslutade. Listan pekar in i msg och frigörs med free. */
+char **
+lt_ipc_args(char *msg, size_t len)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < len; i++)
+        count += msg[i] == '\0';
+    char **args = calloc(count + 1, sizeof(*args));
+    if (args == NULL)
+        return NULL;
+    size_t argc = 0;
+    for (size_t off = strlen(msg) + 1; off + 1 < len; off += strlen(msg + off) + 1)
+        args[argc++] = msg + off;
+    return args;
+}
+
+/* Kommandot som startar en brygga mot sessionen name. Frigörs med free. */
+char **
+session_bridge_argv(const char *self, const char *name, char *const cmd[])
+{
+    size_t n = 0;
+    while (cmd != NULL && cmd[n] != NULL)
+        n++;
+    char **argv = calloc(n + 4, sizeof(*argv));
+    if (argv == NULL)
+        return NULL;
+    argv[0] = (char *)self;
+    argv[1] = (char *)"--session-bridge";
+    argv[2] = (char *)name;
+    if (n > 0)
+        memcpy(argv + 3, cmd, n * sizeof(*argv));
+    return argv;
+}
+
+/* Tom sökväg om ingen säker katalog finns: /tmp delas med andra användare, så
+ * underkatalogen måste vara vår egen och stängd för alla andra. */
 static void
 session_socket(char *buf, size_t sz)
 {
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (rt != NULL && rt[0] != '\0') {
         snprintf(buf, sz, "%s/lightterm-session-%lu.sock", rt, (unsigned long)getuid());
-    } else {
-        char dir[160];
-        snprintf(dir, sizeof(dir), "/tmp/lightterm-session-%lu", (unsigned long)getuid());
-        mkdir(dir, 0700);
-        chmod(dir, 0700);
-        snprintf(buf, sz, "%s/sock", dir);
+        return;
     }
+    char dir[160];
+    snprintf(dir, sizeof(dir), "/tmp/lightterm-session-%lu", (unsigned long)getuid());
+    mkdir(dir, 0700);
+    struct stat st;
+    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
+        ((st.st_mode & 077) != 0 && chmod(dir, 0700) != 0)) {
+        fprintf(stderr, "%s: %s is not a private directory\n", LIGHTTERM_NAME, dir);
+        buf[0] = '\0';
+        return;
+    }
+    snprintf(buf, sz, "%s/sock", dir);
 }
 
 int
@@ -137,12 +399,12 @@ session_connect(char *path_out, size_t path_sz)
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(sa.sun_path)) {
+    if (path[0] == '\0' || strlen(path) >= sizeof(sa.sun_path)) {
         close(fd);
         return -1;
     }
     memcpy(sa.sun_path, path, strlen(path) + 1);
-    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || !lt_peer_is_self(fd)) {
         close(fd);
         return -1;
     }
@@ -155,6 +417,8 @@ session_ensure_server(void)
 {
     char path[256];
     session_socket(path, sizeof(path));
+    if (path[0] == '\0')
+        return -1;
     int probe = session_connect(NULL, 0);
     if (probe >= 0) {
         close(probe);
@@ -514,13 +778,35 @@ sess_remove(Sess *sessions, Conn *conns, int nconns, int idx)
     s->master = -1;
     if (s->pid > 0) {
         kill(-s->pid, SIGHUP);
-        kill(s->pid, SIGHUP);
-        waitpid(s->pid, NULL, WNOHANG);
+        kill(s->pid, SIGHUP); /* hämtas upp i serverns huvudloop */
     }
     free(s->log);
     free(s->in);
     memset(s, 0, sizeof(*s));
     s->master = -1;
+}
+
+/* Klientens återstående utdata: resten av en avslutad session eller loggen. */
+static size_t
+conn_source(Conn *c, const Sess *s, const char **data)
+{
+    if (c->tail != NULL) {
+        *data = c->tail + c->tail_off;
+        return c->tail_len - c->tail_off;
+    }
+    unsigned long long first = s->out_total - s->log_len;
+    if (c->pos < first)
+        c->pos = first;
+    *data = s->log + (c->pos - first);
+    return (size_t)(s->out_total - c->pos);
+}
+
+static void
+conn_advance(Conn *c, size_t n)
+{
+    c->pos += n;
+    if (c->tail != NULL)
+        c->tail_off += n;
 }
 
 /* Skickar så mycket som klienten tar emot. Resten väntar på POLLOUT. */
@@ -530,23 +816,32 @@ conn_pump(Conn *c, const Sess *s)
     if (c->want_close)
         return;
     for (int rounds = 0; rounds < 16; rounds++) {
+        Replay *r = c->replay;
         const char *data;
         size_t len;
-        if (c->tail != NULL) {
-            data = c->tail + c->tail_off;
-            len = c->tail_len - c->tail_off;
+        if (r != NULL && r->out_off < r->out_len) {
+            data = r->out + r->out_off;
+            len = r->out_len - r->out_off;
+        } else {
+            len = conn_source(c, s, &data);
             if (len == 0) {
-                c->want_close = 1;
+                if (c->tail != NULL)
+                    c->want_close = 1;
                 return;
             }
-        } else {
-            unsigned long long first = s->out_total - s->log_len;
-            if (c->pos < first)
-                c->pos = first;
-            len = (size_t)(s->out_total - c->pos);
-            data = s->log + (c->pos - first);
-            if (len == 0)
-                return;
+            if (r != NULL) {
+                if (r->state == RP_GROUND && c->pos >= r->end) {
+                    replay_free(c);
+                    continue;
+                }
+                r->out_len = r->out_off = 0;
+                size_t i = 0;
+                while (i < len && i < REPLAY_CHUNK &&
+                       (r->state != RP_GROUND || c->pos + i < r->end))
+                    replay_byte(r, data[i++]);
+                conn_advance(c, i);
+                continue;
+            }
         }
         if (len > 65536)
             len = 65536;
@@ -559,12 +854,38 @@ conn_pump(Conn *c, const Sess *s)
             c->want_close = 1;
             return;
         }
-        if (c->tail != NULL)
-            c->tail_off += (size_t)n;
+        if (r != NULL)
+            r->out_off += (size_t)n;
         else
-            c->pos += (size_t)n;
+            conn_advance(c, (size_t)n);
         c->progress_ms = mono_ms();
     }
+}
+
+static int
+conn_pending(const Conn *c, const Sess *s)
+{
+    return c->pos < s->out_total ||
+           (c->replay != NULL && c->replay->out_off < c->replay->out_len);
+}
+
+/* Spelar upp loggen från början, i klientens takt och utan gamla frågor. */
+static void
+conn_attach(Conn *c, const Sess *s, int idx)
+{
+    c->attached = idx;
+    c->pos = s->out_total - s->log_len;
+    c->progress_ms = mono_ms();
+    if (s->log_len > 0) {
+        c->replay = calloc(1, sizeof(*c->replay));
+        if (c->replay != NULL) {
+            c->replay->end = s->out_total;
+            c->replay->out = malloc(REPLAY_CHUNK + 2 * sizeof(c->replay->held));
+            if (c->replay->out == NULL)
+                replay_free(c);
+        }
+    }
+    conn_pump(c, s);
 }
 
 /* Sant om sessionens program ska vänta på en klient som ligger efter. */
@@ -597,12 +918,13 @@ sess_finish(Sess *sessions, Conn *conns, int nconns, int idx)
             continue;
         conn_pump(c, s);
         size_t left = (size_t)(s->out_total - c->pos);
-        if (c->want_close || left == 0)
+        if (c->want_close || !conn_pending(c, s))
             continue;
-        c->tail = malloc(left);
+        c->tail = malloc(left + 1);
         if (c->tail == NULL)
             continue;
-        memcpy(c->tail, s->log + (s->log_len - left), left);
+        if (left > 0)
+            memcpy(c->tail, s->log + (s->log_len - left), left);
         c->tail_len = left;
         c->tail_off = 0;
         c->attached = -1;
@@ -694,6 +1016,8 @@ conns_sweep(Conn *conns, int *nconns)
         close(c->fd);
         free(c->lay_buf);
         free(c->tail);
+        free(c->buf);
+        replay_free(c);
         *c = conns[--(*nconns)];
     }
 }
@@ -728,6 +1052,70 @@ sess_new(Sess *sessions, const char *name, const char *base, int cols, int rows,
     return -1;
 }
 
+/* Avkodar "hex,hex,..." till en NULL-avslutad argumentlista. Ett tomt fält är
+ * ett tomt argument. Hellre fel än ett annat kommando än det begärda. */
+static void
+command_free(char **args)
+{
+    for (int i = 0; args != NULL && args[i] != NULL; i++)
+        free(args[i]);
+    free(args);
+}
+
+static char **
+command_decode(const char *hex)
+{
+    size_t count = 1;
+    for (const char *p = hex; *p != '\0'; p++)
+        count += *p == ',';
+    char **args = calloc(count + 1, sizeof(*args));
+    if (args == NULL)
+        return NULL;
+    for (size_t i = 0; i < count; i++) {
+        size_t n = strcspn(hex, ",");
+        char *a = n % 2 == 0 ? malloc(n / 2 + 1) : NULL;
+        if (a == NULL) {
+            command_free(args);
+            return NULL;
+        }
+        args[i] = a;
+        for (size_t k = 0; k < n; k += 2) {
+            int hi = hex_digit((unsigned char)hex[k]);
+            int lo = hex_digit((unsigned char)hex[k + 1]);
+            if (hi < 0 || lo < 0 || (hi == 0 && lo == 0)) {
+                a[0] = '\0';
+                command_free(args);
+                return NULL;
+            }
+            a[k / 2] = (char)((hi << 4) | lo);
+        }
+        a[n / 2] = '\0';
+        hex += n + 1;
+    }
+    if (args[0][0] == '\0') {
+        command_free(args);
+        return NULL;
+    }
+    return args;
+}
+
+/* Den senaste klienten bestämmer storleken. Okänd storlek (0) ändrar inget. */
+static void
+sess_resize(Sess *s, int cols, int rows)
+{
+    if (cols < 1 || rows < 1 || cols > 1000 || rows > 1000 || s->master < 0 ||
+        (cols == s->cols && rows == s->rows))
+        return;
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_col = (unsigned short)cols;
+    ws.ws_row = (unsigned short)rows;
+    if (ioctl(s->master, TIOCSWINSZ, &ws) == 0) {
+        s->cols = cols;
+        s->rows = rows;
+    }
+}
+
 /* Kör serverns händelseloop. Anropas i barnprocessen efter fork. */
 void
 session_server_run(void)
@@ -740,7 +1128,7 @@ session_server_run(void)
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(sa.sun_path)) {
+    if (path[0] == '\0' || strlen(path) >= sizeof(sa.sun_path)) {
         close(lfd);
         return;
     }
@@ -905,6 +1293,16 @@ session_server_run(void)
         int pn = 0;
         long long now = mono_ms();
         conns_sweep(conns, &nconns);
+        /* Hämta upp avslutade skal, även de vars session redan är borttagen. */
+        pid_t gone;
+        while ((gone = waitpid(-1, NULL, WNOHANG)) > 0) {
+            for (int i = 0; i < SESS_MAX; i++) {
+                if (sessions[i].used && sessions[i].pid == gone) {
+                    sessions[i].pid = 0;
+                    sessions[i].exited = 1;
+                }
+            }
+        }
         pfds[pn].fd = lfd;
         pfds[pn].events = POLLIN;
         pfds[pn].revents = 0;
@@ -922,7 +1320,7 @@ session_server_run(void)
                 Sess *s = &sessions[c->attached];
                 if (s->in_len < SESS_IN_HIGH)
                     ev |= POLLIN;
-                if (c->pos < s->out_total)
+                if (conn_pending(c, s))
                     ev |= POLLOUT;
                 else
                     c->progress_ms = now;
@@ -967,20 +1365,16 @@ session_server_run(void)
             }
             /* Städa döda skal. */
             for (int i = 0; i < SESS_MAX; i++) {
-                if (!sessions[i].used || sessions[i].pid <= 0)
+                if (!sessions[i].used || !sessions[i].exited)
                     continue;
                 /* Pausad: programmets sista utdata är inte läst än. */
                 if (sess_paused(&sessions[i], i, conns, nconns, now))
                     continue;
-                int st;
-                if (waitpid(sessions[i].pid, &st, WNOHANG) == sessions[i].pid) {
-                    char base[SESS_NAME_MAX];
-                    snprintf(base, sizeof(base), "%s", sessions[i].base);
-                    sessions[i].pid = 0;
-                    sess_finish(sessions, conns, nconns, i);
-                    group_cleanup(sessions, layouts, base);
-                    session_state_save(sessions, layouts);
-                }
+                char base[SESS_NAME_MAX];
+                snprintf(base, sizeof(base), "%s", sessions[i].base);
+                sess_finish(sessions, conns, nconns, i);
+                group_cleanup(sessions, layouts, base);
+                session_state_save(sessions, layouts);
             }
             if (had_activity && nconns == 0) {
                 int any = 0;
@@ -1003,10 +1397,7 @@ session_server_run(void)
                     int cfd = accept(lfd, NULL, NULL);
                     if (cfd < 0)
                         break;
-                    struct ucred cred;
-                    socklen_t cl = sizeof(cred);
-                    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &cl) != 0 ||
-                        cred.uid != getuid()) {
+                    if (!lt_peer_is_self(cfd)) {
                         close(cfd);
                         continue;
                     }
@@ -1048,10 +1439,16 @@ session_server_run(void)
                         sess_input(s, tmp, (size_t)n);
                     continue;
                 }
-                if (c->len + (size_t)n >= sizeof(c->buf)) {
-                    send_line(c->fd, "ERR message too long\n");
-                    c->want_close = 1;
-                    continue;
+                if (c->len + (size_t)n >= c->cap) {
+                    size_t ncap = c->cap == 0 ? 4096 : c->cap * 2;
+                    char *nb = ncap <= SESS_MSG_MAX ? realloc(c->buf, ncap) : NULL;
+                    if (nb == NULL) {
+                        send_line(c->fd, "ERR message too long\n");
+                        c->want_close = 1;
+                        continue;
+                    }
+                    c->buf = nb;
+                    c->cap = ncap;
                 }
                 memcpy(c->buf + c->len, tmp, (size_t)n);
                 c->len += (size_t)n;
@@ -1065,16 +1462,20 @@ session_server_run(void)
                         break;
                     *nl = '\0';
                     size_t used = (size_t)(nl - c->buf) + 1;
-                    char line[SESS_MSG_MAX];
-                    snprintf(line, sizeof(line), "%s", c->buf);
+                    char *line = strdup(c->buf);
+                    if (line == NULL) {
+                        c->want_close = 1;
+                        break;
+                    }
                     memmove(c->buf, c->buf + used, c->len - used);
                     c->len -= used;
                     c->buf[c->len] = '\0';
-                    char cmd[16] = "", arg[128] = "", cmdhex[900] = "";
-                    int cols = 0, rows = 0;
-                    if (sscanf(line, "%15s %127s %d %d %899s", cmd, arg, &cols, &rows, cmdhex) < 1) {
+                    char cmd[16] = "", arg[128] = "";
+                    int cols = 0, rows = 0, cmdat = 0;
+                    if (sscanf(line, "%15s %127s %d %d %n", cmd, arg, &cols, &rows, &cmdat) < 1) {
                         send_line(c->fd, "ERR bad command\n");
                         c->want_close = 1;
+                        free(line);
                         break;
                     }
                     if (strcmp(cmd, "LIST") == 0) {
@@ -1290,12 +1691,14 @@ session_server_run(void)
                             send_line(c->fd, "ERR no free pane name\n");
                         c->want_close = 1;
                     } else if (strcmp(cmd, "ATTACH") == 0 && session_name_valid(arg)) {
+                        int idx = sess_by_name(sessions, arg);
+                        int created = 0;
+                        if (idx >= 0)
+                            sess_resize(&sessions[idx], cols, rows);
                         if (cols < 1) cols = 80;
                         if (rows < 1) rows = 24;
                         if (cols > 1000) cols = 1000;
                         if (rows > 1000) rows = 1000;
-                        int idx = sess_by_name(sessions, arg);
-                        int created = 0;
                         if (idx < 0) {
                             char base[SESS_NAME_MAX];
                             snprintf(base, sizeof(base), "%.*s", SESS_NAME_MAX - 1, arg);
@@ -1308,66 +1711,40 @@ session_server_run(void)
                                     break;
                                 }
                             }
-                            char *cargs[17];
-                            int cn = 0;
-                            char *save = NULL;
-                            char *tok = cmdhex[0] != '\0' ? strtok_r(cmdhex, ",", &save) : NULL;
-                            while (tok != NULL && cn < 16) {
-                                size_t tl = strlen(tok);
-                                if ((tl % 2) != 0 || tl / 2 >= 256) {
-                                    cn = 0;
-                                    break;
-                                }
-                                char *a = calloc(1, tl / 2 + 1);
-                                if (a == NULL) {
-                                    cn = 0;
-                                    break;
-                                }
-                                int hv_ok = 1;
-                                for (size_t q = 0; q < tl / 2; q++) {
-                                    int hi = hex_digit((unsigned char)tok[q * 2]);
-                                    int lo = hex_digit((unsigned char)tok[q * 2 + 1]);
-                                    if (hi < 0 || lo < 0) {
-                                        hv_ok = 0;
-                                        break;
-                                    }
-                                    a[q] = (char)((hi << 4) | lo);
-                                }
-                                if (!hv_ok || a[0] == '\0') {
-                                    free(a);
-                                    cn = 0;
-                                    break;
-                                }
-                                cargs[cn++] = a;
-                                tok = strtok_r(NULL, ",", &save);
+                            char **cargs = NULL;
+                            if (cmdat > 0 && line[cmdat] != '\0' &&
+                                (cargs = command_decode(line + cmdat)) == NULL) {
+                                send_line(c->fd, "ERR bad command\n");
+                                c->want_close = 1;
+                                free(line);
+                                break;
                             }
-                            cargs[cn] = NULL;
-                            if (cn == 0)
-                                idx = sess_new(sessions, arg, base, cols, rows, NULL, NULL);
-                            else
-                                idx = sess_new(sessions, arg, base, cols, rows, cargs, NULL);
-                            for (int q = 0; q < cn; q++)
-                                free(cargs[q]);
+                            idx = sess_new(sessions, arg, base, cols, rows, cargs, NULL);
+                            command_free(cargs);
                             created = 1;
                         }
                         if (idx < 0) {
                             send_line(c->fd, "ERR cannot start session\n");
                             c->want_close = 1;
+                            free(line);
                             break;
                         }
                         Sess *s = &sessions[idx];
                         if (created && s->used && s->cols > 0)
                             session_state_save(sessions, layouts);
                         send_line(c->fd, "OK\n");
-                        /* Loggen spelas upp från början, i klientens takt. */
-                        c->attached = idx;
-                        c->pos = s->out_total - s->log_len;
-                        c->progress_ms = mono_ms();
-                        conn_pump(c, s);
+                        conn_attach(c, s, idx);
+                    } else if (strcmp(cmd, "RESIZE") == 0 && session_name_valid(arg)) {
+                        int idx = sess_by_name(sessions, arg);
+                        if (idx >= 0)
+                            sess_resize(&sessions[idx], cols, rows);
+                        send_line(c->fd, idx >= 0 ? "OK\n" : "ERR no such session\n");
+                        c->want_close = 1;
                     } else {
                         send_line(c->fd, "ERR unknown command\n");
                         c->want_close = 1;
                     }
+                    free(line);
                 }
             } else if (ptype[k] == 2) {
                 int si = pidx[k];
@@ -1403,8 +1780,6 @@ session_server_run(void)
                     break;
                 }
                 if (died) {
-                    int st;
-                    waitpid(s->pid, &st, WNOHANG);
                     s->pid = 0;
                     char base[SESS_NAME_MAX];
                     snprintf(base, sizeof(base), "%s", s->base);
@@ -1445,11 +1820,35 @@ session_server_run(void)
         close(conns[i].fd);
         free(conns[i].lay_buf);
         free(conns[i].tail);
+        free(conns[i].buf);
+        replay_free(&conns[i]);
     }
     free(conns);
     close(lfd);
     if (socket_ours)
         unlink(path);
+}
+
+static volatile sig_atomic_t g_winch;
+
+static void
+on_winch(int sig)
+{
+    (void)sig;
+    g_winch = 1;
+}
+
+/* Bryggans egen anslutning är en rå teckenström, så storleken går vid sidan. */
+static void
+session_send_size(const char *name, int cols, int rows)
+{
+    int fd = session_connect(NULL, 0);
+    if (fd < 0)
+        return;
+    char msg[SESS_NAME_MAX + 64];
+    int n = snprintf(msg, sizeof(msg), "RESIZE %s %d %d\n", name, cols, rows);
+    (void)send_all(fd, msg, (size_t)n);
+    close(fd);
 }
 
 /* Brygga i fönstrets PTY: stdin -> server, server -> stdout. */
@@ -1469,53 +1868,55 @@ session_bridge_args(const char *name, char *const args[])
     int fd = session_connect(NULL, 0);
     if (fd < 0)
         return 1;
+    /* Storleken kan ändras när som helst; läs den efter att signalen fångas. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_winch;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGWINCH, &sa, NULL);
     struct winsize ws;
     memset(&ws, 0, sizeof(ws));
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0)
         memset(&ws, 0, sizeof(ws));
-    char msg[1024];
-    static const char hx[] = "0123456789abcdef";
-    int n = snprintf(msg, sizeof(msg), "ATTACH %s %d %d", name,
-                     ws.ws_col > 0 ? ws.ws_col : 80, ws.ws_row > 0 ? ws.ws_row : 24);
-    if (args != NULL) {
-        int first = 1;
-        for (int i = 0; args[i] != NULL && i < 16; i++) {
-            size_t al = strlen(args[i]);
-            if (n + (int)(al * 2) + 4 >= (int)sizeof(msg))
-                break;
-            msg[n++] = first ? ' ' : ',';
-            first = 0;
-            for (size_t k = 0; k < al; k++) {
-                unsigned char c = (unsigned char)args[i][k];
-                msg[n++] = hx[c >> 4];
-                msg[n++] = hx[c & 15];
-            }
-        }
-    }
-    msg[n++] = '\n';
-    msg[n] = '\0';
-    if (send_all(fd, msg, (size_t)n) != 0) {
+    size_t cap = SESS_NAME_MAX + 64;
+    for (int i = 0; args != NULL && args[i] != NULL; i++)
+        cap += strlen(args[i]) * 2 + 1;
+    char *msg = malloc(cap);
+    if (msg == NULL) {
         close(fd);
         return 1;
     }
+    static const char hx[] = "0123456789abcdef";
+    size_t n = (size_t)snprintf(msg, cap, "ATTACH %s %d %d", name, ws.ws_col, ws.ws_row);
+    for (int i = 0; args != NULL && args[i] != NULL; i++) {
+        msg[n++] = i == 0 ? ' ' : ',';
+        for (const char *p = args[i]; *p != '\0'; p++) {
+            unsigned char c = (unsigned char)*p;
+            msg[n++] = hx[c >> 4];
+            msg[n++] = hx[c & 15];
+        }
+    }
+    msg[n++] = '\n';
+    /* Servern svarar även när den avvisar ett för långt kommando. */
+    signal(SIGPIPE, SIG_IGN);
+    (void)send_all(fd, msg, n);
+    free(msg);
     /* Läs OK-raden. */
-    char ok[32];
+    char ok[64];
     size_t ol = 0;
     while (ol + 1 < sizeof(ok)) {
         char ch;
         ssize_t r = read(fd, &ch, 1);
-        if (r <= 0) {
-            if (r < 0 && errno == EINTR)
-                continue;
-            close(fd);
-            return 1;
-        }
-        if (ch == '\n')
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0 || ch == '\n')
             break;
         ok[ol++] = ch;
     }
     ok[ol] = '\0';
     if (strncmp(ok, "OK", 2) != 0) {
+        fprintf(stderr, "%s: %s: %s\n", LIGHTTERM_NAME, name,
+                strncmp(ok, "ERR ", 4) == 0 ? ok + 4 : "no answer from the session server");
         close(fd);
         return 1;
     }
@@ -1530,10 +1931,18 @@ session_bridge_args(const char *name, char *const args[])
     int stdin_open = 1;
     /* Tangentbord och utdata får aldrig vänta på varandra: servern slutar läsa
      * när programmet inte tar emot, och då måste utdata ändå kunna passera. */
-    signal(SIGPIPE, SIG_IGN);
     char up[65536];
     size_t up_len = 0;
     for (;;) {
+        if (g_winch) {
+            g_winch = 0;
+            struct winsize now;
+            if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &now) == 0 &&
+                (now.ws_col != ws.ws_col || now.ws_row != ws.ws_row)) {
+                ws = now;
+                session_send_size(name, ws.ws_col, ws.ws_row);
+            }
+        }
         struct pollfd pf[2];
         int pn = 0;
         int i_stdin = -1, i_srv = -1;

@@ -496,6 +496,9 @@ term_reset(Term *t)
     t->cursor_visible = 1;
     t->app_cursor = 0;
     t->app_keypad = 0;
+    t->kitty_flags = 0;
+    t->kitty_depth = 0;
+    t->modify_other_keys = 0;
     t->mouse_mode = 0;
     t->mouse_sgr = 0;
     t->bracketed_paste = 0;
@@ -776,6 +779,8 @@ static void
 scroll_up_region(Term *t, int top, int bottom, int n)
 {
     if (top == 0 && bottom == t->rows - 1) {
+        if (n > t->rows)
+            n = t->rows; /* fler rader är redan tomma */
         for (int k = 0; k < n; k++)
             scroll_full_up(t);
     } else {
@@ -867,6 +872,8 @@ erase_display(Term *t, int mode)
     } else if (mode == 2) {
         for (int y = 0; y < t->rows; y++)
             erase_cells(t, y, 0, t->cols - 1);
+        if (!t->in_alt)
+            lt_image_erase(t, (long)t->main_buf.count - t->rows);
     }
 }
 
@@ -3120,6 +3127,7 @@ term_feed(Term *t, const char *data, size_t len)
 {
     if (len == 0)
         return;
+    t->feeding = 1;
     size_t i = 0;
     while (i < len) {
         unsigned char b = (unsigned char)data[i];
@@ -3164,6 +3172,7 @@ term_feed(Term *t, const char *data, size_t len)
         feed_byte(t, b);
         i++;
     }
+    t->feeding = 0;
     t->dirty = 1;
 }
 

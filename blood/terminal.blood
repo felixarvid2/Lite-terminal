@@ -55,6 +55,7 @@ priv enum Event {
     Bell
     Sync
     Shift(u64)
+    Erase(u64)
     Title(str)
     Directory(str)
     Link { slot: u8, uri: str }

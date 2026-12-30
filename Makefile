@@ -302,7 +302,7 @@ asan: build/lightterm-asan
 build/lightterm-asan: $(SRC) src/lightterm.h src/edition.h src/ui.h | build
 	$(CC) $(CPPFLAGS) $(WARNINGS) -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -o $@ $(SRC) $(LDLIBS)
 
-# Röktest under Xvfb (hoppar över om Xvfb eller xdotool saknas)
+# Röktest under Xvfb. Kräver Xvfb och xdotool.
 smoke: $(BIN) build/lightterm-asan
 	BIN=$(abspath $(BIN)) ASAN_BIN=$(abspath build/lightterm-asan) bash tests/smoke.sh
 

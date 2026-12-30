@@ -103,6 +103,10 @@ int i18n_is_sv(void);
 #define SESS_MAX_MEMBERS 32
 #define SESS_LAYOUT_MAX (64u * 1024u)
 int session_ensure_server(void);
+int lt_peer_is_self(int fd);
+char *lt_ipc_read(int fd, size_t *len);
+char **lt_ipc_args(char *msg, size_t len);
+char **session_bridge_argv(const char *self, const char *name, char *const cmd[]);
 void session_server_run(void);
 int session_bridge(const char *name);
 int session_bridge_args(const char *name, char *const args[]);
@@ -336,6 +340,8 @@ typedef struct Term {
     /* Inline-bilder (Sixel och Kitty) */
     TermImage *images;
     size_t image_bytes;
+    int image_count;
+    int feeding; /* i term_feed: utdata till programmet är svar, inte tangenter */
     int next_image_id;
 
     /* Strängbuffert för DCS/APC (Sixel, Kitty, DECRQSS m.m.) */
@@ -421,6 +427,7 @@ typedef struct {
     char *nlow;
     regex_t *re;
     int regex;
+    int case_sens;
 } LtPat;
 int lt_pat_prepare(LtPat *pt, const char *needle, int case_sens, int regex);
 void lt_pat_free(LtPat *pt);

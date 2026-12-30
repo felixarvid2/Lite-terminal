@@ -2933,53 +2933,21 @@ accept_client(App *app)
     int c = accept(app->listen_fd, NULL, NULL);
     if (c < 0)
         return;
-    int fl = fcntl(c, F_GETFL, 0);
-    if (fl >= 0)
-        fcntl(c, F_SETFL, fl | O_NONBLOCK);
-    char data[8192];
-    size_t len = 0;
-    for (int tries = 0; tries < 100 && len < sizeof(data) - 1; tries++) {
-        ssize_t n = read(c, data + len, sizeof(data) - 1 - len);
-        if (n > 0) {
-            len += (size_t)n;
-            continue;
-        }
-        if (n == 0)
-            break;
-        if (errno == EINTR)
-            continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            struct pollfd pfd;
-            pfd.fd = c;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-            if (poll(&pfd, 1, 100) <= 0)
-                break;
-            continue;
-        }
-        break;
-    }
+    fcntl(c, F_SETFD, FD_CLOEXEC);
+    size_t len;
+    char *msg = lt_ipc_read(c, &len);
     close(c);
-    if (len == 0)
+    if (msg == NULL)
         return;
-    data[len] = '\0';
-    size_t pos = 0;
-    const char *cwd = data;
-    pos = strlen(cwd) + 1;
-    if (pos > len)
-        return;
-    if (strcmp(cwd, LIGHTTERM_TOGGLE_MSG) == 0) {
+    if (strcmp(msg, LIGHTTERM_TOGGLE_MSG) == 0) {
         toggle_window(app);
-        return;
+    } else {
+        char **args = lt_ipc_args(msg, len);
+        if (args != NULL)
+            ui_window_new(app, msg[0] != '\0' ? msg : NULL, args[0] != NULL ? args : NULL);
+        free(args);
     }
-    char *argv[64];
-    int argc = 0;
-    while (pos < len && data[pos] != '\0' && argc < 63) {
-        argv[argc++] = data + pos;
-        pos += strlen(data + pos) + 1;
-    }
-    argv[argc] = NULL;
-    ui_window_new(app, cwd[0] != '\0' ? cwd : NULL, argc > 0 ? argv : NULL);
+    free(msg);
 }
 
 /* Asynkrona X-fel (t.ex. ett fönster som redan stängts) ska inte avsluta programmet. */

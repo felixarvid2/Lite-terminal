@@ -1,9 +1,11 @@
 /* Enhetstester för terminalkärnan (term.c). Byggs och körs av "make test". */
 #include "lightterm.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -784,6 +786,19 @@ test_editor_links(void)
     CHECK(strcmp(lt_editor_choice("cfg"), "cfg") == 0);
     CHECK(lt_editor_choice("") == NULL);
     unlink(tmpl);
+
+    /* Ett filnamn får inte kunna tolkas som en flagga eller ett kommando. */
+    char dir[] = "/tmp/lt-edit-dir-XXXXXX", old[4096];
+    CHECK(mkdtemp(dir) != NULL && getcwd(old, sizeof(old)) != NULL && chdir(dir) == 0);
+    const char *evil = "+!id";
+    fd = open(evil, O_CREAT | O_WRONLY, 0600);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(lt_link_edit_target("+!id:1", path, sizeof(path), &line, &col) == 1);
+    CHECK(strcmp(path, "./+!id") == 0);
+    unlink(evil);
+    CHECK(chdir(old) == 0);
+    rmdir(dir);
 }
 
 
@@ -1029,6 +1044,116 @@ test_underline_queries(void)
     term_free(&t);
 }
 
+static double
+cpu_seconds(void)
+{
+    return (double)clock() / CLOCKS_PER_SEC;
+}
+
+/* Fientlig utdata får kosta minne och tid bara upp till en gräns. */
+static void
+test_output_limits(void)
+{
+    Term t;
+    term_init(&t, 80, 24, 1000);
+    double t0 = cpu_seconds();
+    for (int i = 0; i < 200; i++)
+        feed(&t, "\x1b[999999S");
+    CHECK(cpu_seconds() - t0 < 1.0);
+    CHECK(term_hist_lines(&t) <= 1000);
+    feed(&t, "\x1b[3J\x1b[2J\x1b[Hrad1\x1b[2Hrad2\x1b[S");
+    CHECK(term_line(&t, term_line_count(&t) - 24)[3].ch == '2');
+    term_free(&t);
+
+    /* Tusentals frågor utan att programmet läser svaren. */
+    term_init(&t, 80, 24, 100);
+    for (int i = 0; i < 400000; i++)
+        term_feed(&t, "\x1b[c", 3);
+    CHECK(t.out_len > 0 && t.out_len <= 1100000);
+    int full = t.out_len;
+    term_paste(&t, "klistrat", 8); /* användarens inmatning släpps alltid fram */
+    CHECK(t.out_len == full + 8);
+    term_free(&t);
+
+    term_init(&t, 80, 24, 100);
+    t0 = cpu_seconds();
+    for (int i = 0; i < 20000; i++)
+        feed(&t, "\x1bPq#1~\x1b\\");
+    CHECK(term_image_count(&t) <= 1024);
+    CHECK(cpu_seconds() - t0 < 5.0);
+    feed(&t, "\x1b[2J");
+    CHECK(term_image_count(&t) == 0);
+    CHECK(term_image_bytes(&t) == 0);
+    feed(&t, "\x1bPq#1~\x1b\\");
+    CHECK(term_image_count(&t) == 1);
+    /* En skärm utan bilder i den alternativa bufferten rör inte huvudbilden. */
+    feed(&t, "\x1b[?1049h\x1b[2J\x1b[?1049l");
+    CHECK(term_image_count(&t) == 1);
+    term_free(&t);
+
+    /* En rad som målar över sig själv om och om igen. */
+    enum { REP = 20000 };
+    char *six = malloc(REP * 7 + 1);
+    if (six == NULL)
+        abort();
+    for (int i = 0; i < REP; i++)
+        memcpy(six + i * 7, "!4095~$", 7);
+    int w = 0, h = 0;
+    unsigned char *rgba = NULL;
+    t0 = cpu_seconds();
+    (void)lt_image_decode_sixel(six, REP * 7, &w, &h, &rgba, 0);
+    CHECK(cpu_seconds() - t0 < 1.0);
+    free(rgba);
+    free(six);
+    /* Bilden får vara lika bred som raden: nästa band ska ändå ritas. */
+    const char *full_rows = "\"1;1;10;18#1!10~-!10~-!10~";
+    rgba = NULL;
+    CHECK(lt_image_decode_sixel(full_rows, strlen(full_rows), &w, &h, &rgba, 0) == 1);
+    CHECK(w == 10 && h == 18 && rgba != NULL && rgba[(17 * 10 + 9) * 4 + 3] == 255);
+    free(rgba);
+}
+
+static void
+test_reset_keyboard(void)
+{
+    Term t;
+    term_init(&t, 20, 4, 10);
+    feed(&t, "\x1b[>1u\x1b[>4;2m");
+    CHECK(t.kitty_flags == 1 && t.modify_other_keys == 2);
+    feed(&t, "\x1b" "c");
+    CHECK(t.kitty_flags == 0 && t.modify_other_keys == 0);
+    feed(&t, "\x1b[<u");
+    CHECK(t.kitty_flags == 0);
+    term_free(&t);
+}
+
+static void
+test_search_case(void)
+{
+    Term t;
+    term_init(&t, 40, 4, 10);
+    feed(&t, "hello Hello HELLO");
+    const char *words[] = {"hello", "Hello", "HELLO"};
+    for (int i = 0; i < 3; i++) {
+        for (int cs = 0; cs < 2; cs++) {
+            LtPat p;
+            int n = 0, col = 0, c0 = 0, c1 = 0;
+            long line = 0, ol = 0;
+            CHECK(lt_pat_prepare(&p, words[i], cs, 0) == 0);
+            while (n < 10 && lt_search_find(&t, &p, line, col, 1, &ol, &c0, &c1)) {
+                if (ol < line || (ol == line && c0 < col))
+                    break;
+                n++;
+                line = ol;
+                col = c0 + 1;
+            }
+            CHECK(n == (cs ? 1 : 3));
+            lt_pat_free(&p);
+        }
+    }
+    term_free(&t);
+}
+
 int
 main(void)
 {
@@ -1060,6 +1185,9 @@ main(void)
     test_tab_layout();
     test_notifications();
     test_underline_queries();
+    test_output_limits();
+    test_reset_keyboard();
+    test_search_case();
     if (g_fail > 0) {
         fprintf(stderr, "%d av %d kontroller misslyckades\n", g_fail, g_run);
         return 1;

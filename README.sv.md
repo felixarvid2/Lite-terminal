@@ -183,8 +183,8 @@ tolkaren med flera frön. `make security-wayland` kontrollerar att OSC 52 är
 avstängt som standard, att länkar når `xdg-open` som ett enda argument utan
 skal och att en djupt nästlad sessionsfil inte kan krascha appen.
 
-Röktestet startar en egen Xvfb på display `:77` och hoppar över kontrollerna
-om `Xvfb` eller `xdotool` saknas. `make smoke-wayland` behöver ingen skärm: det
+Röktestet startar en egen Xvfb på display `:77` och misslyckas om `Xvfb` eller
+`xdotool` saknas. `make smoke-wayland` behöver ingen skärm: det
 startar en liten inbyggd kompositor (`tests/wl_harness.c`) och kontrollerar
 skrivning, delning, flikar, sökning, överlägg, menyer, urklipp i båda riktningar,
 inklistringsdialog, omskalning, markörkopiering, primärval, dragning av

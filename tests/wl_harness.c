@@ -711,11 +711,30 @@ offer_accept(struct wl_client *client, struct wl_resource *res, uint32_t serial,
     (void)mime;
 }
 
+/* Som en riktig kompositor: en ny markering skickas även till klienten som äger
+ * den, och läses det erbjudandet går frågan tillbaka till ägaren. */
+static struct wl_resource *g_own_offer;
+static struct wl_resource *g_own_prim_offer;
+
+static void
+own_offer_destroy_cb(struct wl_resource *res)
+{
+    if (g_own_offer == res)
+        g_own_offer = NULL;
+    if (g_own_prim_offer == res)
+        g_own_prim_offer = NULL;
+}
+
 static void
 offer_receive(struct wl_client *client, struct wl_resource *res, const char *mime, int32_t fd)
 {
     (void)client;
-    (void)mime;
+    if (res == g_own_offer) {
+        if (g_source_res != NULL)
+            wl_data_source_send_send(g_source_res, mime, fd);
+        close(fd);
+        return;
+    }
     const char *t = res == g_drag_offer_res ? (g_drag_data != NULL ? g_drag_data : "") :
                                               (g_ext_clip != NULL ? g_ext_clip : "");
     size_t len = strlen(t), off = 0;
@@ -807,6 +826,16 @@ device_set_selection(struct wl_client *client, struct wl_resource *res,
     (void)res;
     (void)serial;
     g_source_res = source;
+    if (source == NULL || g_device_res == NULL)
+        return;
+    struct wl_resource *offer = wl_resource_create(client, &wl_data_offer_interface, 3, 0);
+    if (offer == NULL)
+        return;
+    wl_resource_set_implementation(offer, &offer_impl, NULL, own_offer_destroy_cb);
+    g_own_offer = offer;
+    wl_data_device_send_data_offer(g_device_res, offer);
+    wl_data_offer_send_offer(offer, "text/plain;charset=utf-8");
+    wl_data_device_send_selection(g_device_res, offer);
 }
 
 static void
@@ -1107,8 +1136,12 @@ static void
 ps_offer_receive(struct wl_client *c, struct wl_resource *r, const char *mime, int32_t fd)
 {
     (void)c;
-    (void)r;
-    (void)mime;
+    if (r == g_own_prim_offer) {
+        if (g_prim_source_res != NULL)
+            zwp_primary_selection_source_v1_send_send(g_prim_source_res, mime, fd);
+        close(fd);
+        return;
+    }
     const char *t = g_ext_prim != NULL ? g_ext_prim : "";
     size_t len = strlen(t), off = 0;
     while (off < len) {
@@ -1143,10 +1176,20 @@ static void
 ps_device_set_selection(struct wl_client *c, struct wl_resource *r, struct wl_resource *source,
                         uint32_t serial)
 {
-    (void)c;
     (void)r;
     (void)serial;
     g_prim_source_res = source;
+    if (source == NULL || g_prim_device_res == NULL)
+        return;
+    struct wl_resource *offer =
+        wl_resource_create(c, &zwp_primary_selection_offer_v1_interface, 1, 0);
+    if (offer == NULL)
+        return;
+    wl_resource_set_implementation(offer, &ps_offer_impl, NULL, own_offer_destroy_cb);
+    g_own_prim_offer = offer;
+    zwp_primary_selection_device_v1_send_data_offer(g_prim_device_res, offer);
+    zwp_primary_selection_offer_v1_send_offer(offer, "text/plain;charset=utf-8");
+    zwp_primary_selection_device_v1_send_selection(g_prim_device_res, offer);
 }
 
 static const struct zwp_primary_selection_device_v1_interface ps_device_impl = {
@@ -1282,6 +1325,8 @@ do_pclip(const char *text)
         wl_resource_destroy(g_prim_offer_res);
         g_prim_offer_res = NULL;
     }
+    if (g_prim_source_res != NULL)
+        zwp_primary_selection_source_v1_send_cancelled(g_prim_source_res);
     struct wl_client *client = wl_resource_get_client(g_prim_device_res);
     struct wl_resource *offer = wl_resource_create(client,
                                                    &zwp_primary_selection_offer_v1_interface,
@@ -1604,6 +1649,8 @@ do_clip(const char *text)
         wl_resource_destroy(g_offer_res);
         g_offer_res = NULL;
     }
+    if (g_source_res != NULL)
+        wl_data_source_send_cancelled(g_source_res);
     struct wl_client *client = wl_resource_get_client(g_device_res);
     struct wl_resource *offer = wl_resource_create(client, &wl_data_offer_interface, 3, 0);
     if (offer == NULL) {
