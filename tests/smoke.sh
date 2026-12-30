@@ -245,6 +245,47 @@ fi
 kill -9 "$PID" 2>/dev/null
 wait "$PID" 2>/dev/null
 
+# 6b. Skal som avslutas under en maximerad panel eller ett öppet namnfält.
+# Felen är läsningar och skrivningar i frigjort minne, så ASan-bygget används.
+asan_exit_case() {
+    # $1 = namn, $2 = tangenter före avslutet, resten = kommando
+    local name=$1 keys=$2 key alive=0
+    shift 2
+    ASAN_OPTIONS=detect_leaks=0 "$ASAN_BIN" --no-restore "$@" >/dev/null 2>"$TMP/exit.err" &
+    PID=$!
+    if WID=$(wait_window 40); then
+        sleep 0.5
+        xdotool windowfocus --sync "$WID" 2>/dev/null || true
+        for key in $keys; do
+            xdotool key --clearmodifiers "$key"
+            sleep 0.5
+        done
+        if [ "$name" = "maximerad panel" ]; then
+            xdotool type --delay 20 "exit"
+            xdotool key Return
+            sleep 0.8
+        else
+            sleep 2.2
+        fi
+        xdotool type --delay 20 "a"
+        xdotool key Return
+        sleep 0.4
+        kill -0 "$PID" 2>/dev/null && alive=1
+    fi
+    if [ "$alive" = 1 ] && ! grep -qE 'AddressSanitizer|runtime error' "$TMP/exit.err"; then
+        pass "X11: skal avslutas under $name"
+    else
+        fail "X11: skal avslutas under $name"
+        sed -n '1,12p' "$TMP/exit.err" >&2
+    fi
+    kill -9 "$PID" 2>/dev/null
+    wait "$PID" 2>/dev/null
+}
+if [ -x "$ASAN_BIN" ]; then
+    asan_exit_case "maximerad panel" "ctrl+shift+r alt+shift+z" -e sh
+    asan_exit_case "namnbyte" "ctrl+shift+t alt+1 alt+shift+n" -e sh -c 'sleep 3.5'
+fi
+
 # 7. Beständiga sessioner i X11: nya flikar och paneler följer med efter stäng
 # och attach. Riktiga LightTerm-fönster mot Xvfb; servern äger alla panel-PTY:er.
 export XDG_STATE_HOME=$TMP/state

@@ -2219,7 +2219,12 @@ csi_dispatch(Term *t, unsigned char final)
         t->wrap_pending = 0;
         break;
     }
-    case 'J': erase_display(t, getp(t, 0, 0)); break;
+    case 'J':
+        if (getp(t, 0, 0) == 3)
+            term_clear_scrollback(t);
+        else
+            erase_display(t, getp(t, 0, 0));
+        break;
     case 'K': erase_line(t, getp(t, 0, 0)); break;
     case 'L': insert_lines(t, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)); break;
     case 'M': delete_lines(t, getp(t, 0, 1) < 1 ? 1 : getp(t, 0, 1)); break;

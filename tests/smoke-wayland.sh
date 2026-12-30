@@ -583,6 +583,36 @@ if [ "$RN" != "min" ]; then
     fail "rename: väntade fliknamnet 'min', fick '$RN'"
 fi
 
+# 25b. Skal som avslutas under en maximerad panel eller ett öppet namnfält.
+# Felen är läsningar och skrivningar i frigjort minne, så ASan-bygget används
+# när det finns. Läckkontrollen är av: fontconfig behåller minne vid avslut.
+PLAIN_APP=$APP
+APP=${ASAN_BIN:-$APP}
+export ASAN_OPTIONS=detect_leaks=0
+start_case maxexit 3800 -e sh
+sleep 1.0
+send 'combo 5 19'
+sleep 0.5
+send 'combo 9 44'
+sleep 0.3
+send 'type exit' 'key 28 1 0' 'key 28 0 0'
+sleep 0.6
+send 'type echo kvar' 'key 28 1 0' 'key 28 0 0'
+finish_case
+
+start_case renameexit 5200 -e sh -c 'sleep 3'
+sleep 1.0
+send 'combo 5 20'
+sleep 0.4
+send 'combo 8 2'
+sleep 0.3
+send 'combo 9 49'
+sleep 1.8
+send 'type nytt' 'key 28 1 0' 'key 28 0 0'
+finish_case
+APP=$PLAIN_APP
+unset ASAN_OPTIONS
+
 # 26. Stängningsbekräftelse: Esc avbryter, Retur stänger.
 start_case closeconfirm 2600 -e sh
 sleep 1.0

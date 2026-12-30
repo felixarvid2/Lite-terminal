@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static const char *
@@ -19,11 +20,44 @@ base_name(const char *p)
     return s != NULL ? s + 1 : p;
 }
 
+/* Startprogrammet installeras även som lightterm-wayland. En kopia av det egna
+ * programmet är ingen bakände: att köra den skulle bara börja om från början. */
+static int
+is_launcher(const char *path)
+{
+    struct stat a, b;
+    if (stat("/proc/self/exe", &a) != 0 || stat(path, &b) != 0)
+        return 0;
+    if (a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+        return 1;
+    if (a.st_size != b.st_size)
+        return 0;
+    FILE *fa = fopen("/proc/self/exe", "rb");
+    FILE *fb = fopen(path, "rb");
+    int same = fa != NULL && fb != NULL;
+    while (same) {
+        char ba[4096], bb[4096];
+        size_t na = fread(ba, 1, sizeof(ba), fa);
+        size_t nb = fread(bb, 1, sizeof(bb), fb);
+        if (na != nb || memcmp(ba, bb, na) != 0 || ferror(fa) || ferror(fb))
+            same = 0;
+        else if (na == 0)
+            break;
+    }
+    if (fa != NULL)
+        fclose(fa);
+    if (fb != NULL)
+        fclose(fb);
+    return same;
+}
+
 static int
 try_exec(const char *dir, const char *name, char **argv)
 {
     char path[2048];
     snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (is_launcher(path))
+        return ENOENT;
     execv(path, argv);
     return errno;
 }

@@ -32,6 +32,12 @@
 #define SESS_MSG_MAX 1024
 #define SESS_RES_MAX 32
 #define SESS_LAYOUT_CHUNK 300
+/* Flödeskontroll: programmet pausas när en klient ligger så här långt efter,
+ * och klienten när så här mycket inmatning väntar på programmet. */
+#define SESS_OUT_HIGH (256u * 1024u)
+#define SESS_IN_HIGH (64u * 1024u)
+/* En klient som inte läst alls på så här länge får inte hejda de andra. */
+#define SESS_STALL_MS 5000
 
 typedef struct Sess {
     int used;
@@ -42,8 +48,9 @@ typedef struct Sess {
     int cols, rows;
     char *log;
     size_t log_len, log_cap;
-    int clients[16];
-    int nclients;
+    unsigned long long out_total; /* loggens slutposition i utdataströmmen */
+    char *in;                     /* inmatning som programmet inte tagit emot än */
+    size_t in_len, in_cap;
 } Sess;
 
 typedef struct Layout {
@@ -72,7 +79,21 @@ typedef struct Conn {
     char *lay_buf;
     size_t lay_len, lay_cap;
     int lay_err;
+    /* Utdata: nästa position i sessionens ström och senaste framsteg. */
+    unsigned long long pos;
+    long long progress_ms;
+    /* Resten av strömmen när sessionen har avslutats. */
+    char *tail;
+    size_t tail_len, tail_off;
 } Conn;
+
+static long long
+mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static void
 session_socket(char *buf, size_t sz)
@@ -476,14 +497,18 @@ sess_spawn(Sess *s, int cols, int rows, char *const cmdargs[], const char *cwd)
 }
 
 static void
-sess_remove(Sess *sessions, int idx)
+sess_remove(Sess *sessions, Conn *conns, int nconns, int idx)
 {
     Sess *s = &sessions[idx];
     if (!s->used)
         return;
-    for (int i = 0; i < s->nclients; i++)
-        shutdown(s->clients[i], SHUT_RDWR);
-    s->nclients = 0;
+    for (int i = 0; i < nconns; i++) {
+        if (conns[i].attached == idx) {
+            shutdown(conns[i].fd, SHUT_RDWR);
+            conns[i].attached = -1;
+            conns[i].want_close = 1;
+        }
+    }
     if (s->master >= 0)
         close(s->master);
     s->master = -1;
@@ -493,27 +518,137 @@ sess_remove(Sess *sessions, int idx)
         waitpid(s->pid, NULL, WNOHANG);
     }
     free(s->log);
+    free(s->in);
     memset(s, 0, sizeof(*s));
     s->master = -1;
 }
 
+/* Skickar så mycket som klienten tar emot. Resten väntar på POLLOUT. */
 static void
-sess_broadcast(Sess *s, const char *data, size_t len)
+conn_pump(Conn *c, const Sess *s)
 {
-    for (int i = 0; i < s->nclients; ) {
-        ssize_t n = write(s->clients[i], data, len);
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            /* Långsam klient: hoppa över denna bit, behåll anslutningen. */
-            i++;
-            continue;
+    if (c->want_close)
+        return;
+    for (int rounds = 0; rounds < 16; rounds++) {
+        const char *data;
+        size_t len;
+        if (c->tail != NULL) {
+            data = c->tail + c->tail_off;
+            len = c->tail_len - c->tail_off;
+            if (len == 0) {
+                c->want_close = 1;
+                return;
+            }
+        } else {
+            unsigned long long first = s->out_total - s->log_len;
+            if (c->pos < first)
+                c->pos = first;
+            len = (size_t)(s->out_total - c->pos);
+            data = s->log + (c->pos - first);
+            if (len == 0)
+                return;
         }
-        if (n <= 0 && n < 0 && errno != EINTR) {
-            close(s->clients[i]);
-            s->clients[i] = s->clients[--s->nclients];
+        if (len > 65536)
+            len = 65536;
+        ssize_t n = write(c->fd, data, len);
+        if (n < 0 && errno == EINTR)
             continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;
+        if (n <= 0) {
+            c->want_close = 1;
+            return;
         }
-        i++;
+        if (c->tail != NULL)
+            c->tail_off += (size_t)n;
+        else
+            c->pos += (size_t)n;
+        c->progress_ms = mono_ms();
     }
+}
+
+/* Sant om sessionens program ska vänta på en klient som ligger efter. */
+static int
+sess_paused(const Sess *s, int idx, const Conn *conns, int nconns, long long now)
+{
+    int current = 0, stalled = 0;
+    for (int i = 0; i < nconns; i++) {
+        const Conn *c = &conns[i];
+        if (c->attached != idx || c->want_close)
+            continue;
+        if (s->out_total - c->pos < SESS_OUT_HIGH)
+            current = 1;
+        else if (now - c->progress_ms < SESS_STALL_MS)
+            return 1;
+        else
+            stalled = 1;
+    }
+    return stalled && !current;
+}
+
+/* Skalet är avslutat: låt klienterna läsa klart och ta bort sessionen. */
+static void
+sess_finish(Sess *sessions, Conn *conns, int nconns, int idx)
+{
+    Sess *s = &sessions[idx];
+    for (int i = 0; i < nconns; i++) {
+        Conn *c = &conns[i];
+        if (c->attached != idx || c->want_close)
+            continue;
+        conn_pump(c, s);
+        size_t left = (size_t)(s->out_total - c->pos);
+        if (c->want_close || left == 0)
+            continue;
+        c->tail = malloc(left);
+        if (c->tail == NULL)
+            continue;
+        memcpy(c->tail, s->log + (s->log_len - left), left);
+        c->tail_len = left;
+        c->tail_off = 0;
+        c->attached = -1;
+    }
+    sess_remove(sessions, conns, nconns, idx);
+}
+
+/* Skriver köad inmatning till programmet. Resten väntar på POLLOUT. */
+static void
+sess_flush_input(Sess *s)
+{
+    size_t off = 0;
+    while (off < s->in_len) {
+        ssize_t n = write(s->master, s->in + off, s->in_len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+            off = s->in_len; /* ingen läser längre */
+        break;
+    }
+    if (off > 0) {
+        s->in_len -= off;
+        memmove(s->in, s->in + off, s->in_len);
+    }
+}
+
+static void
+sess_input(Sess *s, const char *data, size_t len)
+{
+    if (s->in_len + len > s->in_cap) {
+        size_t ncap = s->in_cap == 0 ? 4096 : s->in_cap;
+        while (ncap < s->in_len + len)
+            ncap *= 2;
+        char *nb = realloc(s->in, ncap);
+        if (nb == NULL)
+            return;
+        s->in = nb;
+        s->in_cap = ncap;
+    }
+    memcpy(s->in + s->in_len, data, len);
+    s->in_len += len;
+    sess_flush_input(s);
 }
 
 static void
@@ -542,25 +677,25 @@ sess_log_append(Sess *s, const char *data, size_t len)
     }
     memcpy(s->log + s->log_len, data, len);
     s->log_len += len;
+    s->out_total += len;
     s->log[s->log_len] = '\0';
 }
 
+/* Tar bort stängda anslutningar. */
 static void
-client_drop(Conn *conns, int *nconns, int idx, Sess *sessions)
+conns_sweep(Conn *conns, int *nconns)
 {
-    Conn *c = &conns[idx];
-    if (c->attached >= 0 && c->attached < SESS_MAX && sessions[c->attached].used) {
-        Sess *s = &sessions[c->attached];
-        for (int i = 0; i < s->nclients; i++) {
-            if (s->clients[i] == c->fd) {
-                s->clients[i] = s->clients[--s->nclients];
-                break;
-            }
+    for (int i = 0; i < *nconns; ) {
+        Conn *c = &conns[i];
+        if (!c->want_close) {
+            i++;
+            continue;
         }
+        close(c->fd);
+        free(c->lay_buf);
+        free(c->tail);
+        *c = conns[--(*nconns)];
     }
-    close(c->fd);
-    free(c->lay_buf);
-    *c = conns[--(*nconns)];
 }
 
 static int
@@ -768,6 +903,8 @@ session_server_run(void)
         int ptype[SESS_MAX * 4 + SESS_MAX + 1];
         int pidx[SESS_MAX * 4 + SESS_MAX + 1];
         int pn = 0;
+        long long now = mono_ms();
+        conns_sweep(conns, &nconns);
         pfds[pn].fd = lfd;
         pfds[pn].events = POLLIN;
         pfds[pn].revents = 0;
@@ -775,10 +912,23 @@ session_server_run(void)
         pidx[pn] = 0;
         pn++;
         for (int i = 0; i < nconns; i++) {
-            if (conns[i].want_close)
-                continue;
-            pfds[pn].fd = conns[i].fd;
-            pfds[pn].events = POLLIN;
+            Conn *c = &conns[i];
+            short ev = 0;
+            if (c->tail != NULL) {
+                ev = POLLOUT;
+            } else if (c->attached < 0) {
+                ev = POLLIN;
+            } else {
+                Sess *s = &sessions[c->attached];
+                if (s->in_len < SESS_IN_HIGH)
+                    ev |= POLLIN;
+                if (c->pos < s->out_total)
+                    ev |= POLLOUT;
+                else
+                    c->progress_ms = now;
+            }
+            pfds[pn].fd = c->fd;
+            pfds[pn].events = ev;
             pfds[pn].revents = 0;
             ptype[pn] = 1;
             pidx[pn] = i;
@@ -787,8 +937,15 @@ session_server_run(void)
         for (int i = 0; i < SESS_MAX; i++) {
             if (!sessions[i].used || sessions[i].master < 0)
                 continue;
+            short ev = 0;
+            if (!sess_paused(&sessions[i], i, conns, nconns, now))
+                ev |= POLLIN;
+            if (sessions[i].in_len > 0)
+                ev |= POLLOUT;
+            if (ev == 0)
+                continue; /* annars skulle POLLHUP väcka oss hela tiden */
             pfds[pn].fd = sessions[i].master;
-            pfds[pn].events = POLLIN;
+            pfds[pn].events = ev;
             pfds[pn].revents = 0;
             ptype[pn] = 2;
             pidx[pn] = i;
@@ -812,12 +969,15 @@ session_server_run(void)
             for (int i = 0; i < SESS_MAX; i++) {
                 if (!sessions[i].used || sessions[i].pid <= 0)
                     continue;
+                /* Pausad: programmets sista utdata är inte läst än. */
+                if (sess_paused(&sessions[i], i, conns, nconns, now))
+                    continue;
                 int st;
                 if (waitpid(sessions[i].pid, &st, WNOHANG) == sessions[i].pid) {
                     char base[SESS_NAME_MAX];
                     snprintf(base, sizeof(base), "%s", sessions[i].base);
                     sessions[i].pid = 0;
-                    sess_remove(sessions, i);
+                    sess_finish(sessions, conns, nconns, i);
                     group_cleanup(sessions, layouts, base);
                     session_state_save(sessions, layouts);
                 }
@@ -869,24 +1029,23 @@ session_server_run(void)
                 if (ci >= nconns || conns[ci].want_close)
                     continue;
                 Conn *c = &conns[ci];
+                if (c->tail != NULL || (pfds[k].revents & POLLOUT) != 0)
+                    conn_pump(c, c->tail != NULL ? NULL : &sessions[c->attached]);
+                if (c->tail != NULL || c->want_close ||
+                    (pfds[k].revents & (POLLIN | POLLHUP | POLLERR)) == 0)
+                    continue;
                 char tmp[2048];
                 ssize_t n = read(c->fd, tmp, sizeof(tmp));
                 if (n <= 0) {
-                    if (n < 0 && (errno == EINTR))
+                    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
                         continue;
                     c->want_close = 1;
                     continue;
                 }
                 if (c->attached >= 0) {
                     Sess *s = &sessions[c->attached];
-                    if (s->used && s->master >= 0) {
-                        ssize_t off = 0;
-                        while (off < n) {
-                            ssize_t w = write(s->master, tmp + off, (size_t)(n - off));
-                            if (w > 0) off += w;
-                            else break;
-                        }
-                    }
+                    if (s->used && s->master >= 0)
+                        sess_input(s, tmp, (size_t)n);
                     continue;
                 }
                 if (c->len + (size_t)n >= sizeof(c->buf)) {
@@ -962,12 +1121,12 @@ session_server_run(void)
                             if (whole) {
                                 for (int i = 0; i < SESS_MAX; i++)
                                     if (sessions[i].used && strcmp(sessions[i].base, arg) == 0)
-                                        sess_remove(sessions, i);
+                                        sess_remove(sessions, conns, nconns, i);
                                 layout_remove(layouts, arg);
                             } else {
                                 char base[SESS_NAME_MAX];
                                 snprintf(base, sizeof(base), "%s", sessions[idx].base);
-                                sess_remove(sessions, idx);
+                                sess_remove(sessions, conns, nconns, idx);
                                 group_cleanup(sessions, layouts, base);
                             }
                             session_state_save(sessions, layouts);
@@ -995,7 +1154,6 @@ session_server_run(void)
                                         conns[j].want_close = 1;
                                     }
                                 }
-                                sessions[i].nclients = 0;
                             }
                             send_line(c->fd, "OK\n");
                         }
@@ -1201,11 +1359,11 @@ session_server_run(void)
                         if (created && s->used && s->cols > 0)
                             session_state_save(sessions, layouts);
                         send_line(c->fd, "OK\n");
-                        if (s->log_len > 0)
-                            send_all(c->fd, s->log, s->log_len);
-                        if (s->nclients < 16)
-                            s->clients[s->nclients++] = c->fd;
+                        /* Loggen spelas upp från början, i klientens takt. */
                         c->attached = idx;
+                        c->pos = s->out_total - s->log_len;
+                        c->progress_ms = mono_ms();
+                        conn_pump(c, s);
                     } else {
                         send_line(c->fd, "ERR unknown command\n");
                         c->want_close = 1;
@@ -1214,13 +1372,21 @@ session_server_run(void)
             } else if (ptype[k] == 2) {
                 int si = pidx[k];
                 Sess *s = &sessions[si];
+                if (!s->used || s->master < 0)
+                    continue; /* borttagen tidigare i samma varv */
+                if (s->in_len > 0)
+                    sess_flush_input(s);
+                if ((pfds[k].events & POLLIN) == 0)
+                    continue; /* pausad: läs inte förrän klienterna hunnit ikapp */
                 char buf[16384];
                 int rounds = 0, died = 0;
                 for (;;) {
                     ssize_t n = read(s->master, buf, sizeof(buf));
                     if (n > 0) {
                         sess_log_append(s, buf, (size_t)n);
-                        sess_broadcast(s, buf, (size_t)n);
+                        for (int i = 0; i < nconns; i++)
+                            if (conns[i].attached == si)
+                                conn_pump(&conns[i], s);
                         if (++rounds >= 4)
                             break;
                         continue;
@@ -1242,19 +1408,13 @@ session_server_run(void)
                     s->pid = 0;
                     char base[SESS_NAME_MAX];
                     snprintf(base, sizeof(base), "%s", s->base);
-                    sess_remove(sessions, si);
+                    sess_finish(sessions, conns, nconns, si);
                     group_cleanup(sessions, layouts, base);
                     session_state_save(sessions, layouts);
                 }
             }
         }
-        /* Ta bort stängda anslutningar. */
-        for (int i = 0; i < nconns; ) {
-            if (conns[i].want_close)
-                client_drop(conns, &nconns, i, sessions);
-            else
-                i++;
-        }
+        conns_sweep(conns, &nconns);
         if (had_activity && nconns == 0) {
             int any = 0;
             for (int i = 0; i < SESS_MAX; i++)
@@ -1273,7 +1433,7 @@ session_server_run(void)
                 left = 1;
         for (int i = 0; i < SESS_MAX; i++)
             if (sessions[i].used)
-                sess_remove(sessions, i);
+                sess_remove(sessions, conns, nconns, i);
         /* Skriv aldrig över sparat tillstånd vid oväntad avslutning eller
          * när en annan server tagit över socketen. Bara en normal tom
          * avslutning får rensa filen. */
@@ -1284,6 +1444,7 @@ session_server_run(void)
     for (int i = 0; i < nconns; i++) {
         close(conns[i].fd);
         free(conns[i].lay_buf);
+        free(conns[i].tail);
     }
     free(conns);
     close(lfd);
@@ -1367,11 +1528,16 @@ session_bridge_args(const char *name, char *const args[])
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
     int kill_on_close = getenv("LIGHTTERM_SESSION_KILL_ON_CLOSE") != NULL;
     int stdin_open = 1;
+    /* Tangentbord och utdata får aldrig vänta på varandra: servern slutar läsa
+     * när programmet inte tar emot, och då måste utdata ändå kunna passera. */
+    signal(SIGPIPE, SIG_IGN);
+    char up[65536];
+    size_t up_len = 0;
     for (;;) {
         struct pollfd pf[2];
         int pn = 0;
         int i_stdin = -1, i_srv = -1;
-        if (stdin_open) {
+        if (stdin_open && up_len < sizeof(up)) {
             i_stdin = pn;
             pf[pn].fd = STDIN_FILENO;
             pf[pn].events = POLLIN;
@@ -1380,7 +1546,7 @@ session_bridge_args(const char *name, char *const args[])
         }
         i_srv = pn;
         pf[pn].fd = fd;
-        pf[pn].events = POLLIN;
+        pf[pn].events = (short)(up_len > 0 ? POLLIN | POLLOUT : POLLIN);
         pf[pn].revents = 0;
         pn++;
         int pr = poll(pf, (nfds_t)pn, 200);
@@ -1390,19 +1556,9 @@ session_bridge_args(const char *name, char *const args[])
             break;
         }
         if (i_stdin >= 0 && (pf[i_stdin].revents & (POLLIN | POLLHUP | POLLERR))) {
-            char buf[4096];
-            ssize_t r = read(STDIN_FILENO, buf, sizeof(buf));
+            ssize_t r = read(STDIN_FILENO, up + up_len, sizeof(up) - up_len);
             if (r > 0) {
-                size_t off = 0;
-                while (off < (size_t)r) {
-                    ssize_t w = write(fd, buf + off, (size_t)r - off);
-                    if (w > 0) off += (size_t)w;
-                    else if (w < 0 && errno != EAGAIN && errno != EINTR) break;
-                    if (w < 0 && errno == EAGAIN) {
-                        struct pollfd wp = {fd, POLLOUT, 0};
-                        poll(&wp, 1, 50);
-                    }
-                }
+                up_len += (size_t)r;
             } else {
                 stdin_open = 0;
                 if (kill_on_close) {
@@ -1419,9 +1575,19 @@ session_bridge_args(const char *name, char *const args[])
                 }
             }
         }
+        if (up_len > 0) {
+            ssize_t w = write(fd, up, up_len);
+            if (w > 0) {
+                up_len -= (size_t)w;
+                memmove(up, up + w, up_len);
+            } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                up_len = 0; /* sessionen är slut; läs klart utdata */
+            }
+        }
         if (pf[i_srv].revents & (POLLIN | POLLHUP | POLLERR)) {
             char buf[16384];
-            for (;;) {
+            /* Högst fyra block per varv så att Ctrl+C hinner fram. */
+            for (int rounds = 0; rounds < 4; rounds++) {
                 ssize_t r = read(fd, buf, sizeof(buf));
                 if (r > 0) {
                     if (send_all(STDOUT_FILENO, buf, (size_t)r) != 0)
@@ -1435,8 +1601,6 @@ session_bridge_args(const char *name, char *const args[])
                 goto done;
             }
         }
-        if (pf[i_srv].revents & POLLHUP)
-            break;
     }
 done:
     close(fd);

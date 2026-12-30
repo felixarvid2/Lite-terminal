@@ -146,6 +146,13 @@ build/wayland/session.o: src/session.c src/lightterm.h src/edition.h | build/way
 $(WL_BIN): $(WL_OBJ) | build
 	$(CC) $(CFLAGS) -Wl,--gc-sections -Wl,--as-needed -s -o $@ $(WL_OBJ) $(WL_LDLIBS)
 
+# Wayland-bygge med AddressSanitizer och UBSan för röktestet
+WL_ASAN := build/lightterm-wayland-asan
+WL_ASAN_SRC := $(patsubst build/wayland/wl_%.o,src/wayland/wl_%.c,$(filter build/wayland/wl_%.o,$(WL_OBJ))) \
+               $(patsubst build/wayland/%.o,src/%.c,$(filter-out build/wayland/wl_%.o %-protocol.o,$(WL_OBJ)))
+$(WL_ASAN): $(WL_ASAN_SRC) $(WL_PROTO_SRC) $(WL_PROTO_HDR) src/lightterm.h src/edition.h src/term_internal.h src/wayland/wl.h | build
+	$(CC) $(WL_CPPFLAGS) $(WARNINGS) -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -o $@ $(WL_ASAN_SRC) $(WL_PROTO_SRC) $(WL_LDLIBS)
+
 install-wayland: $(WL_BIN) $(LAUNCHER) data/lightterm.ti
 	install -Dm755 $(WL_BIN) $(DESTDIR)$(PREFIX)/bin/lightterm-backend-wayland
 	install -Dm755 $(LAUNCHER) $(DESTDIR)$(PREFIX)/bin/lightterm-wayland
@@ -197,8 +204,8 @@ build/wl_harness: tests/wl_harness.c build/xdg-shell-server-protocol.h build/way
 wl-harness: build/wl_harness
 
 # Röktest för Wayland-versionen med falsk kompositor (kräver ingen skärm)
-smoke-wayland: $(WL_BIN) build/wl_harness
-	BIN=$(abspath $(WL_BIN)) HARNESS=$(abspath build/wl_harness) bash tests/smoke-wayland.sh
+smoke-wayland: $(WL_BIN) $(WL_ASAN) build/wl_harness
+	BIN=$(abspath $(WL_BIN)) ASAN_BIN=$(abspath $(WL_ASAN)) HARNESS=$(abspath build/wl_harness) bash tests/smoke-wayland.sh
 
 # Säkerhetstester för Wayland-versionen med falsk kompositor
 security-wayland: $(WL_BIN) build/wl_harness
@@ -275,15 +282,20 @@ release-packages: deb deb-blood
 	bash tests/deb.sh $(VERSION) $(DEB_SUFFIX)
 
 # Enhetstester för terminalkärna, inställningar och översättning
-test: build/test_term build/test_config
+test: build/test_term build/test_config build/test_session $(LAUNCHER)
 	./build/test_term
 	./build/test_config
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./build/test_session
+	bash tests/launcher.sh $(abspath $(LAUNCHER))
 
 build/test_term: tests/test_term.c src/term.c src/term_host.c src/emoji.c src/image.c src/config.c src/i18n.c src/lightterm.h src/edition.h | build
 	$(CC) $(CPPFLAGS) -Isrc $(TEST_CFLAGS) -o $@ tests/test_term.c src/term.c src/term_host.c src/emoji.c src/image.c src/config.c src/i18n.c $(LDLIBS)
 
 build/test_config: tests/test_config.c src/config.c src/i18n.c src/lightterm.h src/edition.h | build
 	$(CC) $(CPPFLAGS) -Isrc $(TEST_CFLAGS) -o $@ tests/test_config.c src/config.c src/i18n.c $(LDLIBS)
+
+build/test_session: tests/test_session.c src/session.c src/lightterm.h src/edition.h | build
+	$(CC) $(CPPFLAGS) -Isrc $(WARNINGS) -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -o $@ tests/test_session.c src/session.c
 
 # Bygge med AddressSanitizer, LeakSanitizer och UBSan
 asan: build/lightterm-asan

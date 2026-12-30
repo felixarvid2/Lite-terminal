@@ -1218,6 +1218,12 @@ win_close_tab(Win *w, Tab *tab)
     if (w == NULL || tab == NULL)
         return;
     Tab *nxt = tab->next != NULL ? tab->next : tab->prev;
+    if (w->rename_tab == tab) {
+        /* Skalet avslutades medan fliken döptes om. */
+        w->rename_tab = NULL;
+        if (w->overlay == OV_RENAME)
+            w->overlay = OV_NONE;
+    }
     if (w->drag_term != NULL && w->drag_term->tab == tab) {
         w->drag = DRAG_NONE;
         w->drag_term = NULL;
@@ -1294,6 +1300,8 @@ terminal_close(Terminal *t)
         w->drag = DRAG_NONE;
         w->drag_pane = NULL;
     }
+    if (tab->max_pane == leaf)
+        tab->max_pane = NULL;
     term_free(&t->term);
     free(t);
     free(leaf);

@@ -335,6 +335,33 @@ test_scrollback_and_keys(void)
     term_free(&t);
 }
 
+/* "clear" skickar CSI H, CSI 2 J och CSI 3 J: även historiken ska bort. */
+static void
+test_clear_history(void)
+{
+    static const char *const seq[] = {"\x1b[H\x1b[2J\x1b[3J", "\x1b[3J", "\x1b[?3J",
+                                      "\x1b[?1049h\x1b[3J\x1b[?1049l"};
+    for (int i = 0; i < 4; i++) {
+        Term t;
+        int idx = 0;
+        term_init(&t, 20, 3, 50);
+        for (int n = 0; n < 30; n++)
+            feed(&t, "hemlig\r\n");
+        feed(&t, "a\r\nb\r\nkvar");
+        CHECK(term_hist_lines(&t) == 30);
+        feed(&t, seq[i]);
+        CHECK(term_hist_lines(&t) == 0);
+        CHECK(term_search_count(&t, "hemlig", 0, 0, 0, 0, &idx) == 0);
+        /* Bara CSI 2 J tömmer själva skärmen. */
+        CHECK(term_search_count(&t, "kvar", 0, 0, 0, 0, &idx) == (i == 0 ? 0 : 1));
+        /* Historiken ska växa som vanligt igen. */
+        for (int n = 0; n < 30; n++)
+            feed(&t, "ny\r\n");
+        CHECK(term_hist_lines(&t) >= 27);
+        term_free(&t);
+    }
+}
+
 static void
 test_selection(void)
 {
@@ -1016,6 +1043,7 @@ main(void)
     test_mouse();
     test_compat();
     test_scrollback_and_keys();
+    test_clear_history();
     test_selection();
     test_prompt_output();
     test_reflow();

@@ -1080,6 +1080,12 @@ wl_close_tab(WlWin *w, WlTab *tab)
     if (w == NULL || tab == NULL)
         return;
     WlTab *nxt = tab->next != NULL ? tab->next : tab->prev;
+    if (w->rename_tab == tab) {
+        /* Skalet avslutades medan fliken döptes om. */
+        w->rename_tab = NULL;
+        if (w->overlay == OV_RENAME)
+            w->overlay = OV_NONE;
+    }
     if (w->drag_term != NULL && w->drag_term->tab == tab) {
         w->drag = DRAG_NONE;
         w->drag_term = NULL;
@@ -1156,6 +1162,8 @@ wl_terminal_close(WlTerm *t)
         w->drag = DRAG_NONE;
         w->drag_pane = NULL;
     }
+    if (tab->max_pane == leaf)
+        tab->max_pane = NULL;
     term_free(&t->term);
     free(t);
     free(leaf);
